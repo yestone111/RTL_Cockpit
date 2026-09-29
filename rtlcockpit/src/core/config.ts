@@ -1,0 +1,206 @@
+// 配置模型与持久化（v1.2 §5；web 形态落地为 localStorage，DSH 形态落到 .rtlcockpit/config.json）
+// v1.5 修 13：UI 状态与配置分离存放；修 19：能力探测前需用户确认
+
+export interface CockpitConfig {
+  version: string
+  model: {
+    source: 'inherit' | 'manual'
+    displayName: string
+    strategyOverride: 'auto' | 'strong' | 'weak'
+    probeConfirmed: boolean        // 修 19：用户确认后才做能力探测
+  }
+  sim: {
+    defaultBackend: 'icarus' | 'verilator' | 'questa'
+    maxSimCycles: number
+    processTimeout: number
+    msys2Root: string               // Windows 实跑用：MSYS2 安装根（iverilog/verilator 所在）
+    questaHome: string              // QuestaSim 安装根（其下应有 bin/vsim）
+    testbench: string               // 相对工程根的测试台文件
+    sources: string[]               // 相对工程根的 RTL 源文件列表
+    top: string                     // 顶层模块名（空 = 工具自行推断）
+  }
+  enhancements: {
+    speclens: { enabled: boolean }
+    tokenStats: { enabled: boolean }
+  }
+  diagram: {
+    followHighlight: 'same-file'       // 修 15：仅同文件实例
+    overviewInitial: 'top-only'
+    nodeLimit: number
+    groupSize: number                  // 修 14：同层分组阈值
+    clockDomainColor: boolean
+    clockTree: boolean
+    resetTree: boolean
+    dataFlow: boolean
+    linkStyle: 'curve' | 'straight'
+    animation: boolean
+    autoScrollToCurrent: boolean
+  }
+  schedule: {
+    milestones: { id: string; name: string; date: string }[]
+    riskBuffer: number
+    excludeWeekends: boolean
+    holidays: string[]
+    rateSource: 'llm' | 'manual'
+    manualRate: number | null          // 模块/天；null = 无历史数据
+    defaultExpanded: boolean
+  }
+  commentary: {
+    frequencyMin: number
+    persona: 'cheeky' | 'gentle' | 'venom' | 'minimal'
+    customPersona: string
+    milestoneTrigger: boolean
+    progressTrigger: boolean
+    behindTrigger: boolean
+    persistHistory: boolean
+    historyLimit: number
+    tickerLines: 3 | 4 | 5
+    hoverPause: boolean
+    kaomojiLevel: 'low' | 'mid' | 'high'
+  }
+  progress: {
+    confirmedTotalModules: number | null   // 修 6：用户确认的分母
+    showInstanceCount: boolean
+    dimensions: { code: boolean; sim: boolean; timing: boolean }
+  }
+  /**
+   * Vibe Coding 对话区（编辑器下方）。
+   * 模型策略：不可在此配置 —— 统一使用 DSH 当前模型（独立 Web 形态为离线演示）。
+   */
+  vibeChat: {
+    autoIncludeFile: boolean              // 发送时自动附带当前文件完整内容
+    defaultHeightRatio: number            // 对话区占左侧高度比例（0.2–0.8）
+    historyLimit: number                  // 历史消息保留条数
+  }
+  paths: {
+    projectRoot: string
+    cacheDir: string
+    indexMode: 'full' | 'incremental'
+    logLevel: 'error' | 'warn' | 'info' | 'debug'
+  }
+}
+
+export const CONFIG_VERSION = '1.5.2'
+
+/** 版本号比较（仅用于配置迁移判断） */
+function versionLt(a: string, b: string): boolean {
+  const pa = a.split('.').map(n => Number(n) || 0)
+  const pb = b.split('.').map(n => Number(n) || 0)
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (d !== 0) return d < 0
+  }
+  return false
+}
+
+export function defaultConfig(): CockpitConfig {
+  return {
+    version: CONFIG_VERSION,
+    model: { source: 'inherit', displayName: 'DSH 当前模型（未接入）', strategyOverride: 'auto', probeConfirmed: false },
+    sim: {
+      defaultBackend: 'questa', maxSimCycles: 10000, processTimeout: 120,
+      msys2Root: 'G:/msys64', questaHome: '/opt/questasim/questasim',
+      testbench: 'sim/tb_smoke.sv',
+      sources: ['sim/top_dut.v', 'adder.v', 'reg.v', 'cdc_sync.v', 'fifo.v', 'alu.sv'],
+      top: 'tb_smoke',
+    },
+    enhancements: { speclens: { enabled: false }, tokenStats: { enabled: false } },
+    diagram: {
+      followHighlight: 'same-file', overviewInitial: 'top-only', nodeLimit: 400,
+      groupSize: 20, clockDomainColor: true, clockTree: true, resetTree: true,
+      dataFlow: false, linkStyle: 'curve', animation: true, autoScrollToCurrent: true,
+    },
+    schedule: {
+      milestones: [
+        { id: 'coding', name: '编码完成', date: '' },
+        { id: 'sim', name: '仿真通过', date: '' },
+        { id: 'timing', name: '时序收敛', date: '' },
+      ],
+      riskBuffer: 0.25, excludeWeekends: true, holidays: [],
+      rateSource: 'manual', manualRate: null, defaultExpanded: false,
+    },
+    commentary: {
+      frequencyMin: 45, persona: 'cheeky', customPersona: '',
+      milestoneTrigger: true, progressTrigger: true, behindTrigger: true,
+      persistHistory: true, historyLimit: 100, tickerLines: 3,
+      hoverPause: true, kaomojiLevel: 'mid',
+    },
+    progress: { confirmedTotalModules: null, showInstanceCount: true, dimensions: { code: true, sim: true, timing: true } },
+    vibeChat: { autoIncludeFile: true, defaultHeightRatio: 0.36, historyLimit: 200 },
+    paths: { projectRoot: 'sample-rtl/', cacheDir: '.rtlcockpit/cache', indexMode: 'incremental', logLevel: 'info' },
+  }
+}
+
+const CONFIG_KEY = 'rtlcockpit.config'
+const STATE_KEY = 'rtlcockpit.state'
+
+export function loadConfig(): CockpitConfig {
+  try {
+    const raw = localStorage.getItem(CONFIG_KEY)
+    if (!raw) return defaultConfig()
+    const j = JSON.parse(raw)
+    // 版本迁移：简单合并默认值，缺失字段补齐
+    const base = defaultConfig()
+    const merged = { ...base, ...j, version: CONFIG_VERSION }
+    for (const k of Object.keys(base) as (keyof CockpitConfig)[])
+      if (typeof base[k] === 'object' && base[k] !== null && !Array.isArray(base[k]))
+        (merged as Record<string, unknown>)[k] = { ...(base[k] as object), ...(j[k] ?? {}) }
+
+    // 弹幕区默认行数逐步缩短（只迁移“沿用旧默认值”的配置，逐级链式生效）：
+    //   1.5.1：默认 5 → 4，整体缩短一行
+    //   1.5.2：默认 4 → 3，再缩短一行
+    const stored = typeof j.version === 'string' ? j.version : '0'
+    let lines = merged.commentary.tickerLines
+    if (versionLt(stored, '1.5.1') && lines === 5) lines = 4
+    if (versionLt(stored, '1.5.2') && lines === 4) lines = 3
+    if (lines !== merged.commentary.tickerLines) {
+      merged.commentary = { ...merged.commentary, tickerLines: lines }
+    }
+    return merged
+  } catch {
+    return defaultConfig()
+  }
+}
+
+export function saveConfig(cfg: CockpitConfig): void {
+  localStorage.setItem(CONFIG_KEY, JSON.stringify(cfg, null, 2))
+}
+
+/** UI 状态（修 13：与配置分离；对应 .rtlcockpit/state/） */
+export interface UiState {
+  rightTab: 'diagram' | 'speclens'
+  scheduleExpanded: boolean
+  tickerCollapsed: boolean
+  expandedNodes: string[]
+  speclensBlocks: Record<string, boolean>
+  taskStatus: Record<string, 'done' | 'skipped'>
+  splitRatio: number
+  vibeCollapsed: boolean               // Vibe Coding 区是否折叠为一行
+  vibeHeightRatio: number              // Vibe Coding 区占左侧高度比例（运行时可拖动）
+  explorerWidth: number                // 最左侧文件树列宽度（px）
+  explorerCollapsed: boolean           // 文件树列是否折叠为窄条
+}
+
+export function loadUiState(): UiState {
+  const def: UiState = {
+    rightTab: 'diagram', scheduleExpanded: false, tickerCollapsed: false,
+    expandedNodes: [], speclensBlocks: {}, taskStatus: {}, splitRatio: 0.5,
+    vibeCollapsed: false, vibeHeightRatio: 0.36,
+    explorerWidth: 190, explorerCollapsed: false,
+  }
+  try {
+    const raw = localStorage.getItem(STATE_KEY)
+    return raw ? { ...def, ...JSON.parse(raw) } : def
+  } catch { return def }
+}
+
+export function saveUiState(s: UiState): void {
+  localStorage.setItem(STATE_KEY, JSON.stringify(s))
+}
+
+/** .rtlcockpit/.gitignore 模板（修 13，DSH 形态落盘用） */
+export const RTLCOCKPIT_GITIGNORE = `# RTLCockpit 目录规范（v1.5 修 13）
+state/
+cache/
+# config.json 与 reports/ 可按团队需要提交
+`
