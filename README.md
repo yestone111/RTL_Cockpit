@@ -42,8 +42,8 @@ RTLCockpit 把 RTL 源码编辑、模块层次框图、信号全链路追踪、�
 
 ```bash
 # ① 获取源码并安装依赖
-git clone https://github.com/<你的用户名>/RTLCockpit.git
-cd RTLCockpit/rtlcockpit
+git clone https://github.com/yestone111/RTL_Cockpit.git
+cd RTL_Cockpit/rtlcockpit
 npm install
 
 # ② 准备模型调用专用的 rtl profile（仅首次；详见产品手册 §3.2）
