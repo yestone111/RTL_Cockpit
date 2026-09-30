@@ -56,6 +56,8 @@ function buildStreamBody(req: ChatTurnRequest): { system: string; messages: unkn
       file: req.fileContext.file,
       cursorLine: req.fileContext.cursorLine,
       text: req.fileContext.content,
+      truncated: req.fileContext.truncated,
+      lineRange: req.fileContext.lineRange,
     }
     : undefined
   const built = buildVibeRequest({ history: req.history, userText: req.message, fileContext: files })

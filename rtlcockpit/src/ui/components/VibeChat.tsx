@@ -5,7 +5,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CockpitConfig } from '../../core/config'
 import { estimateTokens, estimateTokensOfAll, formatTokens } from '../../core/tokens'
-import { buildWireMessages, 
+import { applyContextBudget, sliceFileForContext, type IncludeFileMode } from '../../core/contextBudget'
+import { buildWireMessages, VIBE_SYSTEM_PROMPT, 
   newChatId,
   toSegments,
   OfflineChatProvider,
@@ -102,6 +103,9 @@ export default function VibeChat(p: Props) {
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [includeFile, setIncludeFile] = useState(p.cfg.autoIncludeFile)
+  /** 本轮上下文裁剪说明（P1a-3：裁剪必须可见，不能静默省钱） */
+  const [ctxNotices, setCtxNotices] = useState<string[]>([])
+  const [ctxBrief, setCtxBrief] = useState('')
   const scrollRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
 
@@ -136,11 +140,31 @@ export default function VibeChat(p: Props) {
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: Date.now(), pending: true }
     setMessages(prev => [...prev.slice(-p.cfg.historyLimit), userMsg, assistantMsg])
 
-    const req = {
+    // ---- 上下文预算（P1a-3，设计稿 §6）----
+    // 档位：总开关关掉或档位为 off → 不带文件；否则按 cursor/full 切片，再按预算裁剪。
+    const vc = p.fullCfg.vibeChat
+    const mode: IncludeFileMode = (!includeFile || vc.includeFileMode === 'off') ? 'off' : vc.includeFileMode
+    const fileWindow = p.activeFile ? sliceFileForContext(p.fileContent, p.cursorLine, mode) : null
+    const budget = applyContextBudget({
+      systemTokens: estimateTokens(VIBE_SYSTEM_PROMPT),
       history,
+      userText: text,
+      file: fileWindow,
+      maxContextTokens: vc.maxContextTokens,
+      historyKeepRounds: vc.historyKeepRounds,
+    })
+    setCtxNotices(budget.notices)
+    const req = {
+      history: budget.history,
       message: text,
-      fileContext: includeFile && p.activeFile
-        ? { file: p.activeFile, content: p.fileContent, cursorLine: p.cursorLine }
+      fileContext: budget.file && p.activeFile
+        ? {
+          file: p.activeFile,
+          content: budget.file.text,
+          cursorLine: p.cursorLine,
+          truncated: budget.file.truncated,
+          lineRange: budget.file.lineRange,
+        }
         : undefined,
     }
 
@@ -148,6 +172,11 @@ export default function VibeChat(p: Props) {
     if (p.fullCfg.enhancements.tokenStats.enabled) {
       const inputTokens = estimateTokensOfAll(buildWireMessages(req).map(w => w.content))
       updateMessage(userMsg.id, { tokens: { input: inputTokens, estimated: true } })
+      // 上下文简报：让"这一轮到底带了多少"一眼可见
+      const filePart = req.fileContext
+        ? `文件 ${req.fileContext.lineRange ? `第 ${req.fileContext.lineRange[0]}–${req.fileContext.lineRange[1]} 行` : '全部'}${req.fileContext.truncated ? '（已截断）' : ''}`
+        : '未带文件'
+      setCtxBrief(`${filePart} · 历史 ${req.history.length} 条 · 预估 ${formatTokens(inputTokens)} tokens`)
     }
 
     try {
@@ -247,6 +276,12 @@ export default function VibeChat(p: Props) {
                 和编程助手聊聊当前 RTL —— 例如让它解释模块、检查问题或生成修改建议。
                 <div className="vibe-context-note">
                   {p.activeFile ? `当前文件：${p.activeFile}` : '暂无打开文件'}
+                  {ctxBrief && <div className="vibe-ctx-brief">上轮上下文：{ctxBrief}</div>}
+                  {ctxNotices.length > 0 && (
+                    <div className="vibe-ctx-notice" title="上下文预算裁剪结果（P1：避免整文件 + 全量历史导致成本线性上涨）">
+                      ⚠ 已裁剪：{ctxNotices.join('；')}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

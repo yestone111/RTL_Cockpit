@@ -40,6 +40,10 @@ export interface ChatFileContext {
   file: string
   content: string
   cursorLine?: number
+  /** 内容是否被上下文预算截断（会在请求里显式标注，见 P1 设计稿 §6） */
+  truncated?: boolean
+  /** 实际附带的行区间 */
+  lineRange?: [number, number]
 }
 
 /** 模型用量（真实值来自 provider 的 usage 分片；此前只有本地粗估） */

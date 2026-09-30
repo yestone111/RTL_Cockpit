@@ -345,6 +345,15 @@ body {
 }
 .vibe-collapse { border: none; background: none; cursor: pointer; color: #6a6a76; font-size: 11px; }
 .vibe-title { font-size: 12.5px; color: #2c2c34; }
+.vibe-ctx-brief { margin-top: 2px; color: #55555f; font-size: 10.5px; }
+.vibe-ctx-notice {
+  margin-top: 2px; font-size: 10.5px; color: #8a5a00;
+  background: #fff8e8; border: 1px solid #f0e2c4; border-radius: 3px; padding: 2px 6px;
+}
+.config-select {
+  min-width: 160px; padding: 2px 6px; font-size: 11.5px;
+  border: 1px solid #c8c8d2; border-radius: 4px; background: #fff; color: #3a3a44;
+}
 .vibe-mode {
   margin-left: 6px; padding: 0 5px; border-radius: 3px; font-size: 10px;
   color: #1f6b3a; background: #e8f7ee; border: 1px solid #bfe6cd; cursor: help;

@@ -24,6 +24,9 @@ import { defaultConfig, loadConfig } from '../src/core/config'
 import { diffLines } from '../src/core/diff'
 import { deriveModelInfo } from '../src/core/modelInfo'
 import {
+  sliceFileForContext, applyContextBudget, findModuleHeaderEndLine, DEFAULT_CURSOR_WINDOW,
+} from '../src/core/contextBudget'
+import {
   buildVibeRequest, renderFileContext, metaFromFinish,
   encodeVibeFrame, decodeVibeFrames, framesFromChunk, framesFromStream,
   chooseVibeMode, cacheHitRate,
@@ -840,6 +843,120 @@ async function vibeRequestChecks() {
   check('无输入时命中率为 null（不产生 NaN）', cacheHitRate({ inputTokens: 0, outputTokens: 0 }) === null)
 }
 
+
+/** P1a-3：上下文预算（设计稿 §6）——文件窗口、裁剪顺序、当前提问不可裁 */
+function contextBudgetChecks() {
+  console.log('== P1a-3 文件窗口切片（cursor / full / off） ==')
+  const lines = Array.from({ length: 400 }, (_, i) => `line${i + 1}`)
+  const src = lines.join('\n')
+
+  check('off 档不带任何上下文', sliceFileForContext(src, 200, 'off') === null)
+  check('空文件返回 null', sliceFileForContext('', 1, 'cursor') === null)
+
+  const full = sliceFileForContext(src, 200, 'full')!
+  check('full 档带整文件且标记未截断',
+    full.text === src && full.truncated === false && full.lineRange[1] === 400)
+
+  const cur = sliceFileForContext(src, 200, 'cursor')!
+  check(`cursor 档窗口 = 光标前后各 ${DEFAULT_CURSOR_WINDOW} 行`,
+    cur.lineRange[0] === 120 && cur.lineRange[1] === 280, JSON.stringify(cur.lineRange))
+  check('cursor 档两端都有显式省略标记',
+    cur.text.includes('省略前 119 行') && cur.text.includes('省略后 120 行'))
+  check('cursor 档标记 truncated', cur.truncated === true)
+  check('cursor 档附带行数远少于整文件（161 vs 400）',
+    cur.text.split('\n').length <= 3 + 2 * DEFAULT_CURSOR_WINDOW + 4,
+    `${cur.text.split('\n').length} 行 vs 400 行`)
+
+  check('光标在文件开头时不产生负数行号',
+    sliceFileForContext(src, 1, 'cursor')!.lineRange[0] === 1)
+  check('光标超出文件末尾时被夹紧',
+    sliceFileForContext(src, 99999, 'cursor')!.lineRange[1] === 400)
+  check('无光标位置时退化到文件开头（不报错）',
+    sliceFileForContext(src, undefined, 'cursor')!.lineRange[0] === 1)
+
+  // 模块头（端口表）必须带上：光标在模块中部时模型才知道端口方向
+  const rtl = ['// header', 'module m (', '  input wire clk,', '  output wire q', ');']
+    .concat(Array.from({ length: 300 }, (_, i) => `  assign x${i} = clk;`))
+    .concat(['endmodule']).join('\n')
+  check('找得到模块头结束行', findModuleHeaderEndLine(rtl) === 5, String(findModuleHeaderEndLine(rtl)))
+  const mid = sliceFileForContext(rtl, 200, 'cursor')!
+  check('cursor 档自动并上模块头（端口表在窗口之外时）',
+    mid.lineRange[0] === 1 && mid.text.includes('input wire clk'), JSON.stringify(mid.lineRange))
+  check('非 RTL 文本不报错', findModuleHeaderEndLine('plain text') === null)
+
+  console.log('== P1a-3 预算裁剪顺序（历史 → 文件 → 丢文件） ==')
+  const mkHistory = (n: number) => Array.from({ length: n }, (_, i) => ({
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: `消息${i + 1} ` + 'x'.repeat(200),
+  }))
+  // 预算口径可控：每条历史固定 1000 token，便于精确断言（注意实现里 max 有 1000 的下限钳制）
+  const perMsg = (p: { history: unknown[] }) => p.history.length * 1000
+
+  // ① 只裁历史就够：文件保持不动。预算 3000 → 恰好留 3 条（= historyKeepRounds）
+  const r1 = applyContextBudget({
+    systemTokens: 0, history: mkHistory(20), userText: '短问题',
+    file: { text: 'f'.repeat(400), lineRange: [1, 10], omittedFront: 0, omittedBack: 0, truncated: false },
+    maxContextTokens: 3000, historyKeepRounds: 3, measure: perMsg,
+  })
+  check('① 先裁历史（从最旧的丢）', r1.droppedMessages === 17, String(r1.droppedMessages))
+  check('① 保留最近 historyKeepRounds 条', r1.history.length === 3, String(r1.history.length))
+  check('① 历史裁剪有说明', r1.notices.some(n => n.includes('旧历史已裁')), r1.notices.join('|'))
+  check('① 文件未被牵连', r1.file !== null)
+  check('① 保留的是最近的（尾部稳定）',
+    r1.history[r1.history.length - 1].content.startsWith('消息20'), r1.history[2]?.content.slice(0, 8))
+
+  // ② 历史已到下限仍超 → 丢文件（单行文件无法继续收缩，只能整段丢掉）
+  const perMsgPlusFile = (p: { history: unknown[]; fileText: string }) =>
+    p.history.length * 1000 + (p.fileText ? 5000 : 0)
+  const r2 = applyContextBudget({
+    systemTokens: 0, history: mkHistory(4), userText: '长问题'.repeat(20),
+    file: { text: 'f'.repeat(8000), lineRange: [1, 100], omittedFront: 0, omittedBack: 0, truncated: false },
+    maxContextTokens: 6000, historyKeepRounds: 2, measure: perMsgPlusFile,
+  })
+  check('② 历史到下限后改为丢文件', r2.file === null, JSON.stringify(r2.notices))
+  check('② 丢文件有说明', r2.notices.some(n => n.includes('整体省略')), r2.notices.join('|'))
+  check('② 不再继续砍历史（保住最近轮次）', r2.history.length === 2, String(r2.history.length))
+
+  // ⑥ 多行文件：优先「收缩窗口」而不是整段丢掉
+  const byLines = (p: { history: unknown[]; fileText: string }) =>
+    p.history.length * 10000 + (p.fileText ? p.fileText.split('\n').length * 100 : 0)
+  const multi = Array.from({ length: 400 }, () => 'f'.repeat(9)).join('\n')
+  const r6 = applyContextBudget({
+    systemTokens: 0, history: [], userText: 'x',
+    file: { text: multi, lineRange: [1, 400], omittedFront: 0, omittedBack: 0, truncated: false },
+    maxContextTokens: 3000, historyKeepRounds: 4, measure: byLines,
+  })
+  check('⑥ 超预算时优先收缩文件窗口（不是直接丢掉）', r6.file !== null, JSON.stringify(r6.notices))
+  check('⑥ 收缩后行数变少且给出区间说明',
+    !!r6.file && r6.file.lineRange[1] < 400 && r6.notices.some(n => n.includes('已收缩')),
+    JSON.stringify([r6.file?.lineRange, r6.notices]))
+
+  // ③ 提问永不被裁
+  const r3 = applyContextBudget({
+    systemTokens: 0, history: mkHistory(10), userText: '这是本轮提问，必须原样送达',
+    file: null, maxContextTokens: 1000, historyKeepRounds: 0, measure: perMsg,
+  })
+  // 提问由调用方原样发送、不经过裁剪函数；这里验证"裁到极紧时只留最近历史"且如实说明
+  // （预算 1000 = 实现的下限钳制值，1 条约 1000 → 恰好剩 1 条，故用 <= 1 断言边界）
+  check('③ 裁到极紧时只保留最近的历史', r3.history.length <= 1, String(r3.history.length))
+  check('③ 裁剪说明如实反映', r3.trimmed === true && r3.notices.length > 0, r3.notices.join('|'))
+
+  // ④ 本来就在预算内 → 不裁、也不产生噪音说明
+  const r4 = applyContextBudget({
+    systemTokens: 5, history: mkHistory(2), userText: 'x', file: null,
+    maxContextTokens: 12000, historyKeepRounds: 4, measure: perMsg,
+  })
+  check('④ 预算内不裁剪且无说明', r4.trimmed === false && r4.notices.length === 0)
+
+  // ⑤ 即使裁到最小仍超 → 如实告知，不静默截断提问
+  const r5 = applyContextBudget({
+    systemTokens: 0, history: [], userText: 'q'.repeat(40000), file: null,
+    maxContextTokens: 1000, historyKeepRounds: 4,
+  })
+  check('⑤ 提问本身超预算时给出明确提示',
+    r5.notices.some(n => n.includes('仍超出预算')), r5.notices.join('|'))
+}
+
 function generateInstanceChecks() {
   console.log('== generate 块内实例化解析 ==')
   const src = [
@@ -1327,6 +1444,7 @@ async function main() {
   modelInfoChecks()
   tokenAndCacheChecks()
   await vibeRequestChecks()
+  contextBudgetChecks()
   duplicateInstanceChecks()
   generateStructureChecks()
   moduleConnectionChecks()

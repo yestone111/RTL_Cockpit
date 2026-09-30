@@ -59,9 +59,10 @@ echo "== IN-06 冒烟断言数只增不减（防止删测试让它变绿） =="
 base="$HERE/baseline.json"
 if [ -f "$base" ]; then
   min=$(grep -oE '"smokeMin"[[:space:]]*:[[:space:]]*[0-9]+' "$base" | grep -oE '[0-9]+' | head -1)
-  # 数「断言调用点」：每个断言都是 check('中文描述', ...) 形式（含 await check），
-  # 与执行数一致（当前 237）；按任意缩进匹配，别用固定行首空格（会漏掉函数体内的缩进）。
-  now=$(grep -cE "(^|[^A-Za-z_])check\('" scripts/smoke-test.ts || echo 0)
+  # 数「断言调用点」：断言首参是描述字符串，可能是单引号、双引号或**模板字符串**（反引号）。
+  #   · 不能用固定行首空格匹配（会漏掉函数体内缩进）；
+  #   · 必须允许反引号 —— 曾经只匹配单引号，漏掉 1 个调用点，导致"326 vs 327"误报。
+  now=$(grep -cE "(^|[^A-Za-z_])check\(['\"\`]" scripts/smoke-test.ts || echo 0)
   if [ -n "$min" ] && [ "$now" -ge "$min" ]; then
     ok "冒烟断言数 $now ≥ 基线下限 $min"
   else
