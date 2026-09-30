@@ -2,7 +2,10 @@
 
 > 日期：2026-09-30 ｜ 状态：**方案 A 已批准并开始实施** ——
 > **P1a-1 已完成**（能力探测 + 插件 `Config` + 请求构造/replayState 往返/协议帧的纯逻辑与断言）；
-> P1a-2 起为未实施部分。
+> **P1a-2 已完成**（`/vibe/chat/stream` NDJSON 流式端点 + 进程内 `ctx.llm` 调用 + 前端消费 +
+> 真实 `usage` 落库 + 取消替代硬超时；dev 形态同协议）；
+> **待一次宿主重载/重启**后新端点才上线（前端已有回落，当前不影响可用性）。
+> P1a-3 起为未实施部分。
 > 上游：`RTLCockpit_doc/RTLCockpit 开发交接与架构说明 v1.md`（红线与已知坑）、
 > `regression/回归清单.md`（门禁项）、`regression/测试记录.md` 第 6 条（P0 三项已完成）
 > 本稿回答：**怎么把 Vibe Coding 从"每轮 spawn `dsh --profile rtl`"换成 DSH 进程内调用，
@@ -482,7 +485,7 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
 | 步骤 | 内容 | 交付判据 |
 | ---- | ---- | -------- |
 | **P1a-1** | ✅ **已实施 2026-09-30**：`Config` 导出 + `ctx.get('llm')` 探测 + `health.capabilities` | 门禁 7/7；冒烟 271→**297**；宿主包加载与 `apply(空 ctx)` 均不抛错；health 新字段待一次宿主重载确认 |
-| **P1a-2** | `/vibe/chat/stream` + 前端流式消费 + `usage` 落库 | 手工对话看到真实 `↑/↓`，且能中途取消 |
+| **P1a-2** | ✅ **已实施 2026-09-30**：`/vibe/chat/stream`（NDJSON）+ 进程内 `ctx.llm` + 前端消费 + `usage`/`replayState` 落库 + `abort()` 取消；dev 形态同协议 | 门禁 7 项（含 1 项 SKIP=宿主待重载）；冒烟 300；宿主包可加载；**待重载后实测**：手工对话看到实测 `↑/↓` 与缓存命中率、能中途取消 |
 | **P1a-3** | 上下文预算与 `cursor` 默认档 + 截断提示 | 冒烟 RT-K09；人工对比回答质量 |
 | **P1a-4** | `rtlTools`（默认关闭） | 冒烟 RT-L07；开启后能在 DSH 里调用 |
 | **P1b** | 文档标记 legacy + 手册改版 | RT-P05 |
