@@ -10,6 +10,7 @@
 
 const fs = require('node:fs')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
 
 const HERE = __dirname
 const BASE = process.env.RTL_REG_BASE ?? 'http://127.0.0.1:3080'
@@ -27,6 +28,22 @@ function loadPlaywright () {
     try { return require(c) } catch (_) { /* 继续找 */ }
   }
   return null
+}
+
+/**
+ * 取 DSH 浏览器会话 Cookie（0.2.0+ 的 API 认证）。
+ * 复用 dsh-cookie.mjs（按 DSH 自己的算法从 credentials 派生签名 Cookie），
+ * 拿不到就返回 null —— 调用方按"旧版 DSH"处理。
+ */
+function loadDshSessionCookie () {
+  try {
+    const out = execFileSync('node', [path.join(HERE, 'dsh-cookie.mjs'), '--json'],
+      { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 })
+    const j = JSON.parse(out)
+    return j && j.name && j.value ? j : null
+  } catch {
+    return null
+  }
 }
 
 const VIEWPORTS = [
@@ -71,7 +88,23 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   console.log(`产物目录：${path.relative(process.cwd(), outDir)}`)
 
   const browser = await playwright.chromium.launch()
-  const page = await browser.newPage({ viewport: { width: 810, height: 400 } })
+  const context = await browser.newContext({ viewport: { width: 810, height: 400 } })
+
+  // DSH 0.2.0+ 给 API 加了浏览器会话（签名 Cookie）。Playwright 是"第二个客户端"，
+  // 没有 `dsh web` 打印的带 token 地址，必须自己带上会话 Cookie，
+  // 否则插件 API 一律 401 → 应用退化成"离线演示"、框图为空，UI 回归全红。
+  const session = loadDshSessionCookie()
+  if (session) {
+    await context.addCookies([{
+      name: session.name, value: session.value, url: BASE,
+      httpOnly: true, sameSite: 'Strict',
+    }])
+    console.log(`  已注入 DSH 会话 Cookie（authority=${session.authority}）`)
+  } else {
+    console.log('  ⚠ 未能生成 DSH 会话 Cookie（旧版 DSH 或非文件凭据）—— 若插件 API 返回 401，本次 UI 回归会失败')
+  }
+
+  const page = await context.newPage()
 
   const consoleErrors = []
   page.on('pageerror', e => consoleErrors.push('pageerror: ' + e.message))

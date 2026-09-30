@@ -59,7 +59,7 @@ DeepSeek Harness（DSH）调用 **DSH 当前配置的大模型**。它提供：
 | ---- | -------- | ---- |
 | Node.js | `^22.19` 或 `>=24` | 运行 Vite 与 DSH |
 | npm | 随 Node 提供 | 安装依赖 |
-| DeepSeek Harness（`dsh`） | 0.1.5-rc.3+（实测 0.1.7-rc.2） | 提供大模型调用能力；插件形态必须 |
+| DeepSeek Harness（`dsh`） | 0.1.5-rc.3+（**实测 0.2.0-rc.2**） | 提供大模型调用能力；插件形态必须 |
 | 仿真器（按需其一） | QuestaSim 2024.1 / Icarus 11 / Verilator 5 | 用于“实跑仿真” |
 
 > 仿真器是**可选项**：不安装不影响编辑、框图与 AI 功能，仅“实跑仿真”不可用。
@@ -122,7 +122,7 @@ cd ~/work/fpga_work_plant/rtlcockpit
 # ② 装入 DSH profile（web 是主 UI 的 profile，按需替换）
 dsh plugin --profile web add ~/work/fpga_work_plant/rtlcockpit-plugin
 
-# ③ 重启 dsh web（宿主端代码改动必须重启；纯前端改动只需刷新浏览器）
+# ③ **必须重启 dsh web**（宿主端代码改动只在进程启动时加载一次）
 ```
 
 安装后：
@@ -134,6 +134,23 @@ dsh plugin --profile web add ~/work/fpga_work_plant/rtlcockpit-plugin
 > 插件包结构：`lib/index.js`（Cordis 宿主端：静态站点 + `/api/rtlcockpit/*`）、
 > `lib/client.js`（浮动启动按钮）、`static/`（前端产物）、`sample-rtl/`（示例工程）、
 > `cordis.patch.yml`（bundle patch）。
+>
+> **生效方式（最容易搞错）**：
+> - 纯前端改动（`src/**`）：`build-plugin.sh` → **刷新浏览器（Ctrl+F5）**；
+> - 宿主端改动（`plugin-host/entry.ts`、`package.json` 依赖）：**必须重启 `dsh web`** ——
+>   DSH 只在进程启动时加载一次插件的 JS 模块，用插件管理界面 disable/enable **不会**加载新代码。
+>
+> **关于 DSH 0.2.0+ 的浏览器认证**：DSH 会为浏览器会话签发一对 Cookie。RTLCockpit 的
+> **数据接口**（`/api/rtlcockpit/*`，包括读写你磁盘上的工程文件）与 DSH 自身接口同级受保护：
+> 没有有效会话时返回 401。正常从 DSH 界面进或首次访问过 `dsh web` 打印的地址后，浏览器已带 Cookie，
+> 无感。**页面本身（静态资源）不需要登录**，所以在没有会话时页面能打开，只是数据接口会报未认证。
+>
+> 自检（不用浏览器也能看出插件是否真的激活了）：
+>
+> ```bash
+> curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/rtlcockpit/     # 期望 200；404 = 插件未激活
+> curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3080/api/rtlcockpit/vibe/health  # 期望 401（认证边界生效）
+> ```
 
 ### 3.4 独立 Web 形态（开发调试用）
 
@@ -393,6 +410,31 @@ npm run preview      # 预览生产构建
 > 配置带版本号（当前 `1.5.2`）。升级时会做**链式迁移**：例如弹幕行数按
 > 5 → 4 → 3 逐步缩短，只迁移“沿用旧默认值”的配置；用户手动改过的值不会被覆盖。
 
+### 6.1.1 宿主侧「部署策略」（与上面的界面偏好分开）
+
+有一小组旋钮**不属于界面偏好**，而是**部署方策略**（影响宿主行为、甚至影响所有 agent 看到的工具面）。
+它们写在 DSH profile 的 `cordis.patch.yml` 里，**跨升级保留**：
+
+```yaml
+- id: rtlcockpit
+  name: rtlcockpit
+  config:
+    useInProcessLlm: true      # 优先走进程内调用；false 则回落 spawn `dsh --profile rtl`
+    chatTimeoutMs: 0           # 0 = 不设硬超时（改用客户端取消）
+    requireBrowserAuth: true   # /api/rtlcockpit/* 是否要求 DSH 浏览器会话（默认开）
+    rtlTools:
+      enabled: false           # 是否把 RTL 只读分析注册为 DSH 工具（默认关）
+```
+
+**为什么分两处**（避免"两处都能配同一个开关"）：
+
+| 旋钮 | 归属 | 理由 |
+| ---- | ---- | ---- |
+| 弹幕行数、分隔比例、`includeFileMode`（文件附带粒度）、`maxContextTokens`（上下文预算）、至少保留历史轮数 | **界面配置页**（浏览器，按 workspace 持久化） | 裁剪与展示都在客户端做，属用户即时偏好 |
+| `useInProcessLlm`、`chatTimeoutMs`、`requireBrowserAuth`、`rtlTools.enabled` | **插件 `Config`**（`cordis.patch.yml`） | 影响宿主行为与全局 agent 工具面，属部署方策略 |
+
+改动这些宿主旋钮后需要**重启 `dsh web`**。
+
 ### 6.2 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -424,11 +466,21 @@ npm run preview      # 预览生产构建
 A：插件形态下有两种入口：① DSH 界面**右下角的 🧭 浮动按钮**；
 ② 直接访问 `http://127.0.0.1:3080/rtlcockpit/`。
 
+**Q1b：访问 `/rtlcockpit/` 返回 404？**
+A：这不是网络问题，而是**插件没有激活**（DSH 里没有这条路由）。依次检查：
+① 已运行 `./scripts/build-plugin.sh`；② 已 `dsh plugin --profile web add <插件绝对路径>`；
+③ **重启过 `dsh web`**（宿主端代码只在进程启动时加载一次）。
+确认方法：`plugin_manager` 里 `include:rtlcockpit` 的 `fiberPhase` 应为 `active`（`failed` 就是没起来）；
+或在 `rtlcockpit/` 目录跑 `node ../regression/plugin-contract-check.mjs`（离线自检，23 项）。
+
 **Q2：Vibe Coding 标题显示“离线演示”？**
 A：说明后端没连上 DSH。请依次确认：① 已创建并验证 `rtl` profile（§3.2）；
 ② `rtl` profile 的模型配置与主 profile 一致；③ PATH 能找到 `dsh` 或设置了 `DSH_BIN`；
 ④ 通过 DSH 插件/dev server 访问，而不是直接打开静态 HTML。
 可以直接**点击那个状态灯立即重连**；后台也会自动退避重试。
+> **新增一种常见原因（DSH 0.2.0+）**：接口返回 **401**（浏览器会话失效/未登录）。
+> 先访问一次 `dsh web` 启动时打印的带 `token=` 的地址完成登录，再回本页刷新即可；
+> 若标题栏显示 `headless` 而不是「进程内」，说明进程内链路不可用（见 §6.1.1 的 `useInProcessLlm`）。
 
 **Q3：AI 改完代码，文件没有立即变化？**
 A：AI 的修改会先进入 diff 预览，需要点「同意修改」才会写入；点「不同意」恢复原文。
@@ -447,7 +499,8 @@ A：DSH Web 未运行。执行 `dsh web`，再访问它打印的地址。
 
 **Q7：改了代码后插件没更新？**
 A：纯前端改动：重新 `./scripts/build-plugin.sh` 后**刷新浏览器（Ctrl+F5）**即可；
-改了宿主端（`plugin-host/entry.ts`）必须**重启 `dsh web`**。
+改了宿主端（`plugin-host/entry.ts`）必须**重启 `dsh web`**（用插件管理界面 disable/enable
+**不会**加载新代码 —— DSH 只在进程启动时加载一次插件的 JS 模块）。
 判断当前页面到底跑的是哪次构建：**浏览器标签页标题形如 `RTLCockpit · 2609290923`**
 （后 10 位是构建时间戳，UTC `YYMMDDHHmm`），控制台首行也会打印 `[RTLCockpit] build …`。
 标题里的构建号和你刚构建出的号不一致，就说明页面还挂着旧 bundle，需要刷新。

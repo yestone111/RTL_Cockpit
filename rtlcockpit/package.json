@@ -17,6 +17,7 @@
     "check": "npm run check:src && npm run check:host"
   },
   "dependencies": {
+    "@deepseek-ai/schemastery": "^3.18.4",
     "d3": "^7.9.0",
     "monaco-editor": "^0.52.0",
     "react": "^18.3.1",

@@ -15,12 +15,14 @@ import { createReadStream, existsSync } from 'node:fs'
 import { stat, readdir, readFile, writeFile, mkdir } from 'node:fs/promises'
 import { dirname, join, normalize, relative, resolve, isAbsolute, sep, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import z from '@deepseek-ai/schemastery'
 import { SIM_BACKENDS } from '../src/core/sim'
 import { deriveModelInfo } from '../src/core/modelInfo'
 import {
-  chooseVibeMode, encodeVibeFrame, framesFromChunk,
+  chooseVibeMode, encodeVibeFrame, framesFromChunk, buildInProcessOptions,
   type VibeFrame, type VibeMode, type VibeRequestMessage,
 } from '../src/core/vibeRequest'
+import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
 import type { SimBackendId, SimPlatform, SimRunRequest } from '../src/core/sim'
 import { IGNORED_DIRS } from '../src/core/fileTree'
 
@@ -268,12 +270,14 @@ function runHeadless(bin: string, task: string)
  *
  * 目的：在改 chat 路径**之前**先看清宿主到底提供了什么，避免"写完才发现服务不可用"。
  * 全部走 optional 访问（`ctx.get`），任何服务缺失都只让能力为 false，不影响插件加载。
+ *
+ * 返回**能力**（宿主提供了什么）；**实际生效链路**由调用方用核心纯函数
+ * `chooseVibeMode()` 结合 `dshBin` 一次性算出，避免两处各算一遍导致口径不一致。
  */
 function probeCapabilities(ctx: any, config: any): {
   inProcessLlm: boolean
   agentDefaultModel: boolean
   tools: boolean
-  plannedMode: VibeMode
   config: Record<string, unknown>
 } {
   const llm = ctx?.get?.('llm')
@@ -281,24 +285,14 @@ function probeCapabilities(ctx: any, config: any): {
   const tools = ctx?.get?.('tools')
   const selection = adm?.currentSelection?.()
 
-  const inProcessLlm = typeof llm?.stream === 'function'
-  const useInProcessLlm = config?.useInProcessLlm !== false
   return {
-    inProcessLlm,
+    inProcessLlm: typeof llm?.stream === 'function',
     agentDefaultModel: !!(selection && (selection.provider || selection.model)),
     tools: typeof tools?.register === 'function',
-    // 注意：P1a-1 **尚未**切换 chat 路径，这只是"若切换将会走的链路"，不是当前生效链路。
-    plannedMode: chooseVibeMode({
-      llm: inProcessLlm,
-      selection: !!(selection && (selection.provider || selection.model)),
-      useInProcess: useInProcessLlm,
-      dshBin: true, // 由调用方按实际探测覆盖
-    }),
     config: {
-      useInProcessLlm,
+      useInProcessLlm: config?.useInProcessLlm !== false,
       chatTimeoutMs: config?.chatTimeoutMs ?? 0,
-      maxContextTokens: config?.maxContextTokens ?? 12000,
-      includeFileMode: config?.includeFileMode ?? 'cursor',
+      requireBrowserAuth: config?.requireBrowserAuth !== false,
       rtlToolsEnabled: !!config?.rtlTools?.enabled,
     },
   }
@@ -343,14 +337,15 @@ async function streamInProcess(
 
   try {
     const prepared = await llm.prepareCall({ provider: sel.provider, model: sel.model })
-    const options: Record<string, unknown> = {
+    // 选项由 core 纯函数构造：**不含 `tools`、不含 `purpose`**（RT-M08 断言锁住）
+    const options = buildInProcessOptions({
       provider: sel.provider,
       model: sel.model,
       messages: body.messages ?? [],
+      system: body.system,
+      reasoningEffort: sel.reasoningEffort,
       signal: ac.signal,
-    }
-    if (body.system) options.system = body.system
-    if (sel.reasoningEffort) options.reasoningEffort = sel.reasoningEffort
+    })
 
     for await (const chunk of prepared.stream(options)) {
       for (const f of framesFromChunk(chunk, sel.provider, sel.model)) write(f)
@@ -394,14 +389,21 @@ async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: s
     const bin = await resolveDshBin()
     const info = await resolveModelInfo(ctx)
     const cap = probeCapabilities(ctx, config)
-    const planned = chooseVibeMode({
+    /**
+     * 实际生效链路（P1a-2 之后 chat 走的**就是**这条，不再是"计划"）。
+     * 与 `streamInProcess`/`streamViaHeadless` 的分支条件保持同一口径：
+     * 进程内可用 → in-process；否则有 dsh → headless；都没有 → offline。
+     */
+    const mode: VibeMode = chooseVibeMode({
       llm: cap.inProcessLlm,
       selection: cap.agentDefaultModel,
       useInProcess: cap.config.useInProcessLlm === true,
       dshBin: !!bin,
     })
     sendJson(res, 200, {
-      available: !!bin,
+      // available 的判据是"有可用链路"，不是"找得到 dsh"：
+      // 进程内可用时即便 PATH 里没有 dsh，对话依然可用。
+      available: mode !== 'offline',
       profile: DSH_VIBE_PROFILE,
       provider: info.provider,
       model: info.model,
@@ -411,13 +413,12 @@ async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: s
       chatProfile: info.chatProfile,
       chatProvider: info.chatProvider,
       chatModel: info.chatModel,
-      /** 当前**实际生效**的链路（P1a-1 仍是 headless，P1a-2 切换后才变 in-process） */
-      mode: 'headless' as VibeMode,
+      /** 当前**实际生效**的链路：in-process | headless | offline */
+      mode,
       capabilities: {
         inProcessLlm: cap.inProcessLlm,
         agentDefaultModel: cap.agentDefaultModel,
         tools: cap.tools,
-        plannedMode: planned,
       },
       config: cap.config,
     })
@@ -691,6 +692,12 @@ async function handleFs(req: any, res: any, pathname: string, url: URL): Promise
       sendJson(res, 400, { ok: false, error: '仅支持保存到所选工程的绝对路径' }); return
     }
     const abs = resolve(parsed.path)
+    // 红线 8：示例工程只读。dev 中间件（vite/fs-api.ts）一直是这么做的，
+    // 但宿主端此前只挡了"相对路径"，绝对路径指向包内 sample-rtl 时**照样写进去** ——
+    // 两形态不等价，且红线 8 在插件形态下形同虚设。这里补齐（并加回归 RT-M05 的真路径用例）。
+    if (isInside(SAMPLE_DIR, abs)) {
+      sendJson(res, 400, { ok: false, error: '示例工程为只读，不能写入' }); return
+    }
     try {
       await mkdir(dirname(abs), { recursive: true })
       await writeFile(abs, parsed.content ?? '', 'utf-8')
@@ -747,39 +754,62 @@ export const name = 'rtlcockpit'
 export const inject = ['webServer']
 
 /**
- * 插件配置（用户可在 `cordis.patch.yml` 覆盖并跨升级保留 —— 设计稿 §3 C3）。
- * 全部可选且带默认值：行内不写 `config` 时按默认生效，不会导致激活失败。
+ * 插件配置（**部署策略**；用户可在 `cordis.patch.yml` 覆盖并跨升级保留 —— 设计稿 §3 C3）。
+ *
+ * ⚠ 必须是**原生 Schemastery schema**，不能写 JSON Schema 字面量。
+ * DSH 激活插件时执行 `runtime.Config['~standard'].validate(config)`
+ * （cordis `resolveConfig`），并在配置投影里检查 `isNativeConfigSchema`
+ * （要求 `Symbol.for('schemastery')` + `type` 字符串 + `meta` 对象）。
+ * 写成 JSON Schema 会让插件**直接激活失败**（fiberPhase=failed，路由一个都不注册），
+ * 线上表现是所有 `/rtlcockpit/*` 与 `/api/rtlcockpit/*` 变 401/404 ——
+ * 这正是 2026-09-30 升级到 DSH 0.2.0-rc.2 后的实际故障，改回后恢复。
+ *
+ * 分层（设计稿 §5.5 修正）：这里只放**影响宿主行为/全局工具面**的部署策略；
+ * `includeFileMode` / `maxContextTokens` 是用户即时偏好（裁剪在客户端做），
+ * 归浏览器 `CockpitConfig.vibeChat`，**不在这里** —— 避免"两处都能配同一个开关"。
  */
-export const Config = {
-  type: 'object',
-  properties: {
-    useInProcessLlm: {
-      type: 'boolean', default: true,
-      description: '优先用宿主进程内 ctx.llm 调用当前模型；关闭则回落到 spawn dsh --profile rtl',
-    },
-    chatTimeoutMs: {
-      type: 'integer', default: 0, minimum: 0,
-      description: '单轮对话兜底超时（毫秒）。0 = 不设硬超时，改用客户端取消',
-    },
-    maxContextTokens: {
-      type: 'integer', default: 12000, minimum: 1000,
-      description: '单轮请求的上下文预算（本地粗估口径）；超限时按设计稿 §6 顺序裁剪',
-    },
-    includeFileMode: {
-      type: 'string', enum: ['off', 'cursor', 'full'], default: 'cursor',
-      description: '当前文件注入方式：不注入 / 光标附近 / 整文件',
-    },
-    rtlTools: {
-      type: 'object',
-      default: { enabled: false },
-      properties: {
-        enabled: {
-          type: 'boolean', default: false,
-          description: '把 RTL 只读分析注册为 DSH 工具（默认关闭：会影响所有 agent 看到的工具面）',
-        },
-      },
-    },
-  },
+export const Config = z.object({
+  useInProcessLlm: z.boolean().default(true).description(
+    '优先用宿主进程内 ctx.llm 调用当前模型；关闭则回落到 spawn dsh --profile rtl',
+  ),
+  chatTimeoutMs: z.natural().default(0).description(
+    '单轮对话兜底超时（毫秒）。0 = 不设硬超时，改用客户端取消',
+  ),
+  requireBrowserAuth: z.boolean().default(true).description(
+    '要求 /api/rtlcockpit/* 通过 DSH 浏览器会话认证（Host/Origin 围栏 + 签名 Cookie）。默认开启；仅在无 connection 服务的 profile 或本地自动化里才应关闭',
+  ),
+  rtlTools: z.object({
+    enabled: z.boolean().default(false).description(
+      '把 RTL 只读分析注册为 DSH 工具（默认关闭：会影响所有 agent 看到的工具面）',
+    ),
+  }).default({ enabled: false }),
+})
+
+/**
+ * 认证边界（DSH 0.2.0+）。
+ *
+ * 背景：0.2.0 给 DSH 自己的 `/api` 通道加了 `admit()`（Host/Origin 围栏 + 签名 Cookie）。
+ * 但插件是用 `ctx.webServer.register({kind:'prefix'})` **自己**挂路由的，
+ * webServer 按**最长前缀**匹配，所以 `/api/rtlcockpit/*` 会盖过 `/api`，
+ * 于是插件的 API 完全绕过 DSH 的认证 —— 包括能读写任意绝对路径的 `fs/file`。
+ *
+ * 处理：把 `/api/rtlcockpit/*` 交给官方暴露的 `connection.requestRejection()`
+ * （文档原文：Apply Connection's Host/Origin checks and browser authentication to another Web route），
+ * 与 DSH 自身口径一致，不自己实现 Cookie 校验。
+ *
+ * 降级：`connection` 服务缺失（无 web 载体的 profile）或 `requireBrowserAuth` 显式关闭时**放行**，
+ * 保持插件在任意 profile 都能用的既定性质（设计稿 §3 C2）。
+ */
+function trustRejection(ctx: any, config: any, req: any): 401 | 403 | undefined {
+  if (config?.requireBrowserAuth === false) return undefined
+  const conn = ctx?.get?.('connection')
+  if (typeof conn?.requestRejection !== 'function') return undefined
+  try {
+    return conn.requestRejection({ headers: req.headers })
+  } catch {
+    // 服务存在但调用异常：宁可当成**未认证**，也不静默放行
+    return 401
+  }
 }
 
 export function apply(ctx: any, pluginConfig?: any): void {
@@ -788,25 +818,41 @@ export function apply(ctx: any, pluginConfig?: any): void {
     try {
       const url = new URL(nodeReq.url ?? '/', 'http://localhost')
       const p = url.pathname
-      if (p === '/rtlcockpit' || p.startsWith('/rtlcockpit/')) {
-        await handleStatic(nodeReq, nodeRes, p); return
-      }
-      if (p === '/api/rtlcockpit/vibe/health' || p === '/api/rtlcockpit/vibe/chat') {
-        await handleVibe(ctx, pluginConfig, nodeReq, nodeRes, p); return
-      }
-      if (p === '/api/rtlcockpit/sim/run') {
-        await handleSim(nodeReq, nodeRes, p); return
-      }
-      if (p.startsWith('/api/rtlcockpit/fs/')) {
-        await handleFs(nodeReq, nodeRes, p, url); return
-      }
-      if (p === '/api/rtlcockpit/workspace/tree') {
-        await handleWorkspace(nodeReq, nodeRes, p, url); return
+
+      // ① 认证边界：只保护 API 面；静态站点不是数据面，保持开放
+      if (isPluginApiPath(p)) {
+        const rejection = trustRejection(ctx, config, nodeReq)
+        if (rejection !== undefined) {
+          sendJson(nodeRes, rejection, {
+            ok: false,
+            code: 'UNAUTHENTICATED',
+            error: '需要 DSH 浏览器会话：请先在浏览器打开 dsh web 打印的地址完成一次登录，再刷新本页',
+          })
+          return
+        }
       }
 
-      // 已在本插件前缀下但无对应子路由：明确 404，避免挂起
-      if (p.startsWith('/api/rtlcockpit/')) {
-        sendJson(nodeRes, 404, { ok: false, error: 'not found' }); return
+      // ② 分派：路由表在 core/pluginRoutes.ts（纯函数、有断言），避免"加了端点忘了接线"
+      const route = routePluginRequest(nodeReq.method ?? 'GET', p)
+      switch (route) {
+        case 'static':
+          await handleStatic(nodeReq, nodeRes, p); return
+        case 'vibe-health':
+        case 'vibe-chat-stream':
+        case 'vibe-chat':
+          await handleVibe(ctx, pluginConfig, nodeReq, nodeRes, p); return
+        case 'sim-run':
+          await handleSim(nodeReq, nodeRes, p); return
+        case 'fs-browse':
+        case 'fs-tree':
+        case 'fs-file-read':
+        case 'fs-file-write':
+          await handleFs(nodeReq, nodeRes, p, url); return
+        case 'workspace-tree':
+          await handleWorkspace(nodeReq, nodeRes, p, url); return
+        default:
+          // 已在本插件前缀下但无对应子路由：明确 404，避免挂起
+          sendJson(nodeRes, 404, { ok: false, error: 'not found' }); return
       }
     } catch (e) {
       sendJson(nodeRes, 500, { ok: false, error: errMsg(e) })

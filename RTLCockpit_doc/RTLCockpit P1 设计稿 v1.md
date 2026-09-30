@@ -4,12 +4,28 @@
 > **P1a-1 已完成**（能力探测 + 插件 `Config` + 请求构造/replayState 往返/协议帧的纯逻辑与断言）；
 > **P1a-2 已完成**（`/vibe/chat/stream` NDJSON 流式端点 + 进程内 `ctx.llm` 调用 + 前端消费 +
 > 真实 `usage` 落库 + 取消替代硬超时；dev 形态同协议）；
-> **待一次宿主重载/重启**后新端点才上线（前端已有回落，当前不影响可用性）。
 > **P1a-3 已完成**（上下文预算：`cursor` 默认档 + `maxContextTokens` 阶梯裁剪 + 截断可见；
 > 纯前端 + 纯 core，**不依赖宿主重载**）；
-> P1b/P1c（文档标记 legacy、删 spawn 路径、退役 `rtl` profile）为未实施部分。
+> **P1a-4 / P1b / P1c 未实施**。
+>
+> **⚠ 2026-09-30 补记（DSH 升级导致的失效与修复，详见 `regression/测试记录.md` 第 11 条）**：
+> 环境已升级到 **DSH 0.2.0-rc.2**。本次会话发现并修掉 4 个缺陷，其中 2 个直接落在本设计稿范围内：
+> 1. **P1a-1 引入的 `Config` 写法在 0.2.0 下让插件彻底失效。** 本稿 §5.5.1 当初按
+>    `references/host-plugin.md` 的示例写成 `export const Config = { type:'object', properties:{…} }`
+>    （JSON Schema 字面量），但 0.2.0 的 cordis 激活时执行 `Config['~standard'].validate(config)`
+>    → `TypeError: Cannot read properties of undefined (reading 'validate')` → `fiberPhase=failed`
+>    → **两条前缀路由一个都没注册**（线上 `/rtlcockpit/` 404、API 401，页面上却只表现为"离线演示"）。
+>    **修正：`Config` 必须是原生 Schemastery**（`import z from '@deepseek-ai/schemastery'; z.object({…})`）。
+>    §5.5.1 的示例已按此改写；新增 **RT-M11 + P0-8 离线契约检查**（打开产物、真调 `apply()`）锁住它。
+> 2. **`/vibe/chat/stream` 从未被宿主分派**（前端有回落，所以 404 被长期掩盖）。路由清单已抽到
+>    `src/core/pluginRoutes.ts`，用 **RT-M12** 逐条断言"声明即分派"。
+> 3. 另两处（插件 API 面绕过 0.2.0 的浏览器认证 → 新增 `Config.requireBrowserAuth` +
+>    `connection.requestRejection()` 围栏；宿主端 `fs/file` 未挡绝对路径 → 红线 8 补齐）见第 11 条。
+> 4. §5.5 的**分层修正已落地**：宿主 `Config` 只保留部署策略，已**移除** `includeFileMode`/`maxContextTokens`
+>    （归浏览器 `CockpitConfig.vibeChat`），避免"两处都能配同一个开关"。
+>
 > 上游：`RTLCockpit_doc/RTLCockpit 开发交接与架构说明 v1.md`（红线与已知坑）、
-> `regression/回归清单.md`（门禁项）、`regression/测试记录.md` 第 6 条（P0 三项已完成）
+> `regression/回归清单.md`（门禁项）、`regression/测试记录.md` 第 6/9/10/11 条。
 > 本稿回答：**怎么把 Vibe Coding 从"每轮 spawn `dsh --profile rtl`"换成 DSH 进程内调用，
 > 并退役 `rtl` profile**，以及评审 4.2/4.3 剩下的部分（工具暴露、上下文预算、进度流）。
 
@@ -308,28 +324,39 @@ for await (const chunk of prepared.stream({
 
 `health.config` 只回传**部署策略**（供 UI 展示"当前链路为何是这样"），不再承载用户偏好。
 
-### 5.5.1 插件 `Config`（部署策略）
+### 5.5.1 插件 `Config`（部署策略）—— **2026-09-30 按 0.2.0 修正**
+
+> ⚠ **初稿这里是错的，代价是一次线上失效（见文末补记与 `测试记录.md` 第 11 条）。**
+> 原稿写成 JSON Schema 字面量（`{ type:'object', properties:{…} }`），0.1.x 容忍，
+> **0.2.0 不容忍**：cordis 激活时执行 `runtime.Config['~standard'].validate(config)`，
+> 普通对象没有 `~standard` → `TypeError: Cannot read properties of undefined (reading 'validate')`
+> → `fiberPhase=failed` → **插件两条前缀路由一个都不注册**（线上 `/rtlcockpit/` 404、API 401）。
+> **必须是原生 Schemastery schema。** 落地形态：
 
 ```ts
-export const Config = {
-  type: 'object',
-  properties: {
-    useInProcessLlm: { type: 'boolean', default: true,
-      description: '优先用宿主进程内 ctx.llm；关闭则回落到 spawn dsh --profile rtl' },
-    chatTimeoutMs: { type: 'integer', default: 0, minimum: 0,
-      description: '0 = 不设硬超时（改用客户端取消）；>0 = 兜底超时毫秒' },
-    maxContextTokens: { type: 'integer', default: 12000, minimum: 1000,
-      description: '单轮请求的上下文预算（本地粗估口径）；超限按 §6 策略裁剪' },
-    // 注意：includeFileMode / maxContextTokens **不在这里** —— 它们是用户偏好，
-    // 归浏览器 CockpitConfig.vibeChat（裁剪在客户端做，见 §5.5 修正说明）。
-    rtlTools: { type: 'object', properties: { enabled: { type: 'boolean', default: false } },
-      description: '是否把 RTL 只读分析注册为 DSH 工具（默认关闭，会影响所有 agent 的工具面）' },
-  },
-  additionalProperties: false,
-}
+import z from '@deepseek-ai/schemastery'   // DSH 自带的 schema 库（插件里被打包内联）
+
+export const Config = z.object({
+  useInProcessLlm: z.boolean().default(true)
+    .description('优先用宿主进程内 ctx.llm；关闭则回落到 spawn dsh --profile rtl'),
+  chatTimeoutMs: z.natural().default(0)
+    .description('0 = 不设硬超时（改用客户端取消）；>0 = 兜底超时毫秒'),
+  // 0.2.0 新增：DSH 给 /api 加了浏览器认证，而插件用 webServer 自挂 /api/rtlcockpit
+  // 会按最长前缀盖过它 —— 必须自己调 connection.requestRejection() 补围栏。
+  requireBrowserAuth: z.boolean().default(true)
+    .description('要求 /api/rtlcockpit/* 通过 DSH 浏览器会话认证（Host/Origin 围栏 + 签名 Cookie）'),
+  rtlTools: z.object({
+    enabled: z.boolean().default(false)
+      .description('是否把 RTL 只读分析注册为 DSH 工具（默认关闭，会影响所有 agent 的工具面）'),
+  }).default({ enabled: false }),
+  // 注意：includeFileMode / maxContextTokens **不在这里** —— 它们是用户偏好，
+  // 归浏览器 CockpitConfig.vibeChat（裁剪在客户端做，见 §5.5 修正说明）。
+})
 ```
 
 > 实施时用 `Config.listConfigs` 读回已安装插件的投影 schema 校验，再写 `cordis.patch.yml`。
+> 另外：**回归里要有一道"打开产物、真调 `apply()`"的离线检查**（本工程是
+> `regression/plugin-contract-check.mjs`，门禁 P0-8）—— 类型检查、构建、冒烟全绿也照样漏掉这类错误。
 
 ---
 
@@ -505,6 +532,7 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
 | ---- | ---- | -------- |
 | **P1a-1** | ✅ **已实施 2026-09-30**：`Config` 导出 + `ctx.get('llm')` 探测 + `health.capabilities` | 门禁 7/7；冒烟 271→**297**；宿主包加载与 `apply(空 ctx)` 均不抛错；health 新字段待一次宿主重载确认 |
 | **P1a-2** | ✅ **已实施 2026-09-30**：`/vibe/chat/stream`（NDJSON）+ 进程内 `ctx.llm` + 前端消费 + `usage`/`replayState` 落库 + `abort()` 取消；dev 形态同协议 | 门禁 7 项（含 1 项 SKIP=宿主待重载）；冒烟 300；宿主包可加载；**待重载后实测**：手工对话看到实测 `↑/↓` 与缓存命中率、能中途取消 |
+| **P1a-3.5** | ✅ **已实施 2026-09-30**（DSH 升级引发的修复，非原计划）：`Config` 改原生 Schemastery（修激活失败）+ 移除 `includeFileMode`/`maxContextTokens`（落地 §5.5 分层修正）+ 新增 `requireBrowserAuth` 与 `connection.requestRejection()` 认证围栏 + 路由表抽 `core/pluginRoutes.ts`（修 `/vibe/chat/stream` 未分派）+ `health.mode` 反映实际链路 + 红线 8 补绝对路径守卫 | P0-8 离线契约 **23/23**；冒烟 **358**、红线 10/10、类型 0 错误；**待重启 `dsh web`** 补 P0-6/P0-7 与进程内链路实测 |
 | **P1a-3** | ✅ **已实施 2026-09-30**：`src/core/contextBudget.ts`（文件窗口切片 + 预算阶梯裁剪 + 可读说明）、`vibeChat.includeFileMode/maxContextTokens/historyKeepRounds`（默认 `cursor`/12000/4）、配置页三项控件、对话区显示「上轮上下文」与裁剪说明 | 门禁 6 PASS + 1 SKIP（宿主待重载）；冒烟 **327**；RT-K09 自动覆盖（含模块头、阶梯收缩、提问不裁、边界） |
 | **P1a-4** | `rtlTools`（默认关闭） | 冒烟 RT-L07；开启后能在 DSH 里调用 |
 | **P1b** | 文档标记 legacy + 手册改版 | RT-P05 |
@@ -520,14 +548,14 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
 | - | --------- | ---- |
 | R1 | 旁路调用不入会话日志，与 `practices.md` C1 的张力 | 显式声明边界（§3 C1）+ UI 文案 + 不写入任何会话；**若评审认为不可接受，则转方案 B**（代价：工具面/权限/成本语义全变） |
 | R2 | `RequestMessage` 的 `content` 具体形状未确认 | 实施第一步从 `lib/types/**/*.d.ts` 确认；`toRequestMessages` 单测覆盖 |
-| R3 | **本工程仍无 git**：P1c 删除代码后无法按提交回退 | **强烈建议 P1 开工前先 `git init` + 首次提交**（`.gitignore` 排除 `node_modules/ dist/ regression/.tools/ regression/artifacts/ rtlcockpit-plugin/static/`） |
-| R4 | 宿主改动的生效方式**不确定**：实测 P0-1 已通过重载生效（health 出现新字段），但 P1a-1 构建后 4 分钟仍未上线 | **不要假设"构建了就等于生效"**：每次宿主改动后 `curl .../vibe/health` 核对新增字段是否出现；集中改动、必要时重启（重启会中断 GUI 会话） |
+| R3 | ~~本工程仍无 git~~ **已解决**：2026-09-30 已建立 git 基线（见 `测试记录.md` 第 9 条），P1c 可按提交回退 | 保持「每个 P1 步骤一个提交 + 门禁全绿」的节奏 |
+| R4 | 宿主改动的生效方式**已查清**：DSH 只在启动时产生一次 JS 模块代次；`plugin_manager` 的 disable/enable **复用旧模块**（实测报错与改动前一模一样） | **改了 `plugin-host/entry.ts` 就必须重启 `dsh web`**；每次宿主改动后用 `api-regression.sh` / 离线契约核对，别靠感觉 |
 | R5 | `includeFileMode` 默认改 `cursor` 可能让回答变差（用户感知回退） | 保留 `full` 选项 + 气泡显示附带行数；必要时先灰度（默认 `full`，下一版再切） |
 | R6 | 注册工具会改变所有 agent 的工具面 | 默认关闭 + 文档写明 + 配合 `restrict/guard` |
 | R7 | 用量与成本口径：不传 `sessionId` 时无法进 Harness 归集 | 在 RTLCockpit 自己的对话记录里累计展示；文档说明"不计入 DSH 会话统计" |
 | R8 | **`replayState` 未做往返** → 每轮退化成"全新对话"，可能损失 provider 续跑/缓存复用（**这才是"不进日志"的真实代价**） | §5.6 明确往返要求 + RT-K11 断言；`cacheReadTokens` 做量化验收 |
 | R9 | 上下文裁剪若每轮产生不同前缀，会**打掉前缀缓存**，省了 token 却更贵/更慢 | §5.6 的"按轮成块裁剪 + 只追加"策略；RT-K12 断言前缀一致性 |
-| R10 | 宿主端"构建了但没上线"（重载触发条件不明）→ 误判功能已生效 | 每次宿主改动后核对 `health` 字段；记录里写明"待重载确认"而非"已完成" |
+| R10 | ~~宿主端"构建了但没上线"（触发条件不明）~~ **已查清并工具化**；**新增风险**：`Config` 不是原生 Schemastery 时**激活即失败**，而线上只表现为 404 / "离线演示" | 门禁 **P0-8**（`plugin-contract-check.mjs`：离线打开产物并真调 `apply()`）+ RT-M11；`/rtlcockpit/` 返 404 时先查 `fiberPhase` |
 
 ---
 
@@ -537,11 +565,12 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
    `core/vibeRequest.ts` 的请求构造里；用量记在 RTLCockpit 自己的对话记录中。
 2. **R1｜已决**：**采用方案 A**（2026-09-30 用户确认）。接受"Vibe Chat 对话不进 DSH 会话日志、
    不可 fork/resume"这一边界，并以 §5.6 的 `replayState` 往返 + 前缀稳定把性能/成本损失补回来。
-3. **R3｜仍待决**：是否先建立 git 基线？P1c 要删除 spawn 路径，无版本控制时回退成本偏高。
-4. **R10｜新增待观察**：宿主端改动**是否需要完整重启**。实测证据：线上 `health` 已返回 P0-1 新增的
-   `source`/`drift` 字段（说明宿主被重载过），但**尚未**返回 P1a-1 的 `capabilities` 字段。
-   结论：宿主端存在重载机制但触发条件不完全确定 —— **每次宿主改动后都要用
-   `curl .../vibe/health` 核对字段是否真的上线**，不要假设"构建了就等于生效"。
+3. **R3｜已决**：git 基线已建立（2026-09-30），P1c 可按提交回退。
+4. **R10｜已决**：**宿主改动必须重启 `dsh web`**（DSH 只在启动时产生一次 JS 模块代次；
+   `plugin_manager` 的 disable/enable 会复用旧模块，实测无效）。配套已从"靠人核对 health"
+   升级为**工具化**：门禁 **P0-8** 离线打开产物并真调 `apply()`（23 项），覆盖
+   `Config` schema、路由注册、认证边界 —— "构建成功但插件根本没激活"这类故障
+   不再需要起服务或重启就能拦住。
 
 > **2026-09-30 实测：P0-1 的漂移检测第一次上线就抓到真实不一致** ——
 > `agentDefaultModel`（web profile）= `deepseek-official/deepseek-flash`，

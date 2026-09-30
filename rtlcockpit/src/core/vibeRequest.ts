@@ -190,7 +190,43 @@ export function framesFromChunk(chunk: unknown, provider: string, model: string)
 }
 
 // ------------------------------------------------------------------
-// 3. 模式选择（降级链，见设计稿 §5.4）
+// 3. 进程内调用的请求选项（宿主 `ctx.llm` 的 GenerateOptions 形状）
+// ------------------------------------------------------------------
+
+export interface InProcessOptionsInput {
+  provider: string
+  model: string
+  messages: readonly VibeRequestMessage[]
+  /** 固定系统提示词（走独立字段，不拼进 messages —— 前缀稳定性第一要件） */
+  system?: string
+  reasoningEffort?: string
+  signal?: unknown
+}
+
+/**
+ * 构造进程内 `ctx.llm` 调用的选项对象。
+ *
+ * 之所以做成**纯函数**：两条硬约束必须能被断言锁住，而不是靠人记得 ——
+ *   1. **绝不传 `tools`** ⇒ 模型零工具面。这是方案 A 相对"spawn 一个完整 agent"
+ *      的安全前提（spawn 出来的 dsh 是完整 agent，工具面/权限都不受插件约束）；
+ *   2. **绝不传 `purpose`** ⇒ 契约只允许 `compaction` / `session-title` 两个取值，
+ *      旁路对话不属于任何会话能力。
+ * 谁将来想加 `tools`，会先撞到冒烟断言（RT-M08），从而必须显式改设计而不是悄悄放开。
+ */
+export function buildInProcessOptions(i: InProcessOptionsInput): Record<string, unknown> {
+  const o: Record<string, unknown> = {
+    provider: i.provider,
+    model: i.model,
+    messages: i.messages,
+  }
+  if (i.system) o.system = i.system
+  if (i.reasoningEffort) o.reasoningEffort = i.reasoningEffort
+  if (i.signal !== undefined) o.signal = i.signal
+  return o
+}
+
+// ------------------------------------------------------------------
+// 4. 模式选择（降级链，见设计稿 §5.4）
 // ------------------------------------------------------------------
 
 export type VibeMode = 'in-process' | 'headless' | 'offline'

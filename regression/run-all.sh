@@ -23,12 +23,13 @@ if [ "${1:-}" = "--list" ]; then
   cat <<'EOF'
 P0 门禁检查项（每次改动必跑）：
   P0-1  TypeScript 类型检查（src 用 tsconfig.json；vite/plugin-host 用 tsconfig.node.json）
-  P0-2  冒烟断言（scripts/smoke-test.ts，237+ 项，必须全绿）
+  P0-2  冒烟断言（scripts/smoke-test.ts，358+ 项，必须全绿）
   P0-3  生产构建 + 插件打包（scripts/build-plugin.sh）
   P0-4  红线静态检查（regression/invariants.sh）
   P0-5  真实工程核心回归（regression/core-regression.ts）
   P0-6  真实浏览器 UI 回归（regression/ui-regression.cjs）
   P0-7  插件形态 HTTP 端到端（regression/api-regression.sh）
+  P0-8  插件宿主半契约（regression/plugin-contract-check.mjs，离线：Config/schema/路由/认证边界）
 EOF
   exit 0
 fi
@@ -96,6 +97,12 @@ run P0-6 "真实浏览器 UI 回归" "$OUT/06-ui.log" \
 
 run P0-7 "插件形态 HTTP 端到端" "$OUT/07-api.log" \
   bash -c "bash '$HERE/api-regression.sh'"
+
+# P0-8：离线契约检查。**不需要 dsh web 在跑** —— 这正是它的价值：
+# 本次线上故障（Config 非 Schemastery → 激活失败 → 路由全丢）在
+# 构建成功、冒烟全绿、类型检查通过的情况下发生；只有真的打开产物并调 apply() 才看得见。
+run P0-8 "插件宿主半契约（离线）" "$OUT/08-plugin-contract.log" \
+  bash -c "node '$HERE/plugin-contract-check.mjs'"
 
 # ---- 汇总 ----
 printf '\n\033[1m════════ 汇总 ════════\033[0m\n'

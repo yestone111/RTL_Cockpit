@@ -29,9 +29,12 @@ import {
 import {
   buildVibeRequest, renderFileContext, metaFromFinish,
   encodeVibeFrame, decodeVibeFrames, framesFromChunk, framesFromStream,
-  chooseVibeMode, cacheHitRate,
+  chooseVibeMode, cacheHitRate, buildInProcessOptions,
 } from '../src/core/vibeRequest'
 import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/tokens'
+import {
+  PLUGIN_API_ROUTES, routePluginRequest, isPluginApiPath, isPluginStaticPath,
+} from '../src/core/pluginRoutes'
 import { resolveSimOutDir } from '../src/core/sim'
 import type { ModuleInfo } from '../src/core/types'
 import { computeComplexity } from '../src/core/complexity'
@@ -723,6 +726,23 @@ async function vibeRequestChecks() {
     meta.provider === 'ark-agent-plan-cn' && meta.replayState !== undefined)
   check('replayState 为 undefined 时不写入该字段',
     !('replayState' in metaFromFinish('p', 'm', undefined)))
+
+  // RT-M08：进程内调用的选项必须**零工具面**、不带 purpose
+  const opts = buildInProcessOptions({
+    provider: 'p', model: 'm',
+    messages: [{ role: 'user', content: 'hi' }],
+    system: 'SYS', reasoningEffort: 'high', signal: { aborted: false },
+  })
+  check('进程内选项不含 tools（模型零工具面 = 方案 A 的安全前提）', !('tools' in opts))
+  check('进程内选项不含 purpose（契约只允许 compaction/session-title）', !('purpose' in opts))
+  check('进程内选项带上 provider/model/messages/system/signal',
+    opts.provider === 'p' && opts.model === 'm' && Array.isArray(opts.messages) &&
+    opts.system === 'SYS' && !!opts.signal)
+  check('未给 reasoningEffort / system 时不写入空字段',
+    !('reasoningEffort' in buildInProcessOptions({ provider: 'p', model: 'm', messages: [] })) &&
+    !('system' in buildInProcessOptions({ provider: 'p', model: 'm', messages: [] })))
+  check('signal 为 undefined 时不写入该字段',
+    !('signal' in buildInProcessOptions({ provider: 'p', model: 'm', messages: [] })))
 
   // 角色与 source：user 不带 source，assistant 必须带
   const r1 = buildVibeRequest({
@@ -1430,6 +1450,66 @@ function signalFlowChecks() {
     `去向: ${busFlow.sinks.map(s => s.label).join(',')}`)
 }
 
+function pluginRouteChecks() {
+  console.log('== 宿主路由表与认证边界（DSH 0.2.0 兼容） ==')
+
+  // ① 端点清单必须**逐条**能被分派到 —— 这条断言就是为了拦住
+  //    「源码里加了 /vibe/chat/stream，宿主分派表忘了接线」这类缺陷（它真的发生过：
+  //    前端有回落所以端点一直 404 却没人发现）。
+  for (const r of PLUGIN_API_ROUTES) {
+    check(`${r.method} ${r.path} → ${r.id}`, routePluginRequest(r.method, r.path) === r.id,
+      `实际 ${routePluginRequest(r.method, r.path)}`)
+  }
+
+  // ② 点名回归：流式端点（P1a-2）必须可达
+  check('POST /vibe/chat/stream 命中 vibe-chat-stream 而不是 api-not-found',
+    routePluginRequest('POST', '/api/rtlcockpit/vibe/chat/stream') === 'vibe-chat-stream')
+
+  // ③ 方法不匹配 → 明确 404（不允许静默挂起）
+  check('GET /vibe/chat/stream → api-not-found',
+    routePluginRequest('GET', '/api/rtlcockpit/vibe/chat/stream') === 'api-not-found')
+  check('GET /sim/run → api-not-found',
+    routePluginRequest('GET', '/api/rtlcockpit/sim/run') === 'api-not-found')
+  check('POST /vibe/health → api-not-found',
+    routePluginRequest('POST', '/api/rtlcockpit/vibe/health') === 'api-not-found')
+
+  // ④ 同一路径不同方法必须是两个端点（读/写安全区分）
+  check('fs/file GET 与 POST 是不同端点（读 / 写）',
+    routePluginRequest('GET', '/api/rtlcockpit/fs/file') === 'fs-file-read' &&
+    routePluginRequest('POST', '/api/rtlcockpit/fs/file') === 'fs-file-write')
+
+  // ⑤ 前缀匹配与 webServer 语义一致：不做"半个路径段"的匹配
+  check('/api/rtlcockpit/nope → api-not-found',
+    routePluginRequest('GET', '/api/rtlcockpit/nope') === 'api-not-found')
+  check('路径尾部多一个 / 不算同一端点',
+    routePluginRequest('GET', '/api/rtlcockpit/vibe/health/') === 'api-not-found')
+  check('方法大小写不敏感', routePluginRequest('post', '/api/rtlcockpit/vibe/chat') === 'vibe-chat')
+
+  // ⑥ 静态站点：不是数据面，必须落在 static（且**不**被认证边界拦）
+  check('/rtlcockpit → static', routePluginRequest('GET', '/rtlcockpit') === 'static')
+  check('/rtlcockpit/ → static', routePluginRequest('GET', '/rtlcockpit/') === 'static')
+  check('/rtlcockpit/assets/x.js → static',
+    routePluginRequest('GET', '/rtlcockpit/assets/index-abc.js') === 'static')
+  check('静态站点不被判为 API（否则页面在没有 Cookie 时彻底打不开）',
+    !isPluginApiPath('/rtlcockpit') && !isPluginApiPath('/rtlcockpit/') &&
+    !isPluginApiPath('/rtlcockpit/assets/index-abc.js'))
+  check('isPluginStaticPath 与 isPluginApiPath 互不包含',
+    isPluginStaticPath('/rtlcockpit/') && !isPluginStaticPath('/api/rtlcockpit/vibe/health') &&
+    isPluginApiPath('/api/rtlcockpit/vibe/health') && !isPluginApiPath('/rtlcockpit/'))
+
+  // ⑦ 认证边界判据必须是"段对齐"的前缀：/api/rtlcockpitX 不是本插件的 API
+  check('API 前缀本身被判为 API', isPluginApiPath('/api/rtlcockpit'))
+  check('API 前缀段对齐：/api/rtlcockpitX 不算 API（与 webServer 前缀语义一致）',
+    !isPluginApiPath('/api/rtlcockpitX') && !isPluginApiPath('/api/rtlcockpitX/fs/file'))
+  check('无关路径既不是 API 也不是静态',
+    routePluginRequest('GET', '/api/other') === 'not-found' && !isPluginApiPath('/api/other'))
+
+  // ⑧ 路由表本身不允许重复（重复即配置错误，host 侧 prefix 注册会抛）
+  const keys = PLUGIN_API_ROUTES.map(r => `${r.method} ${r.path}`)
+  check('路由表无重复条目', new Set(keys).size === keys.length,
+    keys.filter((k, i) => keys.indexOf(k) !== i).join(','))
+}
+
 main()
 async function main() {
   fileTreeChecks()
@@ -1452,7 +1532,29 @@ async function main() {
   flowLayoutChecks()
   signalChainChecks()
   diffChecks()
+  pluginRouteChecks()
   await chatChecks()
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
+
+  // 断言数下限（RT-A02 / 红线 IN-06 的**运行时**口径）。
+  // 为什么放在这里而不是只靠 invariants.sh：循环里生成的断言（RT-M12 的端点覆盖）
+  // 静态只数得到 1 个调用点，运行时却展开成 N 条 —— 静态数无法表达"实际跑了多少条"。
+  const min = readSmokeMin()
+  if (min !== null && pass < min) {
+    console.log(`❌ 断言数 ${pass} 少于基线下限 ${min}（不允许删断言让它变绿）`)
+    process.exit(1)
+  }
+  if (min !== null) console.log(`断言数基线：${pass} ≥ ${min} ✅`)
   process.exit(fail > 0 ? 1 : 0)
+}
+
+/** 读取 regression/baseline.json 的 smokeMin（运行时断言数下限）；读不到返回 null */
+function readSmokeMin(): number | null {
+  try {
+    const raw = readFileSync(join(process.cwd(), '..', 'regression', 'baseline.json'), 'utf-8')
+    const m = /"smokeMin"\s*:\s*(\d+)/.exec(raw)
+    return m ? Number(m[1]) : null
+  } catch {
+    return null
+  }
 }

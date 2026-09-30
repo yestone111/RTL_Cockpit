@@ -1,0 +1,192 @@
+// 插件宿主半契约检查（离线，不需要 dsh web 在跑）
+//
+// 为什么需要它：2026-09-30 升级到 DSH 0.2.0-rc.2 后，插件把 `Config` 写成了
+// JSON Schema 字面量，而 cordis 激活时执行 `Config['~standard'].validate(config)`
+// → `TypeError: Cannot read properties of undefined (reading 'validate')`
+// → fiberPhase=failed → **两条路由一个都没注册** → 线上 `/rtlcockpit/` 404、
+// API 401。整个故障在"构建成功、冒烟全绿、类型检查通过"的情况下发生，
+// 因为**没有任何检查打开过产物、更没调用过 apply()**。
+//
+// 本脚本因此做两件事：
+//   ① 静态契约：导出齐全、`Config` 是原生 Schemastery schema、默认值可校验；
+//   ② 运行时契约：用真实 `http` 服务器 + 桩 ctx 真的调 `apply()`，
+//      断言两条前缀路由注册成功、路由分派正确、**认证边界真的拦得住**。
+//
+// 用法：node regression/plugin-contract-check.mjs [插件目录]
+// 退出码：0 全通过；1 有失败；3 产物不存在（未构建）
+
+import { createServer } from 'node:http'
+
+const HERE = new URL('.', import.meta.url).pathname.replace(/\/$/, '')
+const PLUGIN_DIR = process.argv[2]
+  ?? process.env.RTL_REG_PLUGIN
+  ?? `${HERE}/../rtlcockpit-plugin`
+const ENTRY = `${PLUGIN_DIR}/lib/index.js`
+
+const IS_NATIVE_SCHEMA = (v) => v !== null && (typeof v === 'object' || typeof v === 'function')
+  && Reflect.get(v, Symbol.for('schemastery')) === true
+  && typeof Reflect.get(v, 'type') === 'string'
+  && Reflect.get(v, 'meta') !== null && typeof Reflect.get(v, 'meta') === 'object'
+
+let pass = 0, fail = 0
+const ok = (m) => { console.log(`  \x1b[32m✅\x1b[0m ${m}`); pass++ }
+const bad = (m, extra) => { console.log(`  \x1b[31m❌\x1b[0m ${m}`); if (extra) console.log(`       ↳ ${extra}`); fail++ }
+const check = (m, cond, extra) => (cond ? ok(m) : bad(m, extra))
+
+let mod
+try {
+  mod = await import(ENTRY)
+} catch (e) {
+  console.log(`  \x1b[33m⚠ SKIP\x1b[0m 插件产物不可加载（${ENTRY}）—— 先跑 scripts/build-plugin.sh`)
+  console.log(`       ↳ ${e.message}`)
+  process.exit(3)
+}
+
+console.log('== 插件宿主半契约（RT-M11 静态部分） ==')
+check('导出 name/inject/apply', mod.name === 'rtlcockpit'
+  && Array.isArray(mod.inject) && mod.inject.includes('webServer')
+  && typeof mod.apply === 'function',
+  `name=${mod.name} inject=${JSON.stringify(mod.inject)} apply=${typeof mod.apply}`)
+
+const C = mod.Config
+check('声明了 Config', C !== undefined && C !== null)
+// 这一条就是本次线上故障的根因判据：DSH 会检查 isNativeConfigSchema，
+// 并在激活时调用 Config['~standard'].validate()
+if (C) {
+  check('Config 是原生 Schemastery schema（isNativeConfigSchema 的判据）',
+    IS_NATIVE_SCHEMA(C),
+    'JSON Schema 字面量会让插件激活失败（fiberPhase=failed，路由全部丢失）')
+  check('Config 有 ~standard.validate（cordis resolveConfig 依赖）',
+    typeof C['~standard']?.validate === 'function')
+  try {
+    const r = C['~standard'].validate(undefined)
+    const v = r?.issues ? undefined : r?.value
+    check('Config 对"行内不写 config"可校验并回填默认值',
+      v !== undefined && typeof v.useInProcessLlm === 'boolean'
+      && typeof v.chatTimeoutMs === 'number' && typeof v.rtlTools?.enabled === 'boolean',
+      JSON.stringify(v ?? r?.issues))
+    check('Config 默认 requireBrowserAuth=true（认证边界默认开启）', v?.requireBrowserAuth === true,
+      String(v?.requireBrowserAuth))
+    // 部署策略 vs 用户偏好：这两个属于浏览器 CockpitConfig，不该出现在宿主 Config 里
+    check('Config 不含 includeFileMode（属浏览器用户偏好，避免双源）', v !== undefined && !('includeFileMode' in v))
+    check('Config 不含 maxContextTokens（同上）', v !== undefined && !('maxContextTokens' in v))
+  } catch (e) {
+    bad('Config 校验抛异常', e.message)
+  }
+}
+
+// ---- 运行时契约：真起一个 http 服务器，用桩 ctx 调 apply() ----
+console.log('\n== 插件宿主半契约（RT-M12 运行时部分） ==')
+
+async function withServer ({ rejection, config } = {}) {
+  const routes = new Map()
+  const conn = rejection === undefined ? undefined : { requestRejection: () => rejection }
+  const ctx = {
+    get: (k) => (k === 'connection' ? conn : undefined),
+    effect: (fn) => { fn(); return () => {} },
+    webServer: {
+      register: (route) => {
+        if (routes.has(route.path)) throw new Error(`duplicate route ${route.path}`)
+        routes.set(route.path, route)
+        return () => routes.delete(route.path)
+      },
+    },
+  }
+  mod.apply(ctx, config ?? {})
+  // 与 dsh-host-webserver 一致：最长前缀匹配
+  const resolve = (pathname) => {
+    let best
+    for (const [prefix, route] of routes) {
+      if (pathname !== prefix && !pathname.startsWith(`${prefix}/`)) continue
+      if (!best || prefix.length > best.prefix.length) best = { prefix, route }
+    }
+    return best?.route
+  }
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    const route = resolve(url.pathname)
+    if (!route) { res.statusCode = 404; res.end('no route'); return }
+    Promise.resolve(route.handler(req, res)).catch((e) => { res.statusCode = 500; res.end(String(e)) })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${server.address().port}`
+  return { base, routes, close: () => new Promise((r) => server.close(r)) }
+}
+
+// ① 无 connection 服务（非 web profile）：插件必须能加载，路由都注册，API 不被拦
+{
+  const s = await withServer()
+  check('apply() 注册了两条前缀路由（/rtlcockpit 与 /api/rtlcockpit）',
+    s.routes.has('/rtlcockpit') && s.routes.has('/api/rtlcockpit'),
+    [...s.routes.keys()].join(','))
+  const shell = await fetch(`${s.base}/rtlcockpit/`)
+  check('静态站点可服务（无 Cookie 也开放）', shell.ok, `HTTP ${shell.status}`)
+  const nope = await fetch(`${s.base}/api/rtlcockpit/nope`)
+  check('未知 API 子路径 → 明确 404（不挂起）', nope.status === 404, `HTTP ${nope.status}`)
+  const wrongMethod = await fetch(`${s.base}/api/rtlcockpit/sim/run`)
+  check('方法不匹配 → 404（GET 不是 sim/run 的方法）', wrongMethod.status === 404, `HTTP ${wrongMethod.status}`)
+  // 流式端点必须被分派到 handleVibe，而不是掉进"未知子路径"：
+  // 空 task 且无 llm 时会走 headless 兜底并因缺 task 回 400，总之**不是 404**。
+  const stream = await fetch(`${s.base}/api/rtlcockpit/vibe/chat/stream`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  })
+  check('POST /vibe/chat/stream 被分派（不是 404）', stream.status !== 404, `HTTP ${stream.status}`)
+  await s.close()
+}
+
+// ② connection 判定未认证：API 必须被拦，静态站点不受影响
+{
+  const s = await withServer({ rejection: 401 })
+  const api = await fetch(`${s.base}/api/rtlcockpit/vibe/health`)
+  const body = await api.text()
+  check('未认证时 API → 401', api.status === 401, `HTTP ${api.status}`)
+  check('401 响应体是本插件的 UNAUTHENTICATED（可与 DSH 自身 /api 的 401 区分）',
+    body.includes('UNAUTHENTICATED'), body.slice(0, 120))
+  const shell = await fetch(`${s.base}/rtlcockpit/`)
+  check('未认证不影响静态站点（页面仍可打开）', shell.ok, `HTTP ${shell.status}`)
+  for (const p of ['/api/rtlcockpit/fs/file', '/api/rtlcockpit/fs/tree', '/api/rtlcockpit/sim/run',
+    '/api/rtlcockpit/workspace/tree', '/api/rtlcockpit/vibe/chat']) {
+    const r = await fetch(`${s.base}${p}`)
+    check(`未认证时 ${p} 被拦（读/写/执行面都覆盖）`, r.status === 401, `HTTP ${r.status}`)
+  }
+  await s.close()
+}
+
+// ③ requireBrowserAuth=false（本地自动化/无 web 载体的 profile）：显式放行
+{
+  const s = await withServer({ rejection: 401, config: { requireBrowserAuth: false } })
+  const nope = await fetch(`${s.base}/api/rtlcockpit/nope`)
+  check('requireBrowserAuth=false 时不拦（放行到路由层 → 404）', nope.status === 404, `HTTP ${nope.status}`)
+  await s.close()
+}
+
+// ④ 认证判定抛异常时必须按"未认证"处理，绝不静默放行
+{
+  const routes = new Map()
+  const ctx = {
+    get: (k) => (k === 'connection' ? { requestRejection: () => { throw new Error('boom') } } : undefined),
+    effect: (fn) => { fn(); return () => {} },
+    webServer: { register: (r) => { routes.set(r.path, r); return () => {} } },
+  }
+  mod.apply(ctx, {})
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1')
+    let best
+    for (const [prefix, route] of routes) {
+      if (url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)) {
+        if (!best || prefix.length > best[0].length) best = [prefix, route]
+      }
+    }
+    if (!best) { res.statusCode = 404; res.end(); return }
+    Promise.resolve(best[1].handler(req, res)).catch(() => { res.statusCode = 500; res.end() })
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const api = await fetch(`${base}/api/rtlcockpit/nope`)
+  check('认证判定异常时按未认证处理（fail-closed，不静默放行）', api.status === 401, `HTTP ${api.status}`)
+  await new Promise((r) => server.close(r))
+}
+
+console.log()
+console.log(`插件宿主半契约：\x1b[32m${pass} 通过\x1b[0m / \x1b[31m${fail} 失败\x1b[0m`)
+process.exit(fail > 0 ? 1 : 0)
