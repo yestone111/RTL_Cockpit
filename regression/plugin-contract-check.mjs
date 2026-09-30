@@ -250,8 +250,51 @@ async function withServer ({ rejection, config, llm, selection } = {}) {
     o !== undefined && !('tools' in o) && !('purpose' in o), JSON.stringify(Object.keys(o ?? {})))
   check('stream 选项带 messages 与 system',
     Array.isArray(o?.messages) && o.messages.length === 1 && o.system === 'SYS')
+  // 消息必须是 ctx.llm 要求的形状 —— 2026-09-30 实测：写成 { role, content:'字符串' }
+  // 时 provider 直接失败（TRANSPORT，11ms 本地即失败），而离线桩若只看"有没有 messages"
+  // 是抓不到的。这里按真实契约逐项校验。
+  check('消息 content 是 ContentBlock 数组（不是裸字符串）',
+    Array.isArray(o?.messages?.[0]?.content) && o.messages[0].content[0]?.type === 'text',
+    JSON.stringify(o?.messages?.[0]))
+  check('user 消息不带 id / source（RequestUserInput 契约）',
+    o?.messages?.[0]?.id === undefined && o?.messages?.[0]?.source === undefined,
+    JSON.stringify(o?.messages?.[0]))
   check('reasoningEffort 在 prepareCall 阶段提交（request controls 不留到 stream 阶段）',
     captured.callConfig?.reasoningEffort === 'high', JSON.stringify(captured.callConfig))
+  await s.close()
+}
+
+// ⑤b 带历史（含 assistant）时的消息形状：assistant 必须带 id + source.kind=model
+{
+  let opts
+  const llm = {
+    stream: () => { throw new Error('unused') },
+    prepareCall: async (cfg) => ({
+      config: Object.freeze({ provider: cfg.provider, model: cfg.model }),
+      stream: (o) => { opts = o; return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })() },
+    }),
+  }
+  const selection = { currentSelection: () => ({ provider: 'sp', model: 'sm' }) }
+  const s = await withServer({ llm, selection })
+  await (await fetch(`${s.base}/api/rtlcockpit/vibe/chat/stream`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      messages: [
+        { role: 'user', content: '第一问' },
+        { role: 'assistant', content: '第一答', source: { provider: 'sp', model: 'sm', replayState: { t: 9 } } },
+        { role: 'user', content: '第二问' },
+      ],
+    }),
+  })).text()
+  const a = opts?.messages?.[1]
+  check('assistant 消息带 id 与 source.kind=model / provider / model',
+    typeof a?.id === 'string' && a?.source?.kind === 'model' && a?.source?.provider === 'sp' && a?.source?.model === 'sm',
+    JSON.stringify(a))
+  check('assistant 的 replayState 原样回传（RT-K11 的载体）',
+    a?.source?.replayState?.t === 9, JSON.stringify(a?.source))
+  check('assistant 的 content 同样是 ContentBlock 数组',
+    Array.isArray(a?.content) && a.content[0]?.type === 'text' && a.content[0].text === '第一答',
+    JSON.stringify(a?.content))
   await s.close()
 }
 

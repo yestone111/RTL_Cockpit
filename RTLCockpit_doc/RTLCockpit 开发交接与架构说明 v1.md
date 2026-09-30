@@ -20,7 +20,7 @@ cd ~/work/fpga_work_plant/rtlcockpit && npm install
 dsh --profile rtl "1+1=?"          # 能回答即可
 
 # ③ 改代码 → 跑回归门禁 → 构建 → 装插件
-bash ../regression/run-all.sh      # P0 门禁：类型+358 断言+红线+核心回归+离线插件契约+真实浏览器 UI+插件 HTTP
+bash ../regression/run-all.sh      # P0 门禁：类型+379 断言+红线+核心回归+离线插件契约+真实浏览器 UI+插件 HTTP
 #   也可只跑单项：npm run test:ui（真实浏览器可见性回归）
 #                 node ../regression/plugin-contract-check.mjs（离线插件契约，不用起服务）
 ./scripts/build-plugin.sh          # 生产构建 + 打包插件到 ../rtlcockpit-plugin
@@ -230,13 +230,15 @@ node regression/plugin-contract-check.mjs         # 离线：打开产物 + 真�
    `regression/ui-regression.cjs` 的视口或断言（**纯单元断言抓不住"看不见"**）；
 4. 查 `regression/回归清单.md` §1「改动 → 必跑映射」，确定本次必须跑的项；
 5. **`bash ../regression/run-all.sh`**（P0 门禁：**双份类型检查（src + vite/plugin-host）** +
-   358 断言 + 红线（IN-01…IN-08） + 真实工程核心回归 + **离线插件契约(P0-8)** + 真实浏览器 UI + 插件 HTTP）；
+   379 断言 + 红线（IN-01…IN-08） + 真实工程核心回归 + **离线插件契约(P0-8)** + 真实浏览器 UI + 插件 HTTP）；
    发版前用 `RTL_REG_STRICT=1`；
 6. `./scripts/build-plugin.sh`；
-7. 浏览器 Ctrl+F5 验证（宿主端改动才重启 dsh web）；标签页标题的**构建号**即本次版本标识；
+7. 浏览器 Ctrl+F5 验证（宿主端改动须**重启 `dsh web`**）；标签页标题的**构建号**即本次版本标识；
+   若改了**模型调用路径**，还要跑真机实测：`node regression/inprocess-live-check.mjs`
+   （会花 token，但这是唯一能证明 provider 真的接受我们请求形状的办法）；
 8. 在 `regression/测试记录.md` 追加一行记录（含构建号、门禁结果、人工项、遗留）。
 
-### 6.2 测试地图（358 项断言，`scripts/smoke-test.ts`）
+### 6.2 测试地图（379 项断言，`scripts/smoke-test.ts`）
 
 | 分区       | 覆盖                                                            |
 | -------- | ------------------------------------------------------------- |
@@ -313,6 +315,13 @@ node regression/plugin-contract-check.mjs         # 离线：打开产物 + 真�
 | **宿主端改动指望热更** | disable/enable 插件后行为仍是旧的，甚至报错一模一样 | DSH **只在启动时产生一次 JS 模块代次**；`plugin_manager set_plugin` 复用旧模块（实测：报错仍是改动前的 `validate` TypeError）。**改了 `plugin-host/entry.ts` 就必须重启 `dsh web`** —— 这也是为什么 P0-8 要做成**离线**检查：不依赖任何重启就能拦住这类错误 |
 | **"加了端点却没人发现是 404"** | 前端有回落（`/vibe/chat/stream` 404 → 自动改调 `/vibe/chat`），功能"看起来正常" | 端点清单抽成 `core/pluginRoutes.ts` 纯函数表，冒烟逐条断言"声明即分派"（RT-M12）；线上再用 RT-M09 核对是否已上线 |
 | **红线 8 只挡相对路径** | 绝对路径指向包内 `sample-rtl` 时照样写盘（dev 中间件一直是对的 → 两形态不等价） | 写前必须 `isInside(SAMPLE_DIR, resolve(path))`；`invariants.sh` IN-05 已改为扫这条**绝对路径**守卫，回归 RT-M05 用绝对路径用例 |
+| **消息形状写错（`content` 不是数组）** | 进程内对话**空回答**：5ms 结束、零正文零 usage、只有一个 done；宿主只报 `DeepSeek Messages transport failed`(TRANSPORT) | `GenerateOptions.messages` 的 `content` 必须是 **`ContentBlock[]`**（`{type:'text',text}`）；`RequestUserInput` 不得带 `id`/`source`；**assistant 必须带 `id` + `source:{kind:'model',provider,model,replayState?}`**。用 `core/vibeRequest.ts: toRequestMessages()`，并由 RT-M14 冒烟 + P0-8 离线契约断言形状（不要"看起来对"就发） |
+| **stream 选项没继承 `prepared.config`** | 报 `INVALID_PREPARED_CALL: prepared LLM call config changed before adapter dispatch` | `prepareCall()` 会补齐 `maxTokens`/`reasoningEffort` 等默认值，`prepared.stream()` 派发前用 `callConfigEquals` 校验 → **必须 `{...prepared.config, messages, system, signal}`**；request controls 放 prepareCall 阶段 |
+| **`finish(error)` 被静默丢掉** | 模型侧失败 = "一条空回答 + 静默结束"，用户无从判断 | `framesFromChunk` 必须把 `reason.kind === 'error'` 翻译成 error 帧（带 `failure.message`/`code`）；`aborted` 只标记结束原因、不报错 |
+| **用 `req.on('close')` 判断客户端断开** | **每一轮**对话都在模型调用开始前被取消（实测该事件在"请求体读完"时就触发，+19ms） | 用 `res.on('close')` + `!res.writableEnded` 判断"连接提前断开"；正常读完时 `writableEnded` 为 true，不会误取消 |
+| **缓存命中率算出 >100%** | 命中率显示 10000% 之类，看起来像 bug | DSH `TokenUsage` 是 **DISJOINT** 计数（`inputTokens` 只是未命中部分）→ 分母 = `input + cacheRead + cacheWrite` |
+| **agent 用"脱离会话的脚本"重启 `dsh web`** | 脚本杀掉宿主后自己也死（`setsid nohup` 也未能幸免）→ **服务没起来、端口空着**，得人工救 | **重启必须由人在终端做**（`dsh web`）。要真机验证新宿主端又不想中断当前会话，就起一个**隔离实例**：`dsh web --host 127.0.0.1 --port 3099 --no-open`，再用 `RTL_REG_BASE=http://127.0.0.1:3099` 跑门禁/实测 |
+| **`pkill -f "dsh web --port 3099"` 杀掉自己** | 执行该命令的 `bash -c` 命令行里也含这个字符串 → 自己被 SIGTERM | 按**端口**定位进程再杀：`PIDS=$(ss -ltnp \| grep ':3099' \| grep -oE 'pid=[0-9]+' \| cut -d= -f2)` |
 | **回归脚本在 0.2.0 下全线 401** | `api-regression.sh` / Playwright 打到的都是 DSH 的认证 401，看着像插件坏了 | 二者都要自带会话 Cookie：`regression/dsh-cookie.mjs` 按 DSH 自己的算法（`v1.<b64url(payload)>.<hmac>` + `dsh-auth-<sha256(authority)>` 名）从 `~/.dsh/.credentials.yaml` 的 `client-connection/browser-session` 密钥派生；DSH 改格式时它会**响亮失败**（这是期望行为） |
 
 ---
@@ -334,10 +343,10 @@ node regression/plugin-contract-check.mjs         # 离线：打开产物 + 真�
 
 ## 9. 交接自检清单（换机器后照着做）
 
-- [ ] `npm install` 通过，`npm run test:smoke` **358 项全绿**（并自查断言数基线）
+- [ ] `npm install` 通过，`npm run test:smoke` **379 项全绿**（并自查断言数基线）
 - [ ] `npm run check`（前端 + **宿主/中间件**两套类型检查）均通过
 - [ ] `npm run build`（tsc + vite）通过
-- [ ] `node regression/plugin-contract-check.mjs` **23 项全绿**（离线：Config 是原生 Schemastery、路由注册、认证边界）
+- [ ] `node regression/plugin-contract-check.mjs` **39 项全绿**（离线：Config schema、路由注册、认证边界、**消息形状**、零工具面、取消）
 - [ ] `dsh --profile rtl "1+1=?"` 能回答，且模型与主 profile 一致
 - [ ] `./scripts/build-plugin.sh` 产物齐全（lib/static/sample-rtl）
 - [ ] `dsh plugin --profile web add <插件绝对路径>` 成功，**重启 `dsh web`**，然后逐项核对：
@@ -347,3 +356,128 @@ node regression/plugin-contract-check.mjs         # 离线：打开产物 + 真�
   - [ ] `bash regression/api-regression.sh` 全绿（RT-M01…M12）
 - [ ] 浏览器打开 `http://127.0.0.1:3080/rtlcockpit/`，右下角能看到 🧭 按钮
 - [ ] 用真实工程验证：文件树、框图四视图、信号弹窗编辑、Vibe Coding 绿灯 + 顶栏「进程内」标记
+
+---
+
+## 10. 换机器 / 换人：资产清单与开工步骤
+
+> **先看这一节。** 仓库里**只有源码、文档、回归体系**；插件产物、依赖、DSH profile、
+> 凭据、真实回归工程都**不在 git 里**，新机器必须重建，否则门禁会 SKIP 或跑不起来。
+
+### 10.1 什么跟仓库走（`git clone` 即得）
+
+- `rtlcockpit/{src,plugin-host,vite,scripts,public,package.json,tsconfig*.json}`
+- `RTLCockpit_doc/**`（产品手册、交接说明、实施计划、P1 设计稿）
+- `regression/**`（清单、测试记录、run-all/invariants/core-regression/ui-regression/api-regression、
+  `plugin-contract-check.mjs`、`inprocess-live-check.mjs`、`dsh-cookie.mjs`、`baseline.json`）
+- `rtlcockpit-plugin/{package.json,cordis.patch.yml,README.md,LICENSE}`（**包清单**在 git 里）
+
+### 10.2 什么不跟仓库走（新机器必须重建）
+
+| 项 | 重建方式 | 不做的后果 |
+| -- | -------- | ---------- |
+| `rtlcockpit/node_modules` | `cd rtlcockpit && npm install`（**不要**从旧机拷，原生包不兼容） | 什么都跑不了 |
+| `rtlcockpit/dist`、`rtlcockpit-plugin/{lib,static,sample-rtl}` | `cd rtlcockpit && ./scripts/build-plugin.sh` | 插件不完整、页面空白 |
+| `regression/.tools/`（Playwright + Chromium，~285MB） | `bash regression/setup-ui.sh`（需联网） | **P0-6 会 SKIP** |
+| **真实回归工程**（仓库外！）`/home/killzone/work/FFN/rtl_prj_0929_morning/rtl_prj/rtl`（65 文件 / 235 实例） | 一并拷到同路径，或设 `RTL_REG_PROJECT=<路径>` | **P0-5 会 SKIP、P0-6 退回示例工程**（R1 的防线等于没了） |
+| DSH 本体 **0.2.0-rc.2** | 按原方式装/npx；**版本要钉住** | 0.1.x 与 0.2.x 的插件契约不同（`Config` schema、浏览器认证），换了版本行为会变 |
+| profile `web` / `rtl` 的 bundle 与 patch | 见 §10.4（**必须重建**） | 插件不被加载、模型不对 |
+| `~/.dsh/.credentials.yaml` 里的 API Key（`DEEPSEEK_API_KEY` / `ARK_AGENT_PLAN_CN_API_KEY`） | 在新机器重新配置（**不要把旧机凭据文件当通用资产传播**） | 模型调用 401 |
+| 端口与服务 | 人手动 `dsh web` | — |
+
+### 10.3 新机器开工步骤（照序做）
+
+```bash
+# 1) 取仓库与"仓库外"的真实回归工程
+git clone <repo> fpga_work_plant && cd fpga_work_plant
+#     并把 rtl_prj_0929_morning/rtl_prj/rtl 放到同路径（或记下新路径备 RTL_REG_PROJECT）
+
+# 2) 前端依赖
+cd rtlcockpit && npm install
+
+# 3) 装好 DSH 0.2.0-rc.2，先让它能起（会打印带 token 的登录地址）
+dsh web --host 127.0.0.1 --port 3080 --no-open
+
+# 4) 重建两个 profile（见 §10.4 的两段 YAML），并装入 provider 与插件
+dsh plugin --profile web add @volcengine/ark-plan-api
+cd .. && ./rtlcockpit/scripts/build-plugin.sh
+dsh plugin --profile web add "$(pwd)/rtlcockpit-plugin"
+
+# 5) 重启 dsh web（宿主端只在进程启动时加载一次；重启请人在终端做）
+#    然后核对三条（详见 §5 的"怎么一眼看出插件是否真的激活了"）
+COOKIE=$(node regression/dsh-cookie.mjs)
+curl -s -o /dev/null -w '%{http_code}\n' localhost:3080/rtlcockpit/                        # 期望 200
+curl -s -o /dev/null -w '%{http_code}\n' localhost:3080/api/rtlcockpit/vibe/health         # 期望 401
+curl -s -H "Cookie: $COOKIE" localhost:3080/api/rtlcockpit/vibe/health                       # 期望 "mode":"in-process"
+
+# 6) 离线契约（不用起服务、不花 token）—— 先过这个再谈别的
+node regression/plugin-contract-check.mjs        # 期望 39/39
+
+# 7) 回归门禁（P0-6 需要先 setup-ui.sh）
+bash regression/setup-ui.sh
+bash regression/run-all.sh                       # 期望 8 PASS / 0 FAIL / 0 SKIP
+
+# 8) 真机链路实测（会花 token，约 2 轮小对话）
+node regression/inprocess-live-check.mjs         # 期望 15 通过 / 0 失败
+```
+
+> 想在不重启主实例的前提下验证新宿主端：`dsh web --host 127.0.0.1 --port 3099 --no-open`，
+> 然后 `RTL_REG_BASE=http://127.0.0.1:3099 bash regression/run-all.sh`。
+> **杀实例要按端口定位**（见 §7 最后两条）。
+
+### 10.4 必须重建的 profile 配置（原样抄）
+
+`~/.dsh/profiles/web/package.json` 的 `dsh.profile.bundles` 至少包含：
+`@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`、`dsh-drop-caret`、`dsh-webview-clipboard`、
+`@volcengine/ark-plan-api`、**`rtlcockpit`**。
+
+`~/.dsh/profiles/web/cordis.patch.yml`（模型与 provider；`rtlcockpit` 的部署策略旋钮也在这里）：
+
+```yaml
+- insert:
+    - id: token-stats
+      name: dsh-token-stats
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+    reasoningEffort: high
+- id: llm-deepseek
+  name: "@deepseek-ai/dsh-llm-deepseek-api-key"
+  config:
+    models:
+      - id: deepseek-flash
+        name: DeepSeek-V41-Flash
+        contextWindow: 1000000
+        inputModalities: [text, image]
+        systemPromptUpdate: in-history
+# ---- RTLCockpit 部署策略（可选；不写则全用默认值）----
+# - id: rtlcockpit
+#   name: rtlcockpit
+#   config:
+#     useInProcessLlm: true
+#     requireBrowserAuth: true
+#     rtlTools: { enabled: false }
+```
+
+`~/.dsh/profiles/rtl/cordis.patch.yml`（**P1c 退役前的兜底链路**；模型与主 profile 不一致会在 UI 上
+报"⚠ 模型不一致"，这正是 P1c 要消除的漂移）：
+
+```yaml
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: ark-agent-plan-cn
+    model: doubao-seed-evolving
+```
+
+### 10.5 当前状态一句话（2026-09-30 交接时点）
+
+- **门禁 8/8 全绿**（含真实浏览器 UI、插件 HTTP、离线契约 39/39）；冒烟 379；红线 10/10。
+- **进程内链路已真机验证**：真实回答、真实 `usage`、`replayState` 往返、中途取消；
+  首字节 **824ms**（对比 spawn 时代的 3–4s 冷启动）。
+- **本机 `:3080` 实例落后一版宿主端**（验证是在隔离实例 `:3099` 上做的）→ 重启即一致。
+- **待做**：P1a-4（`rtlTools`，默认关闭）→ P1b（文档标 legacy）→ **P1c（删 spawn、退役 `rtl` profile）**；
+  之后是用户选定的"分析能力深化"（信号流向细化 / 时钟 MUX 推导 / Verilator）。
+- 最新两条记录：`regression/测试记录.md` 第 11、12 条。

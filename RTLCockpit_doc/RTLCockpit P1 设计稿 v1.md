@@ -21,8 +21,21 @@
 >    `src/core/pluginRoutes.ts`，用 **RT-M12** 逐条断言"声明即分派"。
 > 3. 另两处（插件 API 面绕过 0.2.0 的浏览器认证 → 新增 `Config.requireBrowserAuth` +
 >    `connection.requestRejection()` 围栏；宿主端 `fs/file` 未挡绝对路径 → 红线 8 补齐）见第 11 条。
-> 4. §5.5 的**分层修正已落地**：宿主 `Config` 只保留部署策略，已**移除** `includeFileMode`/`maxContextTokens`
->    （归浏览器 `CockpitConfig.vibeChat`），避免"两处都能配同一个开关"。
+ 4. §5.5 的**分层修正已落地**：宿主 `Config` 只保留部署策略，已**移除** `includeFileMode`/`maxContextTokens`
+    （归浏览器 `CockpitConfig.vibeChat`），避免"两处都能配同一个开关"。
+ 5. **P1a-2 此前从未被真机验证过** —— 端点因路由漏接一直是 404，前端又有回落，所以"完成"是假的。
+    重启后真机实测接连抓到 3 个缺陷（全部已修，见下 §5.2 与 §5.8）：
+    `INVALID_PREPARED_CALL`（stream 选项没继承 `prepared.config`）、
+    **消息形状错误**（`content` 必须是 `ContentBlock[]`；assistant 必须带 `id`+`source`）、
+    以及 `req.on('close')` 导致"每一轮都在模型调用前被取消"。
+    **现状（2026-09-30 实测，:3099 隔离实例）**：`RT-M13` **15 通过 / 0 失败 / 1 跳过** ——
+    真实回答 + 真实 `usage`（`inputTokens=64, outputTokens=107, totalTokens=171`）+
+    `replayState` 回传 + 中途取消生效 + **首字节 824ms**（对比 spawn 时代的 3–4s 进程冷启动）。
+    `cacheReadTokens=0`（该 provider 本轮未报前缀缓存命中）→ 命中率曲线待后续观察。
+ 6. **§5.6 的缓存命中率公式是错的**：设计稿写 `cacheReadTokens / inputTokens`，但 DSH 的
+    `TokenUsage` 明确是 **DISJOINT** 计数（`inputTokens` 只是"未命中"部分，
+    billed input = input + cacheRead + cacheWrite）。按原公式会算出 >100%（例：未命中 10 + 命中 1000
+    → "命中率 10000%"）。已改为 `cacheRead / (input + cacheRead + cacheWrite)`，并加断言。
 >
 > 上游：`RTLCockpit_doc/RTLCockpit 开发交接与架构说明 v1.md`（红线与已知坑）、
 > `regression/回归清单.md`（门禁项）、`regression/测试记录.md` 第 6/9/10/11 条。
@@ -270,12 +283,18 @@ Content-Type: application/x-ndjson         （每行一个 JSON 帧；SSE 亦可
 const llm = ctx.get('llm')
 const sel = ctx.get('agentDefaultModel')?.currentSelection?.()
 
-const prepared = await llm.prepareCall({ provider: sel.provider, model: sel.model })
+// ⚠ request controls（reasoningEffort 等）要在 prepareCall 阶段给：它会补齐默认值并校验档位能力
+const prepared = await llm.prepareCall(
+  { provider: sel.provider, model: sel.model, ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}) },
+  ac.signal,
+)
 const ac = new AbortController()
-req.on('close', () => ac.abort())            // 客户端断开/取消 → 取消模型调用（G2）
+// ⚠ **不要用 req.on('close')**：实测它在"请求体读完"时就触发（+19ms），
+//   模型调用还没开始就被 cancel 掉。正确判据是 res 的 close 且 !res.writableEnded。
+res.on('close', () => { if (!res.writableEnded) ac.abort() })
 
 for await (const chunk of prepared.stream({
-  provider: sel.provider, model: sel.model,
+  ...prepared.config,                       // ⚠ 必须继承已解析配置，否则 callConfigEquals 拒绝派发
   system: VIBE_SYSTEM_PROMPT,               // ← 走 system 字段，不再塞进 messages
   messages: toRequestMessages(history, userText),
   signal: ac.signal,
@@ -288,8 +307,16 @@ for await (const chunk of prepared.stream({
 }
 ```
 
-> `toRequestMessages` 的**具体消息形状**（`MessageBase.content` 的 ContentBlock 结构）在实施时
-> 从 `lib/types/**/*.d.ts` 确认后落地 —— 本稿不臆造类型。
+> **`toRequestMessages` 的具体消息形状（风险 R2）已于 2026-09-30 从实际类型契约确认并落地**
+> （`@deepseek-ai/dsh-llm` 的 `message.d.ts` / `types.d.ts`）：
+> - `content` 必须是 **`readonly ContentBlock[]`**，文本块 = `{ type:'text'; text:string }`；
+>   之前按 `{role, content:'字符串'}` 发送，provider 侧直接失败
+>   （`DeepSeek Messages transport failed` / `TRANSPORT`，**11ms 本地即失败**）。
+> - `RequestUserInput`（一次性 user 输入）**不得带 `id` / `source`**（契约里是显式 `never`）。
+> - assistant 消息**必须带 `id: MessageId` 与 `source: { kind:'model', provider, model, replayState? }`**
+>   —— `source` 就是 `replayState` 往返的载体；`id` 必须**跨轮逐字一致**（用内容+续跑状态派生确定性
+>   id，否则每轮换 id 会打掉前缀缓存）。
+> core 仍不 import 宿主类型（红线 3）：本地定义结构等价的 `DshRequestMessage`，结构相同即可直接用。
 
 ### 5.3 与现有 `core/chat.ts` 的关系
 
@@ -396,9 +423,16 @@ assistant 消息里**，下一轮原样发回。否则每轮都是"全新对话"
 4. 关注契约里的 `systemPromptUpdate: 'in-history'`、`toolUpdate: 'in-history' | 'addition-only'`
    —— 它们存在的目的就是提示"哪些变更会打断前缀"，我们自己组装请求时按同样原则办。
 
-**可度量指标**（P1 的验收口）：每轮记录 `usage.inputTokens` 与 `usage.cacheReadTokens`，
-UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比这条曲线，
-就能用数据回答"到底快了还是慢了"，而不是靠感觉。
+**可度量指标**（P1 的验收口）：每轮记录 `usage.inputTokens` / `cacheReadTokens` / `cacheWriteTokens`，
+UI 显示 **`缓存命中率 = cacheReadTokens / (inputTokens + cacheReadTokens + cacheWriteTokens)`**。
+
+> ⚠ **公式修正（2026-09-30）**：原稿写的是 `cacheReadTokens / inputTokens`，但 DSH 的 `TokenUsage`
+> 明确写着 **"Counts are DISJOINT: inputTokens is uncached input only"**（billed input = 三者和）。
+> 用 inputTokens 当分母会算出 >100% 的"命中率"（未命中 10 + 命中 1000 → 10000%），看起来像 bug。
+> 已按上式修正并加断言（`cacheHitRate()`）。
+
+改造前后对比这条曲线，就能用数据回答"到底快了还是慢了"，而不是靠感觉。**实测首字节 824ms**
+（同机对比：spawn 路径固定要先付 3–4s 进程冷启动）。
 
 ### 5.7 性能对照：现状 vs P1（方案 A）
 
@@ -547,13 +581,13 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
 | # | 风险/问题 | 缓解 |
 | - | --------- | ---- |
 | R1 | 旁路调用不入会话日志，与 `practices.md` C1 的张力 | 显式声明边界（§3 C1）+ UI 文案 + 不写入任何会话；**若评审认为不可接受，则转方案 B**（代价：工具面/权限/成本语义全变） |
-| R2 | `RequestMessage` 的 `content` 具体形状未确认 | 实施第一步从 `lib/types/**/*.d.ts` 确认；`toRequestMessages` 单测覆盖 |
+| R2 | ~~`RequestMessage` 的 `content` 具体形状未确认~~ **已发生并已修**：形状写错导致 provider 直接失败（TRANSPORT，11ms） | 已按实际契约落地（见 §5.3）；**RT-M14 冒烟 + P0-8 离线契约**双重锁住（断言 content 是 `ContentBlock[]`、user 不带 id/source、assistant 带 id+source） |
 | R3 | ~~本工程仍无 git~~ **已解决**：2026-09-30 已建立 git 基线（见 `测试记录.md` 第 9 条），P1c 可按提交回退 | 保持「每个 P1 步骤一个提交 + 门禁全绿」的节奏 |
 | R4 | 宿主改动的生效方式**已查清**：DSH 只在启动时产生一次 JS 模块代次；`plugin_manager` 的 disable/enable **复用旧模块**（实测报错与改动前一模一样） | **改了 `plugin-host/entry.ts` 就必须重启 `dsh web`**；每次宿主改动后用 `api-regression.sh` / 离线契约核对，别靠感觉 |
 | R5 | `includeFileMode` 默认改 `cursor` 可能让回答变差（用户感知回退） | 保留 `full` 选项 + 气泡显示附带行数；必要时先灰度（默认 `full`，下一版再切） |
 | R6 | 注册工具会改变所有 agent 的工具面 | 默认关闭 + 文档写明 + 配合 `restrict/guard` |
 | R7 | 用量与成本口径：不传 `sessionId` 时无法进 Harness 归集 | 在 RTLCockpit 自己的对话记录里累计展示；文档说明"不计入 DSH 会话统计" |
-| R8 | **`replayState` 未做往返** → 每轮退化成"全新对话"，可能损失 provider 续跑/缓存复用（**这才是"不进日志"的真实代价**） | §5.6 明确往返要求 + RT-K11 断言；`cacheReadTokens` 做量化验收 |
+| R8 | ~~`replayState` 未做往返~~ **已实测通过**：provider 确实返回 `finish.replayState`，且第 2 轮原样回传被接受（`RT-M13`）；`cacheReadTokens` 本轮为 0，命中率曲线待持续观察 | §5.6 往返要求 + RT-K11 断言 + 离线契约（assistant 的 `source.replayState` 原样带上） |
 | R9 | 上下文裁剪若每轮产生不同前缀，会**打掉前缀缓存**，省了 token 却更贵/更慢 | §5.6 的"按轮成块裁剪 + 只追加"策略；RT-K12 断言前缀一致性 |
 | R10 | ~~宿主端"构建了但没上线"（触发条件不明）~~ **已查清并工具化**；**新增风险**：`Config` 不是原生 Schemastery 时**激活即失败**，而线上只表现为 404 / "离线演示" | 门禁 **P0-8**（`plugin-contract-check.mjs`：离线打开产物并真调 `apply()`）+ RT-M11；`/rtlcockpit/` 返 404 时先查 `fiberPhase` |
 

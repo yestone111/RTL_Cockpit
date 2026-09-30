@@ -172,21 +172,129 @@ export async function* framesFromStream(chunks: AsyncIterable<string>): AsyncGen
 
 /** 把内核的 StreamChunk 形状（结构等价）折算成 UI 需要的帧序列 */
 export function framesFromChunk(chunk: unknown, provider: string, model: string): VibeFrame[] {
-  const c = chunk as { type?: string; text?: string; usage?: VibeUsage; reason?: { kind?: string }; replayState?: unknown }
+  const c = chunk as {
+    type?: string; text?: string; usage?: VibeUsage
+    reason?: { kind?: string; failure?: { message?: string; code?: string; status?: number } }
+    replayState?: unknown
+  }
   switch (c?.type) {
     case 'text-delta':
       return c.text ? [{ type: 'delta', text: c.text }] : []
     case 'usage':
       return c.usage ? [{ type: 'usage', usage: c.usage }] : []
-    case 'finish':
-      return [{
+    case 'finish': {
+      const kind = c.reason?.kind
+      const frames: VibeFrame[] = []
+      /**
+       * `finish` 的 `error` 与 `aborted` 两种 kind 都带 `failure`，且**不含文本、不含 usage**。
+       * `error` **必须翻译成 error 帧**：否则模型侧失败会变成"一条空回答 + 静默结束"，
+       * 用户只看到 AI 说了个空白，无从判断（2026-09-30 实测：provider 立即失败，
+       * 全程 5ms、零正文、零 usage、只有一个 done 帧）。
+       * `aborted` 是用户自己取消的，不当作错误播报，只如实标记结束原因。
+       */
+      if (kind === 'error') {
+        frames.push({
+          type: 'error',
+          message: c.reason?.failure?.message || '模型调用失败（provider 未提供原因）',
+          code: c.reason?.failure?.code || 'LLM_FINISH_ERROR',
+        })
+      }
+      frames.push({
         type: 'done',
-        finishReason: c.reason?.kind,
+        finishReason: kind,
         meta: metaFromFinish(provider, model, c.replayState),
-      }]
+      })
+      return frames
+    }
     default:
       return []
   }
+}
+
+// ------------------------------------------------------------------
+// 2.5 发送给 `ctx.llm` 的**消息形状**（2026-09-30 按实际类型契约修正）
+// ------------------------------------------------------------------
+//
+// 设计稿 §5.2 把这一步留成了"实施时从 `lib/types/**/*.d.ts` 确认后落地 —— 本稿不臆造类型"
+// （风险 R2）。实测证明这个风险是真的：最初按 `{role, content: '字符串'}` 发送，
+// provider 侧直接失败（`DeepSeek Messages transport failed` / `TRANSPORT`，11ms 本地即失败）。
+//
+// 实际契约（`@deepseek-ai/dsh-llm` 的 `message.d.ts` / `types.d.ts`）：
+//   · `MessageBase.content` 是 **`readonly ContentBlock[]`**，文本块是 `{ type:'text'; text:string }`；
+//   · `RequestUserInput`（一次性 user 输入）**不得带 `id` / `source`**（显式 `never`）；
+//   · assistant 消息必须带 **`id: MessageId`** 与 **`source: ModelMessageSource`**
+//     （`{ kind:'model', provider, model, replayState? }`）—— 这正是 replayState 往返的载体。
+//
+// core 依然**不 import 宿主类型**（红线 3）：这里定义结构等价的本地类型，
+// 由宿主适配器直接使用（结构相同即可，无需转换）。
+
+export interface DshTextBlock {
+  type: 'text'
+  text: string
+}
+
+export interface DshModelSource {
+  kind: 'model'
+  provider: string
+  model: string
+  replayState?: unknown
+}
+
+export interface DshRequestMessage {
+  role: 'user' | 'assistant'
+  content: DshTextBlock[]
+  /** 仅 assistant：稳定身份（跨轮必须**逐字一致**，否则打掉前缀缓存） */
+  id?: string
+  /** 仅 assistant：provider 归属 + replayState（下一轮原样回传） */
+  source?: DshModelSource
+}
+
+/** 稳定且唯一的消息 id：同一 (角色, 内容, 续跑状态) 永远得到同一个 id（前缀稳定性） */
+function messageIdOf(role: string, content: string, replayState: unknown): string {
+  const src = `${role}\u0000${content}\u0000${replayState === undefined ? '' : JSON.stringify(replayState)}`
+  let h = 2166136261
+  for (let i = 0; i < src.length; i++) {
+    h ^= src.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return `vibe-${(h >>> 0).toString(36)}`
+}
+
+/**
+ * 把我们的对话消息转成 `ctx.llm` 要求的请求消息数组。
+ *
+ * `fallbackMeta` 用于历史 assistant 消息缺 `source` 的情况（旧数据/离线产物）：
+ * 契约要求 assistant 必须有 source，缺了就用当前模型信息补齐。
+ */
+export function toRequestMessages(
+  messages: readonly VibeRequestMessage[],
+  fallbackMeta?: VibeModelMeta,
+): DshRequestMessage[] {
+  const out: DshRequestMessage[] = []
+  for (const m of messages) {
+    const text = m.content ?? ''
+    if (m.role === 'user') {
+      // 契约：user 输入不得带 id / source
+      out.push({ role: 'user', content: [{ type: 'text', text }] })
+      continue
+    }
+    const meta = m.source ?? fallbackMeta
+    const provider = meta?.provider ?? ''
+    const model = meta?.model ?? ''
+    const replayState = meta?.replayState
+    const msg: DshRequestMessage = {
+      role: 'assistant',
+      id: messageIdOf('assistant', text, replayState),
+      content: [{ type: 'text', text }],
+    }
+    if (provider && model) {
+      msg.source = replayState === undefined
+        ? { kind: 'model', provider, model }
+        : { kind: 'model', provider, model, replayState }
+    }
+    out.push(msg)
+  }
+  return out
 }
 
 // ------------------------------------------------------------------
@@ -205,7 +313,11 @@ export interface InProcessOptionsInput {
    * 这正是 2026-09-30 实测抓到的缺陷 —— P1a-2 的端点此前一直不可达，所以从未暴露。
    */
   callConfig: Record<string, unknown>
-  messages: readonly VibeRequestMessage[]
+  /**
+   * 已按宿主契约构造好的请求消息（`toRequestMessages()` 的产物）。
+   * 这里对内容**不透明**：本函数只负责把它放进 stream 选项，不做任何翻译。
+   */
+  messages: readonly unknown[]
   /** 固定系统提示词（走独立字段，不拼进 messages —— 前缀稳定性第一要件） */
   system?: string
   signal?: unknown
@@ -267,8 +379,19 @@ export function chooseVibeMode(i: VibeModeInput): VibeMode {
   return 'offline'
 }
 
-/** 缓存命中率（成本验收指标；分母为 0 时返回 null） */
+/**
+ * 前缀缓存命中率（成本验收指标，设计稿 §5.6；分母为 0 时返回 null）。
+ *
+ * ⚠ **口径修正（2026-09-30，按 DSH 契约）**：设计稿原文写的是
+ * `cacheReadTokens / inputTokens`，但 `TokenUsage` 明确写着
+ * **"Counts are DISJOINT: `inputTokens` is uncached input only; cached input is
+ * reported separately as cacheReadTokens/cacheWriteTokens（billed input = 三者和）"**。
+ * 用 inputTokens 当分母会算出 >100%（例如未命中 10 + 命中 1000 → "命中率 10000%"），
+ * 看起来像 bug。正确分母是**全部输入**：inputTokens + cacheReadTokens + cacheWriteTokens。
+ */
 export function cacheHitRate(usage: VibeUsage): number | null {
-  if (!usage.inputTokens) return null
-  return (usage.cacheReadTokens ?? 0) / usage.inputTokens
+  const read = usage.cacheReadTokens ?? 0
+  const total = (usage.inputTokens ?? 0) + read + (usage.cacheWriteTokens ?? 0)
+  if (total <= 0) return null
+  return read / total
 }

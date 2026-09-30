@@ -30,6 +30,7 @@ import {
   buildVibeRequest, renderFileContext, metaFromFinish,
   encodeVibeFrame, decodeVibeFrames, framesFromChunk, framesFromStream,
   chooseVibeMode, cacheHitRate, buildInProcessOptions, buildInProcessCallConfig,
+  toRequestMessages,
 } from '../src/core/vibeRequest'
 import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/tokens'
 import {
@@ -761,6 +762,46 @@ async function vibeRequestChecks() {
   check('buildInProcessCallConfig 不含 messages/tools（那是 stream 阶段的事）',
     !('messages' in cc) && !('tools' in cc))
 
+  // ---- RT-M14：发送给 ctx.llm 的消息形状（2026-09-30 实测踩坑：形状不对 provider 直接失败）----
+  // 契约（dsh-llm message.d.ts / types.d.ts）：
+  //   · content 必须是 ContentBlock[]，文本块 { type:'text', text }
+  //   · RequestUserInput（一次性 user 输入）不得带 id / source
+  //   · assistant 必须带 id: MessageId 与 source: { kind:'model', provider, model, replayState? }
+  const rm = toRequestMessages([
+    { role: 'user', content: '问题' },
+    { role: 'assistant', content: '回答', source: { provider: 'p', model: 'm', replayState: { r: 1 } } },
+    { role: 'user', content: '追问' },
+  ])
+  check('消息条数与顺序保持', rm.length === 3 && rm[0].role === 'user' && rm[1].role === 'assistant',
+    JSON.stringify(rm.map(m => m.role)))
+  check('content 是 ContentBlock 数组（不是裸字符串）',
+    Array.isArray(rm[0].content) && rm[0].content[0].type === 'text' && rm[0].content[0].text === '问题',
+    JSON.stringify(rm[0].content))
+  check('user 消息不带 id / source（契约显式 never）',
+    !('id' in rm[0]) && !('source' in rm[0]) && !('id' in rm[2]) && !('source' in rm[2]),
+    JSON.stringify(rm[0]))
+  check('assistant 消息带 id 与 source.kind=model',
+    typeof rm[1].id === 'string' && rm[1].id.length > 0 &&
+    rm[1].source?.kind === 'model' && rm[1].source?.provider === 'p' && rm[1].source?.model === 'm',
+    JSON.stringify(rm[1]))
+  check('assistant 的 replayState 原样带上（下一轮续跑/缓存复用的载体）',
+    (rm[1].source as { replayState?: { r?: number } })?.replayState?.r === 1,
+    JSON.stringify(rm[1].source))
+  check('replayState 为 undefined 时不写入该字段',
+    !('replayState' in (toRequestMessages([
+      { role: 'assistant', content: 'x', source: { provider: 'p', model: 'm' } },
+    ])[0].source ?? {})))
+  // 前缀稳定性：同一历史消息在下一轮必须得到**逐字相同**的 id（否则前缀缓存必失效）
+  const idA = toRequestMessages([{ role: 'assistant', content: '同样的话', source: { provider: 'p', model: 'm', replayState: { r: 1 } } }])[0].id
+  const idB = toRequestMessages([{ role: 'assistant', content: '同样的话', source: { provider: 'p', model: 'm', replayState: { r: 1 } } }])[0].id
+  check('同一消息两次转换得到同一个 id（前缀稳定）', idA === idB, `${idA} vs ${idB}`)
+  const idC = toRequestMessages([{ role: 'assistant', content: '换了内容', source: { provider: 'p', model: 'm', replayState: { r: 1 } } }])[0].id
+  check('内容不同则 id 不同（不撞车）', idA !== idC)
+  check('assistant 缺 source 时用 fallbackMeta 补齐（旧历史兼容）',
+    toRequestMessages([{ role: 'assistant', content: '旧回复' }], { provider: 'p2', model: 'm2' })[0].source?.provider === 'p2')
+  check('content 为空串也能安全转换（不抛）',
+    toRequestMessages([{ role: 'user', content: '' }])[0].content[0].text === '')
+
   // 角色与 source：user 不带 source，assistant 必须带
   const r1 = buildVibeRequest({
     history: [
@@ -833,6 +874,24 @@ async function vibeRequestChecks() {
     (framesFromChunk({ type: 'usage', usage: { inputTokens: 5, outputTokens: 1 } }, 'p', 'm')[0] as { usage: { inputTokens: number } }).usage.inputTokens === 5)
   check('StreamChunk → 帧：finish 转 done 且带上 replayState',
     (framesFromChunk({ type: 'finish', reason: { kind: 'stop' }, replayState: { response: 1 } }, 'p', 'm')[0] as { meta?: { replayState?: unknown } }).meta?.replayState !== undefined)
+  // finish(error) 必须翻译成 error 帧：否则模型侧失败 = 「一条空回答 + 静默结束」
+  // （2026-09-30 实测：provider 立即失败，5ms、零正文零 usage、只有 done，前端完全无从判断）
+  const errFrames = framesFromChunk(
+    { type: 'finish', reason: { kind: 'error', failure: { message: 'DeepSeek 401: invalid api key', code: 'AUTH' } } }, 'p', 'm')
+  check('finish(error) → 先出 error 帧（带 provider 的 message/code），不再静默',
+    errFrames[0]?.type === 'error' &&
+    (errFrames[0] as { message: string }).message.includes('401') &&
+    (errFrames[0] as { code?: string }).code === 'AUTH',
+    JSON.stringify(errFrames))
+  check('finish(error) → 仍然以一个 done 帧收尾（协议保证）',
+    errFrames.length === 2 && errFrames[1].type === 'done' &&
+    (errFrames[1] as { finishReason?: string }).finishReason === 'error',
+    JSON.stringify(errFrames))
+  check('finish(error) 缺 failure 时给出兜底文案与 code',
+    (framesFromChunk({ type: 'finish', reason: { kind: 'error' } }, 'p', 'm')[0] as { code?: string }).code === 'LLM_FINISH_ERROR')
+  check('finish(aborted) 不当作错误播报（用户自己取消）',
+    framesFromChunk({ type: 'finish', reason: { kind: 'aborted' } }, 'p', 'm')
+      .every(f => f.type !== 'error'))
 
   console.log('== P1a-1 降级链与成本指标 ==')
   check('进程内可用且开启 → in-process',
@@ -875,9 +934,17 @@ async function vibeRequestChecks() {
   })()
   check('流式消费：最后一帧无换行结尾也不丢', tailOnly.join(',') === 'delta', tailOnly.join(','))
 
-  check('缓存命中率 = cacheRead/input',
-    cacheHitRate({ inputTokens: 200, outputTokens: 10, cacheReadTokens: 150 }) === 0.75)
-  check('无输入时命中率为 null（不产生 NaN）', cacheHitRate({ inputTokens: 0, outputTokens: 0 }) === null)
+  // 口径修正：TokenUsage 的三个计数字段是 **DISJOINT**（inputTokens 只是"未命中"部分），
+  // 所以分母必须是全部输入，否则会算出 >100% 的"命中率"。
+  check('缓存命中率 = cacheRead /(input + cacheRead + cacheWrite)',
+    cacheHitRate({ inputTokens: 50, outputTokens: 10, cacheReadTokens: 150 }) === 0.75,
+    String(cacheHitRate({ inputTokens: 50, outputTokens: 10, cacheReadTokens: 150 })))
+  check('命中率不会超过 100%（未命中 10 + 命中 1000 → 0.99）',
+    cacheHitRate({ inputTokens: 10, outputTokens: 1, cacheReadTokens: 1000 })! < 1)
+  check('cacheWrite 也计入分母',
+    cacheHitRate({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 1, cacheWriteTokens: 1 }) === 0.5)
+  check('无任何输入时命中率为 null（不产生 NaN）',
+    cacheHitRate({ inputTokens: 0, outputTokens: 0 }) === null)
 }
 
 

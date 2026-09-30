@@ -20,7 +20,7 @@ import { SIM_BACKENDS } from '../src/core/sim'
 import { deriveModelInfo } from '../src/core/modelInfo'
 import {
   chooseVibeMode, encodeVibeFrame, framesFromChunk,
-  buildInProcessOptions, buildInProcessCallConfig,
+  buildInProcessOptions, buildInProcessCallConfig, toRequestMessages,
   type VibeFrame, type VibeMode, type VibeRequestMessage,
 } from '../src/core/vibeRequest'
 import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
@@ -361,7 +361,10 @@ async function streamInProcess(
   const onResClose = (): void => { if (!res.writableEnded) ac.abort() }
   res.on('close', onResClose)
 
+  /** 记录是否已经下发过 done，避免"模型失败"时出现 done + 兜底 done 两个结束帧 */
+  let sawDone = false
   const write = (f: VibeFrame): void => {
+    if (f.type === 'done') sawDone = true
     try { res.write(encodeVibeFrame(f)) } catch { /* 连接已断，忽略 */ }
   }
 
@@ -372,10 +375,11 @@ async function streamInProcess(
       ac.signal,
     )
     // 选项由 core 纯函数构造：**以 prepared.config 为基**（否则派发前会被 callConfigEquals 拒），
-    // 且 **不含 `tools`、不含 `purpose`**（RT-M08 断言锁住）
+    // 且 **不含 `tools`、不含 `purpose`**（RT-M08 断言锁住）。
+    // 消息转成宿主契约形状（ContentBlock[]；assistant 带 id + source）—— 见 toRequestMessages 的说明。
     const options = buildInProcessOptions({
       callConfig: prepared.config as Record<string, unknown>,
-      messages: body.messages,
+      messages: toRequestMessages(body.messages, { provider: sel.provider, model: sel.model }),
       system: body.system,
       signal: ac.signal,
     })
@@ -383,13 +387,13 @@ async function streamInProcess(
     for await (const chunk of prepared.stream(options)) {
       for (const f of framesFromChunk(chunk, sel.provider, sel.model)) write(f)
     }
-    write({ type: 'done' })
+    if (!sawDone) write({ type: 'done' })
   } catch (e) {
     const msg = errMsg(e)
     // NO_ADAPTER 之类要给出可操作的解释（替代手册 FAQ Q4 的旧说明）
     const code = /no adapter|NO_ADAPTER/i.test(msg) ? 'NO_ADAPTER' : 'LLM_ERROR'
     write({ type: 'error', message: msg, code })
-    write({ type: 'done' })
+    if (!sawDone) write({ type: 'done' })
   } finally {
     res.off?.('close', onResClose)
     try { res.end() } catch { /* 已结束 */ }

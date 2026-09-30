@@ -36,8 +36,13 @@ hits=$(grep -rInE "from ['\"](vite|node:http|node:fs|node:child_process|node:pat
 [ "$hits" = "0" ] && ok "core/** 不依赖宿主/Node 模块" || bad "core/** 依赖了宿主/Node 模块（$hits 处）" "$(grep -rInE "from ['\"](vite|node:http|node:fs|node:child_process|node:path)['\"]" src/core | head -3)"
 
 echo "== IN-02 模型端点零配置（不得硬编码 provider / model / key） =="
-hits=$(grep -rInE "ark-agent-plan-cn|doubao-|deepseek-|sk-[A-Za-z0-9]{8,}|api[_-]?key|Bearer [A-Za-z0-9]" src 2>/dev/null | grep -v "core/config.ts" | wc -l | tr -d ' ')
-[ "$hits" = "0" ] && ok "src/** 无硬编码模型/provider/key" || bad "疑似硬编码模型信息（$hits 处）" "$(grep -rInE "ark-agent-plan-cn|doubao-|sk-[A-Za-z0-9]{8,}|api[_-]?key" src | head -3)"
+# 与 IN-01 一致：**注释行不算**。文档注释里写 `@deepseek-ai/dsh-llm` 这样的**包名**
+# 不是"硬编码模型端点"（曾因此误报 1 处）。
+hits=$(grep -rInE "ark-agent-plan-cn|doubao-|deepseek-|sk-[A-Za-z0-9]{8,}|api[_-]?key|Bearer [A-Za-z0-9]" src 2>/dev/null \
+  | grep -v "core/config.ts" \
+  | grep -vE "^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*)" | wc -l | tr -d ' ')
+[ "$hits" = "0" ] && ok "src/** 无硬编码模型/provider/key" \
+  || bad "疑似硬编码模型信息（$hits 处）" "$(grep -rInE "ark-agent-plan-cn|doubao-|deepseek-|sk-[A-Za-z0-9]{8,}|api[_-]?key" src | grep -vE "^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*)" | head -3)"
 
 echo "== IN-03/04 API 前缀只由 core/apiBase.ts 决定 =="
 # allowlist（各带理由，与 core/config.ts 的既有例外同性质）：
