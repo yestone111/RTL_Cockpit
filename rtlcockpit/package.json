@@ -1,0 +1,34 @@
+{
+  "name": "rtlcockpit",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:plugin": "tsc --noEmit && RTL_BASE=/rtlcockpit/ vite build",
+    "preview": "vite preview",
+    "test:smoke": "esbuild scripts/smoke-test.ts --bundle --platform=node --format=cjs --outfile=node_modules/.cache/smoke.cjs && node node_modules/.cache/smoke.cjs",
+    "test:regression": "bash ../regression/run-all.sh",
+    "test:ui": "bash ../regression/run-ui.sh",
+    "test:strict": "RTL_REG_STRICT=1 bash ../regression/run-all.sh",
+    "check:src": "tsc --noEmit",
+    "check:host": "tsc -p tsconfig.node.json --noEmit",
+    "check": "npm run check:src && npm run check:host"
+  },
+  "dependencies": {
+    "d3": "^7.9.0",
+    "monaco-editor": "^0.52.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/d3": "^7.4.3",
+    "@types/node": "^26.6.3",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  }
+}

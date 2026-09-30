@@ -1,0 +1,12 @@
+[
+  "top.v",
+  "adder.v",
+  "reg.v",
+  "clk_div.v",
+  "cdc_sync.v",
+  "fifo.v",
+  "alu.sv",
+  "timer.vhd",
+  "node_a.v",
+  "node_b.v"
+]

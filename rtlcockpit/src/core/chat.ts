@@ -1,0 +1,195 @@
+// Vibe Coding 对话核心（纯 TS，无 UI / 无宿主依赖）
+//
+// 模型来源原则（用户明确要求）：
+//   RTLCockpit 自己不配置、不保存任何模型端点。
+//   Vibe Coding 对话与吐槽 LLM 化（阶段 6d）统一通过 DSH 宿主的 ctx.llm 调用
+//   “DeepSeek Harness 当前配置的模型”。
+//   - DSH 形态：DshBridgeChatProvider → window.__RTLCOCKPIT_BRIDGE__ → host ctx.llm
+//   - 独立 Web/开发形态：OfflineChatProvider（本地确定性演示，不产生任何外部请求）
+
+export type ChatRole = 'user' | 'assistant' | 'system'
+
+export interface ChatCodeBlock {
+  language: string
+  code: string
+}
+
+export type ChatSegment =
+  | { type: 'text'; text: string }
+  | { type: 'code'; block: ChatCodeBlock }
+
+export interface ChatMessage {
+  id: string
+  role: Exclude<ChatRole, 'system'>
+  content: string
+  at: number
+  /** 助手消息尚未完成（流式输出中） */
+  pending?: boolean
+  /** 本轮令牌数（当前为本地粗估；P1 接入进程内 usage 后改为实测） */
+  tokens?: { input?: number; output?: number; cacheRead?: number }
+  /**
+   * provider 归属与续跑状态（P1 §5.6）：assistant 消息必须带上它并在下一轮原样回传，
+   * 否则每轮都退化成“全新对话”，丢掉 provider 侧的续跑/前缀缓存好处。
+   * 离线演示产生的消息没有它。
+   */
+  meta?: { provider: string; model: string; replayState?: unknown }
+}
+
+/** 当前文件上下文：随对话一起提供给模型，模型据此进行 vibe coding */
+export interface ChatFileContext {
+  file: string
+  content: string
+  cursorLine?: number
+}
+
+export interface ChatTurnRequest {
+  /** 历史消息（不含本轮输入） */
+  history: ChatMessage[]
+  /** 本轮用户输入 */
+  message: string
+  /** 当前编辑器文件上下文（可由用户配置是否自动附带） */
+  fileContext?: ChatFileContext
+}
+
+export type ChatStreamChunk =
+  | { type: 'delta'; text: string }
+  | { type: 'done' }
+  | { type: 'error'; message: string }
+
+/** 聊天后端接口：DSH 桥接实现与离线演示实现共同遵循 */
+export interface ChatProvider {
+  readonly id: string
+  /** 是否为真实模型调用（DSH 宿主桥接 = true） */
+  readonly live: boolean
+  /** 人类可读的后端说明，用于 UI 头部 */
+  readonly label: string
+  /**
+   * 需要提示给用户的告警（当前用途：DSH 当前模型与 Vibe Chat 实际使用的 profile 模型不一致）。
+   * UI 以 ⚠ 徽标 + tooltip 呈现；不影响调用。
+   */
+  readonly warning?: string
+  stream(req: ChatTurnRequest): AsyncIterable<ChatStreamChunk>
+}
+
+export function newChatId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+/** Vibe Coding 系统提示词：限定助手职责为 RTL 协同编程 */
+export const VIBE_SYSTEM_PROMPT = [
+  '你是 RTLCockpit 内置的 Vibe Coding 编程助手，运行在 DeepSeek Harness 中。',
+  '职责：与工程师围绕当前打开的 Verilog / SystemVerilog / VHDL 文件进行协同编程，',
+  '解释设计意图、指出潜在问题、给出可直接使用的 RTL 代码修改建议。',
+  '要求：',
+  '1. 给出完整可综合代码时，使用对应语言的三引号代码块（```verilog / ```systemverilog / ```vhdl）；',
+  '2. 先简要说明修改思路，再给代码，代码块内只放 RTL，不要混入解释；',
+  '3. 不臆造不存在的模块端口；不确定时主动说明；',
+  '4. 回复使用中文，简洁直接。',
+].join('\n')
+
+const FENCE_RE = /```([^\n`]*)\n([\s\S]*?)```/g
+
+/** 从 markdown 文本中提取全部三引号代码块（去尾部空行） */
+export function extractCodeBlocks(content: string): ChatCodeBlock[] {
+  const blocks: ChatCodeBlock[] = []
+  let m: RegExpExecArray | null
+  FENCE_RE.lastIndex = 0
+  while ((m = FENCE_RE.exec(content))) {
+    blocks.push({ language: m[1].trim() || 'text', code: m[2].replace(/\n+$/, '') })
+  }
+  return blocks
+}
+
+/** 把 markdown 文本切分为文本段与代码段，供 UI 分段渲染 */
+export function toSegments(content: string): ChatSegment[] {
+  const segments: ChatSegment[] = []
+  let last = 0
+  let m: RegExpExecArray | null
+  FENCE_RE.lastIndex = 0
+  while ((m = FENCE_RE.exec(content))) {
+    if (m.index > last) segments.push({ type: 'text', text: content.slice(last, m.index) })
+    segments.push({
+      type: 'code',
+      block: { language: m[1].trim() || 'text', code: m[2].replace(/\n+$/, '') },
+    })
+    last = m.index + m[0].length
+  }
+  if (last < content.length) segments.push({ type: 'text', text: content.slice(last) })
+  return segments
+}
+
+/** 序列化为模型消息（角色 + 文本内容） */
+export interface WireMessage { role: ChatRole; content: string }
+
+export function buildWireMessages(req: ChatTurnRequest): WireMessage[] {
+  const out: WireMessage[] = [{ role: 'system', content: VIBE_SYSTEM_PROMPT }]
+  for (const m of req.history) {
+    if (!m.content.trim()) continue
+    out.push({ role: m.role, content: m.content })
+  }
+  let userText = req.message
+  if (req.fileContext) {
+    const fc = req.fileContext
+    const pos = fc.cursorLine ? `（光标位于第 ${fc.cursorLine} 行）` : ''
+    userText += `\n\n当前文件：${fc.file}${pos}\n` +
+      '```\n' + fc.content + '\n```'
+  }
+  out.push({ role: 'user', content: userText })
+  return out
+}
+
+/**
+ * 离线演示后端（独立 Web / 无 DSH 桥接时使用）。
+ * 确定性输出，不访问网络：说明当前为演示模式，并在识别到 RTL 相关关键词时
+ * 给出一个代码块，便于完整体验“对话 → 提取代码 → 写入文件”链路。
+ */
+export const OfflineChatProvider: ChatProvider = {
+  id: 'offline-demo',
+  live: false,
+  label: '离线演示（接入 DSH 后自动使用其当前模型）',
+
+  async *stream(req: ChatTurnRequest) {
+    const hasFile = !!req.fileContext
+    const asksCode = /代码|写|生成|模块|示例|模板|code|module|verilog|vhdl|sv/i.test(req.message)
+    const lang = /vhdl/i.test(req.message) ? 'vhdl'
+      : /systemverilog|\bsv\b/i.test(req.message) ? 'systemverilog'
+      : 'verilog'
+
+    const intro = [
+      '当前为**离线演示模式**：独立网页无法直接访问 DSH 模型配置。',
+      '以 DSH 插件形态运行时，我会自动使用 DeepSeek Harness 当前配置的模型，无需在此单独设置。',
+      hasFile ? `我已收到当前文件 \`${req.fileContext!.file}\` 的完整内容。` : '',
+      `已理解你的需求：${req.message.slice(0, 80)}`,
+    ].filter(Boolean).join('\n')
+
+    yield { type: 'delta', text: intro + '\n\n' }
+
+    if (asksCode) {
+      const code = lang === 'vhdl'
+        ? [
+            'library ieee;',
+            'use ieee.std_logic_1164.all;',
+            '',
+            'entity demo_module is',
+            '    port (clk : in std_logic; rst_n : in std_logic);',
+            'end entity demo_module;',
+            '',
+            'architecture rtl of demo_module is',
+            'begin',
+            '    -- TODO: 在此实现需求：' + req.message.slice(0, 40),
+            'end architecture rtl;',
+          ].join('\n')
+        : [
+            'module demo_module (',
+            '    input  wire clk,',
+            '    input  wire rst_n',
+            ');',
+            '    // TODO: 在此实现需求：' + req.message.slice(0, 40),
+            'endmodule',
+          ].join('\n')
+      yield { type: 'delta', text: '示例代码块如下，可直接“写入当前文件”：\n' }
+      yield { type: 'delta', text: '```' + lang + '\n' + code + '\n```' }
+    }
+    yield { type: 'done' }
+  },
+}

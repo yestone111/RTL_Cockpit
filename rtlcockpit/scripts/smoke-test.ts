@@ -1,0 +1,1308 @@
+// 解析器 / 工程索引 / 时钟域 冒烟测试（node + esbuild 运行）
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { buildProject } from '../src/core/project'
+import { computeDomains, classifySignal } from '../src/core/clock'
+import { computeMetrics } from '../src/core/metrics'
+import { moduleAtLine, moduleForFile } from '../src/core/cursorMap'
+import { IcarusBackend, VerilatorBackend, QuestaBackend, parseSimOutput, parsedToReport, winToMsys } from '../src/core/sim'
+import { simProgress } from '../src/core/reports'
+import {
+  extractCodeBlocks, toSegments, buildWireMessages, OfflineChatProvider,
+  type ChatTurnRequest,
+} from '../src/core/chat'
+import { buildFileTree, filterTreePaths, isRtlFile, walkTree } from '../src/core/fileTree'
+import { analyzeModuleLogic } from '../src/core/logicAnalyzer'
+import {
+  applyStatementEdits, buildSignalIndex, locateStatement, splitBySignal,
+  sliceStatements, moduleBody, blankComments,
+} from '../src/core/signalIndex'
+import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlowGraph } from '../src/core/signalFlow'
+import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
+import { classifyLogic } from '../src/core/signalFlow'
+import { defaultConfig, loadConfig } from '../src/core/config'
+import { diffLines } from '../src/core/diff'
+import { deriveModelInfo } from '../src/core/modelInfo'
+import {
+  buildVibeRequest, renderFileContext, metaFromFinish,
+  encodeVibeFrame, decodeVibeFrames, framesFromChunk, chooseVibeMode, cacheHitRate,
+} from '../src/core/vibeRequest'
+import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/tokens'
+import { resolveSimOutDir } from '../src/core/sim'
+import type { ModuleInfo } from '../src/core/types'
+import { computeComplexity } from '../src/core/complexity'
+import { describeModule } from '../src/core/describe'
+import type { DomainInfo } from '../src/core/clock'
+
+const dir = join(process.cwd(), 'public', 'sample-rtl')
+const files: Record<string, string> = {}
+for (const f of readdirSync(dir)) {
+  if (!/\.(v|sv|vhd)$/.test(f)) continue // 跳过 manifest.json 与 sim/ 等子目录
+  files[f] = readFileSync(join(dir, f), 'utf-8')
+}
+
+let pass = 0, fail = 0
+function check(name: string, cond: boolean, extra?: string) {
+  if (cond) { pass++; console.log(`  ✅ ${name}`) }
+  else { fail++; console.log(`  ❌ ${name}${extra ? ' — ' + extra : ''}`) }
+}
+
+console.log('== 工程索引 ==')
+const project = buildProject(files)
+const modNames = project.allModules.map(m => m.moduleName)
+check('解析出 10 个模块定义', project.allModules.length === 10, `实际 ${project.allModules.length}: ${modNames.join(',')}`)
+check('顶层唯一且为 top', project.roots.length === 1 && project.roots[0].moduleName === 'top',
+  `roots: ${project.roots.map(r => r.moduleName).join(',')}`)
+
+const top = project.roots[0]
+check('top 有 7 个直接实例', top.children.length === 7, `实际 ${top.children.length}: ${top.children.map(c => c.instanceName).join(',')}`)
+
+console.log('== 端口连接（修 5） ==')
+const adder = top.children.find(c => c.instanceName === 'u_adder_1')!
+check('u_adder_1 存在', !!adder)
+check('u_adder_1 有 5 个命名端口连接', adder.portConnections.length === 5,
+  `实际 ${adder.portConnections.length}: ${JSON.stringify(adder.portConnections)}`)
+check('u_adder_1 .clk → clk', adder.portConnections.some(c => c.portName === 'clk' && c.expr === 'clk'))
+const regSum = adder.children.find(c => c.instanceName === 'u_reg_sum')
+check('adder 下解析出 u_reg_a/u_reg_b/u_reg_sum', adder.children.length === 3, `实际: ${adder.children.map(c => c.instanceName).join(',')}`)
+
+console.log('== 循环截断 ==')
+const ringA = top.children.find(c => c.instanceName === 'u_ring_a')!
+check('node_a 下有 node_b', ringA.children.length === 1 && ringA.children[0].moduleName === 'node_b')
+const backToA = ringA.children[0]?.children[0]
+check('node_b -> node_a 处截断并标记 recursive', !!backToA?.recursive)
+
+console.log('== VHDL ==')
+const timer = top.children.find(c => c.instanceName === 'u_timer')!
+check('VHDL timer 识别', timer.moduleName === 'timer')
+check('timer 内有 u_prescaler 实例', timer.children.some(c => c.instanceName === 'u_prescaler'),
+  `实际: ${timer.children.map(c => c.instanceName).join(',')}`)
+check('prescaler 为黑盒', timer.children.find(c => c.instanceName === 'u_prescaler')?.blackbox === true)
+
+console.log('== 时钟域（修 9 三级） ==')
+const domains = computeDomains(project)
+const d = (path: string) => domains.get(path)
+check('top 的 clk 为确定域', d('top')?.clockId === 'clk' && d('top')?.clockCert === 'certain')
+check('u_alu 继承 clk 确定域', d('top/u_alu')?.clockId === 'clk' && d('top/u_alu')?.clockCert === 'certain')
+check('u_clk_div 继承 clk 确定域', d('top/u_clk_div')?.clockId === 'clk' && d('top/u_clk_div')?.clockCert === 'certain')
+check('u_fifo 的时钟为推断域 clk_slow（分频不做语义）',
+  d('top/u_fifo')?.clockId === 'clk_slow' && d('top/u_fifo')?.clockCert === 'inferred',
+  `实际 ${JSON.stringify(d('top/u_fifo'))}`)
+check('复位域全链路 rst_n 确定',
+  d('top/u_adder_1')?.resetId === 'rst_n' && d('top/u_adder_1')?.resetCert === 'certain')
+
+console.log('== 信号分类 ==')
+check('clk/clock → clock', classifySignal('clk') === 'clock' && classifySignal('sys_clock') === 'clock')
+check('rst_n/reset → reset', classifySignal('rst_n') === 'reset' && classifySignal('areset') === 'reset')
+check('din → data', classifySignal('din') === 'data')
+// 词内 rst 不算复位（burst / first 曾是误判来源）
+check('burst/first/worst 不算复位',
+  classifySignal('tc_ost_burst') === 'data'
+    && classifySignal('first') === 'data' && classifySignal('worst_case') === 'data')
+check('nrst / i_rstn / rstb / resetn 仍算复位',
+  classifySignal('nrst') === 'reset' && classifySignal('i_rstn') === 'reset'
+    && classifySignal('rstb') === 'reset' && classifySignal('resetn') === 'reset')
+check('wrclk / aclk 等后缀式时钟名仍算时钟',
+  classifySignal('i_b_wrclk') === 'clock' && classifySignal('aclk') === 'clock')
+
+console.log('== 多时钟域实例 ==')
+{
+  const src = [
+    'module leaf (input wire clk, input wire d); endmodule',
+    'module multi (input wire i_nap_clk, input wire i_reg_clk, input wire i_mlp_clk);',
+    "  leaf u_a (.clk(i_nap_clk), .d(1'b0));",
+    "  leaf u_b (.clk(i_mlp_clk), .d(1'b0));",
+    'endmodule',
+    'module top (input wire nap_clk, input wire reg_clk, input wire mlp_clk);',
+    '  multi u_m (.i_nap_clk(nap_clk), .i_reg_clk(reg_clk), .i_mlp_clk(mlp_clk));',
+    'endmodule',
+  ].join('\n')
+  const mp = buildProject({ 'mc.v': src })
+  const md = computeDomains(mp)
+  const m = md.get('top/u_m')!
+  check('多时钟实例记录全部时钟域（3 个）',
+    m.clockIds.length === 3 && m.clockIds.includes('mlp_clk') && m.clockIds.includes('nap_clk'),
+    JSON.stringify(m.clockIds))
+  check('同时保留主时钟域单值（向后兼容）', !!m.clockId)
+  const child = md.get('top/u_m/u_b')!
+  check('子实例继承对应时钟域', child.clockIds.includes('mlp_clk'), JSON.stringify(child.clockIds))
+}
+
+console.log('== 光标映射 ==')
+const m = moduleAtLine(project, 'adder.v', 3)
+check('adder.v 第 3 行 → adder 模块', m?.moduleName === 'adder', `实际 ${m?.moduleName}`)
+const mOutside = moduleForFile(project, 'adder.v', 9999)
+check('页签切换且光标在模块外 → 回退 adder', mOutside?.moduleName === 'adder')
+const mTab = moduleForFile(project, 'adder.v', undefined)
+check('点击页签无行号 → 选择文件首个模块', mTab?.moduleName === 'adder')
+check('未知文件页签 → null 而非错误', moduleForFile(project, 'missing.v', undefined) === null)
+
+console.log('== 度量（修 6） ==')
+const metrics = computeMetrics(project, files)
+check('模块定义统计不重复', metrics.totalModules === 10, `实际 ${metrics.totalModules}`)
+check('TODO 检出（top/cdc_sync 有 TODO）', metrics.modules.find(x => x.moduleName === 'top')?.done === false)
+check('建议总量 > 当前模块数', metrics.suggestedTotalModules > metrics.totalModules)
+
+console.log('== 仿真后端（阶段 6b） ==')
+const simReq = {
+  fsRoot: 'G:/proj/rtlcockpit/public/sample-rtl',
+  files: ['sim/top_dut.v', 'adder.v'],
+  testbench: 'sim/tb_smoke.sv',
+  top: 'tb_smoke',
+}
+const iSteps = IcarusBackend.plan(simReq)
+check('Icarus 两步（编译+运行）', iSteps.length === 2)
+check('iverilog 步骤含 -g2012 与源文件', /iverilog -g2012/.test(iSteps[0].script) && iSteps[0].script.includes('adder.v'))
+check('vvp 步骤不清理输出目录（防删编译产物）', iSteps[1].script.includes('vvp') && !iSteps[1].script.includes('rm -rf'))
+check('iverilog 步骤含 -s 顶层', iSteps[0].script.includes("-s 'tb_smoke'"))
+const vSteps = VerilatorBackend.plan(simReq)
+check('Verilator 两步（构建+运行）', vSteps.length === 2)
+check('verilator 含 --binary --timing', vSteps[0].script.includes('--binary --timing'))
+check('verilator 强制 -CFLAGS -O2（规避 MSYS2 gcc16 -Os C4 bug）',
+  vSteps[0].script.includes('-CFLAGS -O2'))
+check('verilator 运行步骤指向 simv_bin.exe', vSteps[1].script.includes('simv_bin.exe'))
+check('winToMsys 转换', winToMsys('G:\\a\\b') === '/g/a/b' && winToMsys('C:/x') === '/c/x')
+
+console.log('== Linux 仿真后端 ==')
+const linuxReq = { ...simReq, platform: 'linux' as const, fsRoot: '/home/yeshi/work/fpga_work_plant/rtlcockpit/public/sample-rtl' }
+const liSteps = IcarusBackend.plan(linuxReq)
+check('Linux Icarus 不经过 MSYS2 PATH', !liSteps[0].script.includes('/ucrt64'))
+check('Linux Icarus 使用绝对工程根', liSteps[0].script.includes(linuxReq.fsRoot))
+check('Linux Icarus vvp 运行', liSteps[1].script.includes('vvp') && !liSteps[1].script.includes('rm -rf'))
+const lvSteps = VerilatorBackend.plan(linuxReq)
+check('Linux Verilator 产物无 .exe', lvSteps[1].script.includes('/simv_bin') && !lvSteps[1].script.includes('simv_bin.exe'))
+check('Linux Verilator 保持 timing 与 O2', lvSteps[0].script.includes('--binary --timing') && lvSteps[0].script.includes('-CFLAGS -O2'))
+
+console.log('== QuestaSim 后端（阶段 6a） ==')
+const questaReq = {
+  ...linuxReq,
+  toolHome: '/opt/questasim/questasim',
+  files: ['sim/top_dut.v', 'timer.vhd'],
+}
+const qSteps = QuestaBackend.plan(questaReq)
+check('QuestaSim 两步（编译+运行）', qSteps.length === 2)
+check('QuestaSim 编译含 vlib/vlog/vcom',
+  qSteps[0].script.includes('vlib') && qSteps[0].script.includes('vlog -sv') && qSteps[0].script.includes('vcom -2008'))
+check('QuestaSim 编译指定 work 库', qSteps[0].script.includes('sim/.rtlcockpit-out/work'))
+check('QuestaSim 批处理运行顶层',
+  qSteps[1].script.includes('vsim -c') && qSteps[1].script.includes("'run -all; quit -f'") && qSteps[1].script.includes("'tb_smoke'"))
+check('QuestaSim 运行步骤追加工具 PATH', qSteps[1].script.includes("'/opt/questasim/questasim/bin':$PATH"))
+check('QuestaSim 缺少顶层时抛错', (() => {
+  try { QuestaBackend.plan({ ...questaReq, top: '' }); return false } catch { return true }
+})())
+const questaWinReq = { ...simReq, platform: 'win32' as const, toolHome: 'C:/questa' }
+check('Windows QuestaSim PATH 转换', QuestaBackend.plan(questaWinReq)[0].script.includes("'/c/questa/bin':$PATH"))
+
+const t1 = parseSimOutput('blah\nSMOKE PASS dout=6\n- $finish')
+check('解析 SMOKE PASS → 1/1', t1?.total === 1 && t1?.passed === 1)
+const t2 = parseSimOutput('TEST 1: PASS\nTEST 2: FAIL')
+check('PASS+FAIL → 1/2', t2?.total === 2 && t2?.passed === 1)
+const t3 = parseSimOutput('result: 3/5 tests passed')
+check('汇总行优先 → 3/5', t3?.total === 5 && t3?.passed === 3)
+check('无标记 → null', parseSimOutput('hello world') === null)
+
+const okParsed = IcarusBackend.parse('SMOKE PASS dout=6', true)
+check('编译成功+全过 → ok', okParsed.ok === true)
+const rep = parsedToReport('icarus', okParsed, 'raw')
+check('桥接 SimReport 且 simProgress=1', rep.passedTests === rep.totalTests && simProgress(rep) === 1)
+const qParsed = QuestaBackend.parse('SMOKE PASS dout=6', true)
+const qRep = parsedToReport('questa', qParsed, 'raw')
+check('QuestaSim 结果桥接报告', qRep.tool === 'questa' && qRep.passedTests === 1 && simProgress(qRep) === 1)
+const badParsed = IcarusBackend.parse('%Error: syntax error', false)
+check('编译失败 → ok=false 且报告 0/1', badParsed.ok === false && parsedToReport('icarus', badParsed, 'x').passedTests === 0)
+
+async function collectText(req: ChatTurnRequest): Promise<{ text: string; hasDone: boolean }> {
+  let text = ''
+  let hasDone = false
+  for await (const chunk of OfflineChatProvider.stream(req)) {
+    if (chunk.type === 'delta') text += chunk.text
+    if (chunk.type === 'done') hasDone = true
+  }
+  return { text, hasDone }
+}
+
+async function chatChecks() {
+  console.log('== Vibe Coding 对话核心 ==')
+  const md = '说明文字\n```verilog\nmodule a;\nendmodule\n```\n结尾'
+  const blocks = extractCodeBlocks(md)
+  check('提取代码块：语言与代码正确',
+    blocks.length === 1 && blocks[0].language === 'verilog' && blocks[0].code === 'module a;\nendmodule')
+  const segs = toSegments(md)
+  check('分段渲染：text/code/text 三段',
+    segs.length === 3 && segs[0].type === 'text' && segs[1].type === 'code' && segs[2].type === 'text')
+
+  const req: ChatTurnRequest = {
+    history: [],
+    message: '帮我写一个示例模块',
+    fileContext: { file: 'adder.v', content: 'module adder; endmodule' },
+  }
+  const wires = buildWireMessages(req)
+  check('系统提示词位于首位', wires[0].role === 'system' && wires[0].content.includes('Vibe Coding'))
+  check('文件上下文并入用户消息',
+    wires[wires.length - 1].role === 'user' && wires[wires.length - 1].content.includes('adder.v'))
+
+  check('离线后端标记为非 live', OfflineChatProvider.live === false)
+  const r1 = await collectText(req)
+  check('离线请求代码：有 done 且输出 verilog 代码块',
+    r1.hasDone && extractCodeBlocks(r1.text).some(b => b.language === 'verilog' && b.code.includes('demo_module')))
+
+  const r2 = await collectText({ history: [], message: '今天天气不错' })
+  check('非编码请求不产生代码块', r2.hasDone && extractCodeBlocks(r2.text).length === 0)
+}
+
+function fileTreeChecks() {
+  console.log('== 文件结构树 ==')
+  const paths = [
+    'rtl/top.v', 'rtl/adder.v', 'rtl/alu.sv', 'rtl/timer.vhd',
+    'sim/tb_smoke.sv', 'sim/.rtlcockpit-out/cand.v', 'sim/vobj/verilated.o', 'doc/readme.txt',
+  ]
+  const filtered = filterTreePaths(paths, false)
+  check('默认过滤：仅 RTL 且排除生成目录',
+    filtered.length === 5 && filtered.includes('sim/tb_smoke.sv') &&
+    !filtered.includes('sim/.rtlcockpit-out/cand.v') && !filtered.includes('doc/readme.txt'))
+  check('显示全部：排除项仍生效，其余保留',
+    filterTreePaths(paths, true).length === 6)
+  check('RTL 扩展名判定', isRtlFile('a.v') && isRtlFile('b.VHDL') && !isRtlFile('c.txt'))
+
+  const tree = buildFileTree(filtered)
+  check('顶层为 rtl 与 sim 两个目录且目录在前',
+    tree.length === 2 && tree[0].name === 'rtl' && tree[0].isDir && tree[1].name === 'sim')
+  const rtl = tree[0].children!
+  check('目录内文件按名排序',
+    rtl.map(n => n.name).join(',') === 'adder.v,alu.sv,timer.vhd,top.v')
+  let count = 0
+  walkTree(tree, () => count++)
+  check('遍历覆盖全部节点', count === 7) // 2 目录 + 5 文件
+}
+
+function moduleInsightChecks() {
+  console.log('== 模块内部逻辑 / 复杂度 / 描述 ==')
+
+  // 1) 合成一个包含多种纯逻辑的模块
+  const src = [
+    'module demo_ctrl (',
+    '    input  wire clk, input wire rst_n,',
+    '    input  wire [7:0] a, input wire [7:0] b,',
+    '    output reg  [7:0] sum, output wire [7:0] diff',
+    ');',
+    '    wire [7:0] tmp;',
+    '    assign tmp = a + b;',
+    '    assign diff = a - b;',
+    '    always @(posedge clk or negedge rst_n) begin',
+    '        if (!rst_n) sum <= 0;',
+    '        else sum <= tmp;',
+    '    end',
+    'endmodule',
+  ].join('\n')
+
+  // 先解析得到 ModuleInfo
+  const parsed = buildProject({ 'demo_ctrl.v': src })
+  const mod: ModuleInfo | undefined = parsed.allModules[0]
+  check('测试模块解析成功', !!mod && mod.moduleName === 'demo_ctrl')
+
+  const analysis = analyzeModuleLogic(mod!, src)
+  check('提取到纯逻辑条目（2 assign + 1 always）',
+    analysis.items.length === 3,
+    `实际 ${analysis.items.length}: ${analysis.items.map(i => i.kind).join(',')}`)
+  const cats = new Set(analysis.items.map(i => i.category))
+  check('always 归入寄存器组、assign 归入数据通路/连线',
+    cats.has('register') && cats.has('datapath'))
+  check('逻辑组非空且每个组含条目',
+    analysis.groups.length > 0 && analysis.groups.every(g => g.items.length > 0))
+  const regItem = analysis.items.find(i => i.kind === 'always')
+  check('always 敏感表被提取',
+    !!regItem?.sensitivity && /posedge clk/.test(regItem.sensitivity))
+
+  // 2) 复杂度
+  const complexity = computeComplexity(mod!, analysis, src)
+  check('复杂度评分与分级有效',
+    complexity.score >= 0 && ['low', 'medium', 'high'].includes(complexity.level))
+  check('复杂度计数：3 纯逻辑、2 端口方向统计',
+    complexity.factors.assigns + complexity.factors.alwaysBlocks === 3)
+
+  // 3) 描述
+  const domain: DomainInfo = {
+    clockId: 'clk', clockCert: 'certain', clockIds: ['clk'],
+    resetId: 'rst_n', resetCert: 'certain', resetIds: ['rst_n'],
+  }
+  const desc = describeModule(mod!, analysis, domain, complexity)
+  check('功能描述含端口与纯逻辑概述',
+    desc.summary.includes('demo_ctrl') && desc.summary.includes('纯逻辑'))
+  check('描述含时钟域行', desc.clockLine.includes('clk') && desc.clockLine.includes('确定'))
+  check('描述含复杂度行', desc.complexityLine.includes('复杂度'))
+
+  // 4) 对真实样例工程中的 adder 模块做一遍，确保链路可跑
+  const adderMod = project.allModules.find(m => m.moduleName === 'adder' && m.file === 'adder.v')
+  check('样例 adder 模块存在', !!adderMod)
+  if (adderMod) {
+    const a = analyzeModuleLogic(adderMod, files['adder.v'])
+    check('adder 内部纯逻辑可分析（assign sum_comb）',
+      a.items.some(i => i.kind === 'assign'))
+    const c = computeComplexity(adderMod, a, files['adder.v'])
+    check('adder 复杂度可计算', c.score >= 0)
+  }
+}
+
+function signalIndexChecks() {
+  console.log('== 信号清单与按信号摘选（块完整） ==')
+
+  // 用真实 fifo：含端口 clk/rst_n/din/dout、内部 mem/wr_ptr/rd_ptr、一个完整 always
+  const fifoMod = project.allModules.find(m => m.moduleName === 'fifo' && m.file === 'fifo.v')
+  check('fifo 模块存在', !!fifoMod)
+  if (!fifoMod) return
+
+  const idx = buildSignalIndex(fifoMod, files['fifo.v'])
+  const names = idx.signals.map(s => s.name)
+  check('列出端口与内部信号（含 mem/wr_ptr/rd_ptr/dout）',
+    ['clk', 'rst_n', 'din', 'dout', 'mem', 'wr_ptr', 'rd_ptr'].every(n => names.includes(n)),
+    `实际: ${names.join(',')}`)
+  const dout = idx.signals.find(s => s.name === 'dout')
+  check('dout 标记为输出端口', dout?.origin === 'output')
+
+  // wr_ptr 的摘选：必须包含完整 always 块（begin…end），不能只有一行
+  const wrHits = idx.snippets.get('wr_ptr') ?? []
+  check('wr_ptr 至少命中一条语句', wrHits.length >= 1)
+  const alwaysHit = wrHits.find(h => h.kind.startsWith('always'))
+  check('wr_ptr 命中完整 always 块（含 begin 与 end，多行）',
+    !!alwaysHit && /\bbegin\b/.test(alwaysHit.text) && /\bend\b/.test(alwaysHit.text)
+      && alwaysHit.text.includes('\n'))
+  check('always 块覆盖复位与写指针多行（不是单行摘录）',
+    !!alwaysHit && alwaysHit.text.includes("wr_ptr <= 2'd0")
+      && alwaysHit.text.includes("mem[wr_ptr] <= din"))
+
+  // dout 同样命中该完整 always
+  const doutHits = idx.snippets.get('dout') ?? []
+  check('dout 命中完整 always 块',
+    doutHits.some(h => /\bbegin\b[\s\S]*\bend\b/.test(h.text)))
+
+  // 未在模块体出现的信号（纯输入也可能无语句）不报错
+  check('信号→snippets 映射齐全', idx.snippets.size === idx.signals.length)
+
+  // 注释中的同名信号不应被误摘（构造一个带注释的小用例）
+  const src = [
+    'module t (input wire clk);',
+    '  // wr_ptr fake in comment',
+    '  always @(posedge clk) begin',
+    '    $display("ok");',
+    '  end',
+    'endmodule',
+  ].join('\n')
+  const tp = buildProject({ 't.v': src })
+  const tmod = tp.allModules[0]
+  // 注释里没有定义 wr_ptr，所以不会出现在信号清单中
+  const tidx = buildSignalIndex(tmod, src)
+  check('注释文字不会被当成信号定义', !tidx.signals.some(s => s.name === 'wr_ptr'))
+
+  // ---- 信号名高亮切分 ----
+  console.log('== 信号名高亮切分 ==')
+  const parts = splitBySignal("assign dout = a + b; // ndout 不算", 'dout')
+  check('整词命中信号名并标出', parts.some(p => p.hit && p.text === 'dout'))
+  check('前缀相似名不误高亮（ndout）',
+    !parts.some(p => p.hit && p.text.includes('ndout')))
+  const joined = parts.map(p => p.text).join('')
+  check('切分后拼接与原文一致', joined === "assign dout = a + b; // ndout 不算")
+
+  const noHit = splitBySignal('wire x;', 'dout')
+  check('无命中时整行一个非高亮片段', noHit.length === 1 && !noHit[0].hit)
+
+  // 正则特殊字符的信号名也安全（转义）
+  const weird = splitBySignal('a+b valid', 'a+b')
+  check('含正则特殊字符也能整词命中', weird.some(p => p.hit && p.text === 'a+b'))
+
+  // 一行内多次出现全部标出
+  const twice = splitBySignal('dout <= dout + 1;', 'dout')
+  check('一行多次出现全部高亮', twice.filter(p => p.hit).length === 2)
+}
+
+function statementEditChecks() {
+  console.log('== 语句编辑与写回（弹窗内加注释） ==')
+  const fifoMod = project.allModules.find(m => m.moduleName === 'fifo' && m.file === 'fifo.v')!
+  const src = files['fifo.v']
+  const idx = buildSignalIndex(fifoMod, src)
+  const wrSnips = idx.snippets.get('wr_ptr') ?? []
+  const alwaysSn = wrSnips.find(h => h.kind.startsWith('always'))!
+  const declSn = wrSnips.find(h => /^reg\b/.test(h.text.trim()))!
+
+  const span = locateStatement(src, fifoMod, alwaysSn.line, alwaysSn.text)
+  check('能按行号 + 原文定位语句区间', !!span)
+  if (!span) return
+
+  // 关键不变量：原地替换必须一字不差（缩进/空行都属于原文结构）
+  check('原地替换不改变原文',
+    applyStatementEdits(src, [{ span, text: alwaysSn.text }]) === src)
+
+  // 加注释后写回
+  const edited = alwaysSn.text.replace(
+    'mem[wr_ptr] <= din;',
+    '// 新增注释：写入数据\n            mem[wr_ptr] <= din;',
+  )
+  check('编辑文本含新增注释', edited.includes('新增注释'))
+  const next = applyStatementEdits(src, [{ span, text: edited }])
+  check('写回后文件含新增注释', next.includes('// 新增注释：写入数据'))
+  check('写回后原语句仍在', next.includes('mem[wr_ptr] <= din;'))
+  check('写回后模块未被破坏',
+    next.includes('module fifo (') && next.trimEnd().endsWith('endmodule'))
+  check('写回后行数 +1（注释独立成行）',
+    next.split('\n').length === src.split('\n').length + 1)
+  check('再次解析该文件仍能识别信号', (() => {
+    const p2 = buildProject({ 'fifo.v': next })
+    const m2 = p2.allModules.find(m => m.moduleName === 'fifo')!
+    return buildSignalIndex(m2, next).signals.some(s => s.name === 'wr_ptr')
+  })())
+
+  // 定位失败的情况
+  check('行号或文本不匹配时返回 null',
+    locateStatement(src, fifoMod, 999, alwaysSn.text) === null
+      && locateStatement(src, fifoMod, alwaysSn.line, 'no_such_statement;') === null)
+
+  // 多处同时编辑：声明 + always 块（倒序写入，互不干扰）
+  const dSpan = locateStatement(src, fifoMod, declSn.line, declSn.text)!
+  const multi = applyStatementEdits(src, [
+    { span: dSpan, text: `// 声明区注释\n${declSn.text}` },
+    { span, text: alwaysSn.text.replace('dout <= mem[rd_ptr];', '// 读取注释\n            dout <= mem[rd_ptr];') },
+  ])
+  check('多处编辑：两处注释都写入',
+    multi.includes('// 声明区注释') && multi.includes('// 读取注释'))
+  check('多处编辑：注释顺序与原文位置一致',
+    multi.indexOf('// 声明区注释') < multi.indexOf('// 读取注释'))
+  check('多处编辑：模块结构完整',
+    multi.includes('module fifo (') && multi.trimEnd().endsWith('endmodule'))
+}
+
+function configMigrationChecks() {
+  console.log('== 配置迁移（弹幕行数默认 5 → 4 → 3，逐次缩短） ==')
+  const store = new Map<string, string>()
+  ;(globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v) },
+    removeItem: (k: string) => { store.delete(k) },
+  }
+
+  check('默认配置弹幕行数为 3', defaultConfig().commentary.tickerLines === 3)
+
+  // 链式迁移：1.5.0 的旧默认 5 → 4 → 3
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.0', commentary: { tickerLines: 5 } }))
+  check('1.5.0 旧默认 5 行 → 链式迁移为 3', loadConfig().commentary.tickerLines === 3)
+
+  // 1.5.1 上被迁成 4 的配置 → 再迁到 3
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.1', commentary: { tickerLines: 4 } }))
+  check('1.5.1 的 4 行 → 再缩短为 3', loadConfig().commentary.tickerLines === 3)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.0', commentary: { tickerLines: 3 } }))
+  check('已是 3 行不被反复迁移', loadConfig().commentary.tickerLines === 3)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.2', commentary: { tickerLines: 5 } }))
+  check('当前版本不再迁移（用户可自行设回 4/5）', loadConfig().commentary.tickerLines === 5)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.2', commentary: { tickerLines: 4 } }))
+  check('当前版本自选 4 行保持不变', loadConfig().commentary.tickerLines === 4)
+
+  store.delete('rtlcockpit.config')
+  check('无存档时返回默认配置（3 行）', loadConfig().commentary.tickerLines === 3)
+
+  // ---- 1.6.0：tokenStats 默认 false → true（评审 4.3），只迁移“沿用旧默认”的存档 ----
+  check('默认配置 tokenStats 已开启（1.6.0+）', defaultConfig().enhancements.tokenStats.enabled === true)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.2', enhancements: { tokenStats: { enabled: false } } }))
+  check('1.5.2 旧默认（关闭）→ 迁移为开启', loadConfig().enhancements.tokenStats.enabled === true)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.2', enhancements: { tokenStats: { enabled: true } } }))
+  check('已是开启的存档保持不变', loadConfig().enhancements.tokenStats.enabled === true)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.6.0', enhancements: { tokenStats: { enabled: false } } }))
+  check('当前版本显式关闭不再被迁移（尊重用户选择）', loadConfig().enhancements.tokenStats.enabled === false)
+
+  store.delete('rtlcockpit.config')
+}
+
+/** 模型信息来源与漂移判定（评审 4.1 / 4.2） */
+function modelInfoChecks() {
+  console.log('== 模型信息：进程内优先 + 与 chat profile 漂移判定 ==')
+
+  // 进程内服务可用：以 agentDefaultModel 为准
+  const r1 = deriveModelInfo({ provider: 'ark-agent-plan-cn', model: 'doubao-seed-evolving' },
+    { provider: 'ark-agent-plan-cn', model: 'doubao-seed-evolving' }, 'rtl')
+  check('两处一致 → 无漂移', r1.drift === false && r1.source === 'agentDefaultModel')
+  check('来源标记为 agentDefaultModel（不再依赖正则解析）', r1.provider === 'ark-agent-plan-cn')
+  check('提示语含当前模型', r1.message.includes('doubao-seed-evolving'), r1.message)
+
+  // chat profile 未同步 → 必须报漂移（这正是手工同步易漂移的痛点）
+  const r2 = deriveModelInfo({ provider: 'ark-agent-plan-cn', model: 'doubao-seed-evolving' },
+    { provider: 'deepseek', model: 'deepseek-flash' }, 'rtl')
+  check('模型不同 → 判定漂移', r2.drift === true)
+  check('漂移提示同时给出两侧模型与 profile 名',
+    r2.message.includes('doubao-seed-evolving') && r2.message.includes('deepseek-flash') && r2.message.includes('rtl'),
+    r2.message)
+  check('漂移时展示仍用进程内（权威）模型', r2.provider === 'ark-agent-plan-cn')
+
+  // 只差 provider 也要报
+  const r3 = deriveModelInfo({ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, 'rtl')
+  check('provider 不同 → 漂移', r3.drift === true)
+
+  // 进程内不可用 → 回退到 profile 配置，且不误报漂移
+  const r4 = deriveModelInfo(null, { provider: 'p', model: 'm' }, 'rtl', 'profile-patch')
+  check('进程内不可用时回退并标注来源', r4.source === 'profile-patch' && r4.model === 'm' && r4.drift === false)
+  check('回退时提示语注明来源', r4.message.includes('profile'), r4.message)
+
+  // 两侧都读不到 → unknown，且不误报漂移
+  const r5 = deriveModelInfo(null, undefined, 'rtl')
+  check('都读不到 → unknown 且不报漂移', r5.source === 'unknown' && r5.drift === false)
+  check('一侧缺失不误报漂移', deriveModelInfo({ provider: 'p' }, undefined, 'rtl').drift === false)
+}
+
+/** 令牌粗估与仿真缓存目录（评审 4.3） */
+function tokenAndCacheChecks() {
+  console.log('== 令牌粗估 + 仿真中间产物落到缓存目录 ==')
+
+  check('空串为 0', estimateTokens('') === 0)
+  check('纯 ASCII 约 1 token/4 字符', estimateTokens('abcdefgh') === 2, String(estimateTokens('abcdefgh')))
+  check('CJK 约 1 token/字', estimateTokens('模块时钟复位') === 6, String(estimateTokens('模块时钟复位')))
+  check('中英混排 = CJK 字数 + ASCII/4 上取整（波形wave → 2+1）',
+    estimateTokens('波形wave') === 3, String(estimateTokens('波形wave')))
+  check('合计函数累加', estimateTokensOfAll(['abcd', '模块']) === 1 + 2)
+  check('格式化 999 → 999', formatTokens(999) === '999')
+  check('格式化 1234 → 1.2k', formatTokens(1234) === '1.2k', formatTokens(1234))
+  check('格式化 0 / 负数 → 0', formatTokens(0) === '0' && formatTokens(-5) === '0')
+
+  // cacheDir → 仿真输出目录
+  check('cacheDir 映射为 <cache>/sim', resolveSimOutDir('.rtlcockpit/cache') === '.rtlcockpit/cache/sim')
+  check('cacheDir 末尾斜杠被规范', resolveSimOutDir('.rtlcockpit/cache/') === '.rtlcockpit/cache/sim')
+  check('带 .. 的 cacheDir 回落到默认目录（防越界）',
+    resolveSimOutDir('../../etc') === 'sim/.rtlcockpit-out', resolveSimOutDir('../../etc'))
+  check('空 cacheDir 回落默认', resolveSimOutDir('') === 'sim/.rtlcockpit-out')
+  check('POSIX 绝对路径 cacheDir 回落默认（不静默转相对）',
+    resolveSimOutDir('/tmp/x') === 'sim/.rtlcockpit-out', resolveSimOutDir('/tmp/x'))
+  check('Windows 盘符 cacheDir 回落默认',
+    resolveSimOutDir('D:\\rtl\\cache') === 'sim/.rtlcockpit-out', resolveSimOutDir('D:\\rtl\\cache'))
+
+  // 不传 outDir：行为必须与历史一致（回归保护）
+  const base = { fsRoot: '/p', platform: 'linux' as const, files: ['a.v'], testbench: 'sim/tb.sv' }
+  const def = IcarusBackend.plan(base)
+  check('不传 outDir 时仍用历史默认目录（兼容）',
+    def.some(st => st.script.includes('sim/.rtlcockpit-out')), def[0]?.script)
+  check('不传 outDir 时不会用到缓存目录', !def.some(st => st.script.includes('.rtlcockpit/cache')))
+
+  const custom = IcarusBackend.plan({ ...base, outDir: '.rtlcockpit/cache/sim' })
+  check('传出 outDir 时所有步骤都改用缓存目录',
+    custom.every(st => !st.script.includes('sim/.rtlcockpit-out') || !st.script.includes('rm -rf')),
+    custom.map(st => st.title).join(','))
+  check('传出 outDir 时清理命令指向缓存目录',
+    custom[0].script.includes('rm -rf .rtlcockpit/cache/sim'), custom[0].script)
+  check('含 .. 的 outDir 被忽略并回落默认（防注入到工程外）',
+    IcarusBackend.plan({ ...base, outDir: '../../evil' })[0].script.includes('sim/.rtlcockpit-out'))
+}
+
+function moduleScopeChecks() {
+  console.log('== 多模块文件的模块边界（清单/语句/写回不跨模块） ==')
+  // 真实工程 acx_fp_create_block.sv 一个文件 4 个 module，是这一组缺陷的来源
+  const src = [
+    'module mod_a (input wire i_clk, output wire o_a);',
+    '  wire leak_me;',
+    '  assign leak_me = i_clk;',
+    '  generate',
+    '    if (1) begin : g_a',
+    '      assign o_a = leak_me;',
+    '    end',
+    '  endgenerate',
+    '  assign o_a = ~leak_me;',
+    'endmodule',
+    '',
+    'module mod_b (input wire i_clk, output wire o_b);',
+    '  wire only_b;',
+    '  assign only_b = i_clk;',
+    '  assign o_b = only_b;',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'multi.sv': src })
+  const a = p.allModules.find(m => m.moduleName === 'mod_a')!
+  const b = p.allModules.find(m => m.moduleName === 'mod_b')!
+  check('两个模块都被解析', !!a && !!b)
+  if (!a || !b) return
+
+  const idxA = buildSignalIndex(a, src)
+  const idxB = buildSignalIndex(b, src)
+  const namesA = idxA.signals.map(s => s.name)
+
+  check('mod_a 信号清单不含 mod_b 的内部信号 only_b（不跨模块泄漏）',
+    !namesA.includes('only_b'), `实际: ${namesA.join(',')}`)
+  check('mod_a 信号清单不含 mod_b 的端口 o_b',
+    !namesA.includes('o_b'), `实际: ${namesA.join(',')}`)
+  check('mod_b 信号清单含自己的 only_b',
+    idxB.signals.some(s => s.name === 'only_b'), `实际: ${idxB.signals.map(s => s.name).join(',')}`)
+  check('mod_b 的声明行号落在自己行范围内',
+    idxB.signals.every(s => s.line >= b.lineRange[0] && s.line <= b.lineRange[1]),
+    `范围 L${b.lineRange[0]}-${b.lineRange[1]}：${idxB.signals.map(s => `${s.name}@${s.line}`).join(',')}`)
+  const hitsB = idxB.snippets.get('only_b') ?? []
+  check('mod_b 的摘选只覆盖自己的 3 条语句（声明/赋值/被引用）',
+    hitsB.length === 3 && hitsB.every(s => s.text.includes('only_b')),
+    `实际 ${hitsB.length} 条：${hitsB.map(s => 'L' + s.line).join(',')}`)
+  check('mod_b 的摘选不越界到 mod_a',
+    hitsB.every(s => s.line >= b.lineRange[0] && s.line <= b.lineRange[1]),
+    hitsB.map(s => `L${s.line}`).join(','))
+
+  const hitsA = idxA.snippets.get('leak_me') ?? []
+  check('mod_a 的 leak_me 摘到声明+赋值+generate 内+endgenerate 之后（≥4 处）',
+    hitsA.length >= 4, `实际 ${hitsA.length} 条：${hitsA.map(s => 'L' + s.line).join(',')}`)
+  check('endgenerate 之后的语句没有被吞掉（命中 ~leak_me）',
+    hitsA.some(s => s.text.includes('~leak_me')), hitsA.map(s => s.text.slice(0, 30)).join(' | '))
+
+  // 语句切片：设计单元结束关键字处应停止，不能吐出 1 字符的伪语句或吞掉后续模块
+  const units = sliceStatements(moduleBody(blankComments(src), a).text)
+  check('语句切片不含 endmodule/裸 endgenerate 伪语句',
+    units.every(u => u.kind !== 'endmodule' && u.kind !== 'endgenerate'),
+    units.map(u => u.kind).join(','))
+  check('语句切片长度均 > 1 字符（无伪语句残留）',
+    units.every(u => u.text.trim().length > 1), units.filter(u => u.text.trim().length <= 1).map(u => JSON.stringify(u.text)).join(','))
+  check('mod_a 的切片里没有 mod_b 的内容',
+    units.every(u => !u.text.includes('only_b')))
+
+  // 写回定位：必须落在目标模块内（写错模块会改坏用户源码）
+  const target = hitsB[0]
+  const span = locateStatement(src, b, target.line, target.text)
+  check('locateStatement 在 mod_b 内定位到 only_b 语句', !!span)
+  if (span) {
+    const text = src.slice(span.start, span.end + 1)
+    check('定位片段确实是 mod_b 的 only_b 赋值', text.includes('only_b') && !text.includes('leak_me'),
+      JSON.stringify(text.slice(0, 60)))
+  }
+  const spanA = locateStatement(src, a, hitsA[0].line, hitsA[0].text)
+  check('locateStatement 在 mod_a 内定位成功且不含 mod_b 内容',
+    !!spanA && !src.slice(spanA.start, spanA.end + 1).includes('only_b'))
+}
+
+function portOnlySignalChecks() {
+  console.log('== 端口兜底摘选 + 空流向兜底（点信号必有反馈） ==')
+  const src = [
+    'module m (',
+    '  input  wire i_clk,',
+    '  input  wire i_unused,',
+    '  output wire o_y',
+    ');',
+    '  wire mid;',
+    '  assign mid = i_clk;',
+    '  assign o_y = mid;',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'port.v': src })
+  const m = p.allModules.find(x => x.moduleName === 'm')!
+  check('端口兜底用例模块被解析', !!m)
+  if (!m) return
+  const idx = buildSignalIndex(m, src)
+
+  const unused = idx.snippets.get('i_unused') ?? []
+  check('模块体内没用到的输入端口仍有 1 条摘选（端口声明兜底）',
+    unused.length === 1, `实际 ${unused.length} 条`)
+  check('该摘选 kind=port 且行号落在模块头端口表内',
+    unused[0]?.kind === 'port' && unused[0].line >= m.lineRange[0] && unused[0].line <= 5,
+    JSON.stringify(unused[0]))
+  check('该摘选文本就是端口声明行（含 i_unused）',
+    !!unused[0]?.text.includes('i_unused'), unused[0]?.text)
+  check('模块体内真正用到的信号不会被端口兜底替换（o_y 无 port 摘选）',
+    (idx.snippets.get('o_y') ?? []).every(s => s.kind !== 'port'),
+    (idx.snippets.get('o_y') ?? []).map(s => s.kind).join(','))
+
+  const ef = emptySignalFlow('i_unused', 'input')
+  check('emptySignalFlow 返回可安全渲染的完整结构',
+    !!ef && Array.isArray(ef.sources) && Array.isArray(ef.sinks) && Array.isArray(ef.viaInstances)
+      && Array.isArray(ef.drivers) && Array.isArray(ef.readers) && ef.notes.length > 0)
+  check('emptySignalFlow 的端口标记与 origin 一致',
+    ef.isInputPort && !ef.isOutputPort && ef.origin === 'input')
+}
+
+
+/** P1a-1：进程内模型调用的请求构造与协议（设计稿 §5.1–§5.7） */
+function vibeRequestChecks() {
+  console.log('== P1a-1 请求构造：角色正确 / replayState 往返 / 前缀稳定 ==')
+
+  const meta = metaFromFinish('ark-agent-plan-cn', 'doubao-seed-evolving', { response: { id: 'r1' } })
+  check('metaFromFinish 带上 provider/model/replayState',
+    meta.provider === 'ark-agent-plan-cn' && meta.replayState !== undefined)
+  check('replayState 为 undefined 时不写入该字段',
+    !('replayState' in metaFromFinish('p', 'm', undefined)))
+
+  // 角色与 source：user 不带 source，assistant 必须带
+  const r1 = buildVibeRequest({
+    history: [
+      { role: 'user', content: '解释这个模块' },
+      { role: 'assistant', content: '它做 DMA 描述符存储', meta },
+    ],
+    userText: '再加个断言',
+  })
+  check('system 独立成字段（不再拍平进 messages）', r1.system.includes('RTLCockpit'))
+  check('每条历史各占一条 message（角色不丢）', r1.messages.length === 3, String(r1.messages.length))
+  check('user 消息不带 source（契约 source?: never）', !('source' in r1.messages[0]))
+  check('assistant 消息带 source 且含 replayState',
+    !!r1.messages[1].source && r1.messages[1].source!.replayState !== undefined)
+  check('本轮提问是最后一条 user 消息', r1.messages[2].role === 'user' && r1.messages[2].content === '再加个断言')
+
+  // 历史里缺 meta 的 assistant 用 fallbackMeta 补齐（旧数据兼容）
+  const r2 = buildVibeRequest({
+    history: [{ role: 'assistant', content: '旧回复' }],
+    userText: 'x',
+    fallbackMeta: { provider: 'p', model: 'm' },
+  })
+  check('assistant 缺 meta 时由 fallbackMeta 补齐', r2.messages[0].source?.provider === 'p')
+
+  // 前缀稳定性（RT-K12）：追加一轮后，此前 messages 必须逐字不变
+  const h1 = [
+    { role: 'user' as const, content: '问题一' },
+    { role: 'assistant' as const, content: '回答一', meta },
+  ]
+  const before = buildVibeRequest({ history: h1, userText: '问题二' })
+  const after = buildVibeRequest({
+    history: [...h1, { role: 'user' as const, content: '问题二' },
+      { role: 'assistant' as const, content: '回答二', meta }],
+    userText: '问题三',
+  })
+  check('前缀稳定：追加一轮后，原 system 逐字不变', after.system === before.system)
+  check('前缀稳定：追加一轮后，原 messages 逐字不变',
+    JSON.stringify(after.messages.slice(0, before.messages.length)) === JSON.stringify(before.messages),
+    '前缀被改写会打掉 provider 前缀缓存（风险 R9）')
+
+  // 文件上下文只追加到最后一条 user 消息
+  const withFile = buildVibeRequest({
+    history: h1, userText: '看这里',
+    fileContext: { file: 'a.sv', cursorLine: 42, text: 'module m;', lineRange: [1, 3] },
+  })
+  check('文件上下文附在最后一条 user 消息上（不动历史）',
+    withFile.messages[2].content.includes('module m;') &&
+    JSON.stringify(withFile.messages.slice(0, 2)) === JSON.stringify(before.messages.slice(0, 2)))
+  check('截断时请求里显式标注', buildVibeRequest({
+    history: [], userText: 'x',
+    fileContext: { file: 'a.sv', text: 'part', truncated: true },
+  }).messages[0].content.includes('已按上下文预算截断'))
+  check('行区间写进上下文（便于模型与用户对齐）',
+    renderFileContext({ file: 'a.sv', text: 't', lineRange: [10, 20] }).includes('第 10–20 行'))
+
+  console.log('== P1a-1 流式协议（NDJSON 增量解析） ==')
+  const buf = encodeVibeFrame({ type: 'delta', text: '你' }) +
+    encodeVibeFrame({ type: 'usage', usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 64 } }) +
+    '{"type":"done","finishReason":"stop"'      // 故意留半行
+  const p1 = decodeVibeFrames(buf)
+  check('解析出完整帧（2 条），半行留在 rest', p1.frames.length === 2 && p1.rest.startsWith('{"type":"done"'),
+    JSON.stringify([p1.frames.length, p1.rest]))
+  const p2 = decodeVibeFrames(p1.rest + ',"meta":{"provider":"p","model":"m"}}' + '\n')
+  check('补全后解析出 done 帧并带回 meta',
+    p2.frames.length === 1 && p2.frames[0].type === 'done' &&
+    (p2.frames[0] as { meta?: { provider?: string } }).meta?.provider === 'p')
+  check('坏行被忽略而不抛错（网络分片容错）', decodeVibeFrames('not json\n').frames.length === 0)
+  check('StreamChunk → 帧：text-delta 转 delta',
+    framesFromChunk({ type: 'text-delta', index: 0, text: 'hi' }, 'p', 'm')[0].type === 'delta')
+  check('StreamChunk → 帧：usage 原样透出',
+    (framesFromChunk({ type: 'usage', usage: { inputTokens: 5, outputTokens: 1 } }, 'p', 'm')[0] as { usage: { inputTokens: number } }).usage.inputTokens === 5)
+  check('StreamChunk → 帧：finish 转 done 且带上 replayState',
+    (framesFromChunk({ type: 'finish', reason: { kind: 'stop' }, replayState: { response: 1 } }, 'p', 'm')[0] as { meta?: { replayState?: unknown } }).meta?.replayState !== undefined)
+
+  console.log('== P1a-1 降级链与成本指标 ==')
+  check('进程内可用且开启 → in-process',
+    chooseVibeMode({ llm: true, selection: true, useInProcess: true, dshBin: true }) === 'in-process')
+  check('配置关闭进程内 → 回落 headless（可回滚）',
+    chooseVibeMode({ llm: true, selection: true, useInProcess: false, dshBin: true }) === 'headless')
+  check('llm 服务缺失 → 回落 headless（插件仍可用）',
+    chooseVibeMode({ llm: false, selection: true, useInProcess: true, dshBin: true }) === 'headless')
+  check('没拿到模型选择 → 回落 headless',
+    chooseVibeMode({ llm: true, selection: false, useInProcess: true, dshBin: true }) === 'headless')
+  check('dsh 也找不到 → offline', chooseVibeMode({ llm: false, selection: false, useInProcess: true, dshBin: false }) === 'offline')
+  check('缓存命中率 = cacheRead/input',
+    cacheHitRate({ inputTokens: 200, outputTokens: 10, cacheReadTokens: 150 }) === 0.75)
+  check('无输入时命中率为 null（不产生 NaN）', cacheHitRate({ inputTokens: 0, outputTokens: 0 }) === null)
+}
+
+function generateInstanceChecks() {
+  console.log('== generate 块内实例化解析 ==')
+  const src = [
+    'module child (input wire clk, output wire q); endmodule',
+    'module parent (input wire clk, output wire [3:0] q);',
+    '  genvar i;',
+    '  generate',
+    '    for (i=0;i<4;i=i+1) begin : gen_quad',
+    '      child u_child (.clk(clk), .q(q[i]));',
+    '    end',
+    '  endgenerate',
+    '  if (1) begin : gen_one',
+    '    child u_one (.clk(clk), .q());',
+    '  end',
+    '  if (0) child u_inline (.clk(clk), .q());',
+    '  always @(posedge clk) begin',
+    '    q <= q;',
+    '  end',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'p.v': src })
+  const parent = p.allModules.find(m => m.moduleName === 'parent')!
+  const names = parent.instances.map(i => i.instanceName)
+
+  check('generate for（begin : 标签）内实例被识别', names.includes('u_child'),
+    `实际: ${names.join(',')}`)
+  check('generate if（begin : 标签）内实例被识别', names.includes('u_one'))
+  check('不带 begin 的生成块内实例被识别（if (0) mod u (...);）', names.includes('u_inline'))
+  check('generate 内实例的端口连接完整',
+    parent.instances.find(i => i.instanceName === 'u_child')?.portConnections.length === 2)
+  check('表达式/赋值中的标识符不被误判为实例',
+    !names.includes('q') && !names.includes('clk') && !names.includes('i'))
+  check('实例化树包含 generate 内实例', (() => {
+    const mods: string[] = []
+    const walk = (ns: typeof p.roots) => {
+      for (const n of ns) { mods.push(n.moduleName); walk(n.children) }
+    }
+    walk(p.roots)
+    return mods.includes('child')
+  })())
+}
+
+function duplicateInstanceChecks() {
+  console.log('== 同名实例 pathId 去重（generate 互斥分支/重复例化） ==')
+  const src = [
+    'module leaf (input wire a); endmodule',
+    'module other (input wire a); endmodule',
+    'module top (input wire a);',
+    '  generate',
+    '    if (1) begin : g1',
+    '      leaf u_same (.a(a));',
+    '    end',
+    '    if (0) begin : g2',
+    '      other u_same (.a(a));',
+    '    end',
+    '  endgenerate',
+    '  leaf u_plain (.a(a));',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 't.v': src })
+  const top = p.roots.find(r => r.moduleName === 'top')!
+
+  check('同名实例都保留在树里（2 个 u_same + 1 个 u_plain）',
+    top.children.length === 3, `实际 ${top.children.length}`)
+  const ids = top.children.map(c => c.pathId)
+  check('同名实例 pathId 唯一', new Set(ids).size === ids.length, ids.join(' , '))
+  check('两个同名实例分别指向 leaf / other',
+    new Set(top.children.map(c => c.moduleName)).size === 2)
+  check('nodeByPath 不再互相覆盖',
+    top.children.every(c => p.nodeByPath.get(c.pathId) === c))
+  check('parentOf 正确指向父节点',
+    top.children.every(c => p.parentOf.get(c.pathId) === top))
+  check('唯一名实例保持原 pathId（不破坏已存展开状态）',
+    ids.includes('top/u_plain'))
+
+  const all = new Map<string, number>()
+  const walk = (ns: typeof p.roots) => {
+    for (const n of ns) { all.set(n.pathId, (all.get(n.pathId) ?? 0) + 1); walk(n.children) }
+  }
+  walk(p.roots)
+  check('整棵树 pathId 无重复', [...all.values()].every(c => c === 1))
+
+  // 真实示例工程的循环引用仍正常截断
+  const rec = project.allModules.find(m => m.moduleName === 'node_a')!
+  check('示例工程仍有 node_a/node_b 模块定义', !!rec && project.moduleIndex.has('node_b'))
+  const treeIds = new Map<string, number>()
+  const walk2 = (ns: typeof project.roots) => {
+    for (const n of ns) { treeIds.set(n.pathId, (treeIds.get(n.pathId) ?? 0) + 1); walk2(n.children) }
+  }
+  walk2(project.roots)
+  check('示例工程实例树 pathId 无重复', [...treeIds.values()].every(c => c === 1))
+}
+
+function generateStructureChecks() {
+  console.log('== generate 结构解析（标签 / 类型 / 循环组数） ==')
+  const src = [
+    'module leaf (input wire a); endmodule',
+    'module top #(parameter N = 4) (input wire a);',
+    '  genvar i;',
+    '  generate',
+    '    for (i=0;i<N;i=i+1) begin : gen_lane',
+    '      leaf u_lane (.a(a));',
+    '      if (i == 0) begin : gen_first',
+    '        leaf u_first (.a(a));',
+    '      end',
+    '    end',
+    '    for (i=0;i<3;i=i+1) begin : gen_triple',
+    '      leaf u_triple (.a(a));',
+    '    end',
+    '  endgenerate',
+    '  leaf u_plain (.a(a));',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'g.v': src })
+  const top = p.allModules.find(m => m.moduleName === 'top')!
+  const byName = new Map(top.instances.map(i => [i.instanceName, i]))
+
+  const lane = byName.get('u_lane')!
+  check('generate for 上下文被记录（generate 区 + for 两层）',
+    (lane.generatePath ?? []).length === 2, `实际 ${(lane.generatePath ?? []).length} 层`)
+  check('最外层是 generate 区',
+    lane.generatePath?.[0]?.kind === 'generate')
+  check('for 块的标签与类型正确',
+    lane.generatePath?.[1]?.label === 'gen_lane' && lane.generatePath?.[1]?.kind === 'for')
+  check('参数边界原文保留（N）', lane.generatePath?.[1]?.bound === 'N')
+  check('参数默认值解析为循环组数（N=4 → 4 组）',
+    lane.generatePath?.[1]?.count === 4,
+    `实际 ${String(lane.generatePath?.[1]?.count)}`)
+
+  const first = byName.get('u_first')!
+  check('嵌套 generate if 也被记录（含标签）',
+    (first.generatePath ?? []).some(f => f.kind === 'if' && f.label === 'gen_first'))
+  check('嵌套层级为 3 层', (first.generatePath ?? []).length === 3)
+
+  const triple = byName.get('u_triple')!
+  check('数字边界直接得到组数（3）',
+    triple.generatePath?.[1]?.count === 3 && triple.generatePath?.[1]?.bound === '3')
+
+  const plain = byName.get('u_plain')!
+  check('generate 之外的实例没有上下文', (plain.generatePath ?? []).length === 0)
+
+  const treeTop = p.roots.find(r => r.moduleName === 'top')!
+  const treeLane = treeTop.children.find(c => c.instanceName === 'u_lane')!
+  check('实例树节点携带 generatePath', (treeLane.generatePath ?? []).length === 2)
+}
+
+function moduleConnectionChecks() {
+  console.log('== 实例间信号连接（信号流向视图） ==')
+  const src = [
+    'module prod (input wire clk, output wire [7:0] y); endmodule',
+    'module cons (input wire clk, input wire [7:0] d); endmodule',
+    'module top (input wire clk, output wire [7:0] o);',
+    '  wire [7:0] mid;',
+    '  prod u_p (.clk(clk), .y(mid));',
+    '  cons u_c (.clk(clk), .d(mid));',
+    '  cons u_c2 (.clk(clk), .d(mid[3:0]));',
+    '  cons u_c3 (.clk(clk), .d(~mid));',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'c.v': src })
+  const top = p.allModules.find(m => m.moduleName === 'top')!
+  const edges = analyzeModuleConnections(top, n => p.moduleIndex.get(n)?.[0])
+
+  check('识别出 生产者 → 消费者 连接',
+    edges.some(e => e.fromInstance === 'u_p' && e.toInstance === 'u_c'),
+    `实际: ${edges.map(e => `${e.fromInstance}->${e.toInstance}:${e.signal}`).join(' ')}`)
+  check('连接信号名为 mid', edges.every(e => e.signal === 'mid'))
+  check('标记为数据信号（时钟有专门视图）', edges.every(e => e.kind === 'data'))
+  check('位选/取反表达式归一化后仍能匹配',
+    edges.some(e => e.toInstance === 'u_c2') && edges.some(e => e.toInstance === 'u_c3'))
+  check('一个生产者可连多个消费者', edges.filter(e => e.fromInstance === 'u_p').length >= 3)
+  check('模块输入端口不被当作生产者（无 clk 边）',
+    !edges.some(e => e.signal === 'clk'))
+  check('实例不会连到自己', edges.every(e => e.fromInstance !== e.toInstance))
+}
+
+function logicAttrChecks() {
+  console.log('== SV 属性 (* ... *) 与逻辑提取 ==')
+  const src = [
+    'module m (input wire clk, output wire y);',
+    '  (* keep = "true" *) logic [3:0] a;',
+    '  (* dont_touch = 1 *) logic b;',
+    '  always @(posedge clk) begin',
+    '    a <= a + 4\'d1;',
+    '  end',
+    '  assign b = a[0];',
+    '  assign y = b;',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'attr.v': src })
+  const mod = p.allModules[0]
+  const a = analyzeModuleLogic(mod, src)
+
+  // 曾经的 bug：(* ... *) 的 *) 让括号深度变 -1，后续所有 ; 都匹配不上，
+  // 整个模块的逻辑提取直接归零（真实工程 tc_quad 就是 0 条）
+  check('属性不影响逻辑提取（≥3 条）', a.items.length >= 3, `实际 ${a.items.length}`)
+  check('仍能提取 always 块', a.items.some(i => i.kind === 'always'))
+  check('仍能提取 assign 语句', a.items.filter(i => i.kind === 'assign').length >= 2)
+  check('always 敏感表正确', a.items.find(i => i.kind === 'always')?.sensitivity === 'posedge clk')
+
+  // 属性里带 "end" 字样也不应干扰 begin/end 配对
+  const src2 = [
+    'module n (input wire clk);',
+    '  (* keep_hierarchy = "send" *) logic c;',
+    '  always @(posedge clk) begin',
+    '    c <= ~c;',
+    '  end',
+    'endmodule',
+  ].join('\n')
+  const p2 = buildProject({ 'attr2.v': src2 })
+  const a2 = analyzeModuleLogic(p2.allModules[0], src2)
+  check('属性含 end 字样仍能正确配对 begin/end',
+    a2.items.some(i => i.kind === 'always' && /end/.test(i.text)), `实际 ${a2.items.length}`)
+}
+
+function flowLayoutChecks() {
+  console.log('== 流向图分层 + 回流复制（保证自左向右） ==')
+  const nodes = (keys: string[]) => keys.map(k => ({ key: k, instanceName: k, moduleName: `m_${k}` }))
+  const e = (f: string, t: string) => ({ from: f, to: t, signal: `s_${f}_${t}` })
+  const allForward = (L: ReturnType<typeof layoutFlowGraph>) => L.edges.every(ed => {
+    const f = L.nodes.find(n => n.key === ed.from)!
+    const t = L.nodes.find(n => n.key === ed.to)!
+    return t.layer > f.layer
+  })
+
+  let L = layoutFlowGraph(nodes(['a', 'b', 'c']), [e('a', 'b'), e('b', 'c')])
+  check('链式分层 a/b/c = 0/1/2', L.maxLayer === 2 && L.duplicates === 0)
+  check('链式全部自左向右', allForward(L))
+
+  L = layoutFlowGraph(nodes(['a', 'b', 'c', 'd']),
+    [e('a', 'b'), e('a', 'c'), e('b', 'd'), e('c', 'd')])
+  check('菱形汇聚：d 落在第 2 层', L.nodes.find(n => n.key === 'd')!.layer === 2)
+
+  // 回流：b 的输出又回到 a → 复制 a 的副本
+  L = layoutFlowGraph(nodes(['a', 'b']), [e('a', 'b'), e('b', 'a')])
+  check('检测到回流并复制 1 个副本', L.duplicates === 1)
+  check('回流边改为指向副本', L.edges.some(ed => ed.toDuplicate))
+  check('存在回流时仍保证全部箭头自左向右', allForward(L))
+  const dup = L.nodes.find(n => n.duplicateOf)
+  check('副本标注原节点并在下一层', dup?.duplicateOf === 'a' && dup.layer === 2)
+
+  L = layoutFlowGraph(nodes(['x']), [])
+  check('孤立节点在第 0 层', L.nodes[0].layer === 0 && L.maxLayer === 0)
+
+  L = layoutFlowGraph(nodes(['x']), [e('x', 'x')])
+  check('自环被忽略（不产生边与副本）', L.edges.length === 0 && L.duplicates === 0)
+}
+
+function signalChainChecks() {
+  console.log('== 信号全链路追踪（跨模块层级） ==')
+  const src = [
+    'module leaf (input wire clk, input wire d, output wire q);',
+    '  reg r;',
+    '  always @(posedge clk) r <= d;',
+    '  assign q = r;',
+    'endmodule',
+    'module mid (input wire clk, input wire din, output wire dout);',
+    '  wire w;',
+    '  leaf u_leaf (.clk(clk), .d(din), .q(w));',
+    '  assign dout = w;',
+    'endmodule',
+    'module top (input wire clk, input wire in0, output wire out0);',
+    '  wire m;',
+    '  mid u_mid (.clk(clk), .din(in0), .dout(m));',
+    '  assign out0 = m;',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'chain.v': src })
+  const getSource = () => src
+  const root = p.roots.find(r => r.moduleName === 'top')!
+  const mid = root.children.find(c => c.instanceName === 'u_mid')!
+  const leaf = mid.children.find(c => c.instanceName === 'u_leaf')!
+
+  const chain = traceSignalChain({
+    project: p, getSource, startPathId: leaf.pathId, signal: 'd',
+  })
+  const has = (pathId: string, sig: string) => chain.nodes.some(n => n.pathId === pathId && n.signal === sig)
+
+  check('起点节点存在', has(leaf.pathId, 'd'))
+  check('向上跨到父模块信号（u_mid.din）', has(mid.pathId, 'din'), chain.nodes.map(n => `${n.scopeName}.${n.signal}`).join(' '))
+  check('继续向上追到顶层输入（top.in0）', has(root.pathId, 'in0'))
+  check('向下进入子模块内部逻辑（leaf.r）', has(leaf.pathId, 'r'))
+  check('继续向下到输出端口（leaf.q）', has(leaf.pathId, 'q'))
+  check('再跨级到父模块内部信号（u_mid.w）', has(mid.pathId, 'w'))
+  check('最终追到顶层输出（top.out0）', has(root.pathId, 'out0'))
+  check('存在跨模块边', chain.edges.some(e => e.crossScope))
+  check('角色判定正确（端口/内部）',
+    chain.nodes.find(n => n.pathId === mid.pathId && n.signal === 'din')?.role === 'port-in'
+      && chain.nodes.find(n => n.pathId === leaf.pathId && n.signal === 'r')?.role === 'internal')
+
+  // 链路图必须能排成自左向右（无环）
+  const lay = layoutFlowGraph(
+    chain.nodes.map(n => ({ key: n.id, instanceName: `${n.scopeName}.${n.signal}`, moduleName: n.moduleName })),
+    chain.edges.map(e => ({ from: e.from, to: e.to, signal: e.label })),
+  )
+  check('链路图无环：全部箭头自左向右', lay.duplicates === 0 && lay.edges.every(e => {
+    const f = lay.nodes.find(n => n.key === e.from)!
+    const t = lay.nodes.find(n => n.key === e.to)!
+    return t.layer > f.layer
+  }))
+
+  // 宏观折叠：只留端口，内部信号折叠掉但链路不断
+  const macro = collapseChain(chain)
+  check('宏观折叠去掉模块内部信号节点',
+    !macro.nodes.some(n => n.role === 'internal' && n.id !== macro.rootId),
+    macro.nodes.map(n => `${n.scopeName}.${n.signal}`).join(' '))
+  check('宏观折叠保留端口节点（in0 / q / out0 等）',
+    macro.nodes.some(n => n.signal === 'in0') && macro.nodes.some(n => n.signal === 'q')
+      && macro.nodes.some(n => n.signal === 'out0'))
+  check('宏观折叠后链路仍连通（d → q 直达）',
+    macro.edges.some(e => e.from === chain.rootId && macro.nodes.some(n => n.id === e.to && n.signal === 'q')))
+  check('宏观折叠后仍全部自左向右', (() => {
+    const ml = layoutFlowGraph(
+      macro.nodes.map(n => ({ key: n.id, instanceName: n.scopeName, moduleName: n.moduleName })),
+      macro.edges.map(e => ({ from: e.from, to: e.to, signal: e.label })),
+    )
+    return ml.duplicates === 0 && ml.edges.every(e => {
+      const f = ml.nodes.find(n => n.key === e.from)!
+      const t = ml.nodes.find(n => n.key === e.to)!
+      return t.layer > f.layer
+    })
+  })())
+
+  // 按作用域展开：只展开叶子作用域时，父作用域的内部信号仍折叠
+  const leafOnly = pruneChain(chain, n => n.pathId === leaf.pathId)
+  check('只展开叶子模块：叶子内部信号可见、父模块内部信号仍折叠',
+    leafOnly.nodes.some(n => n.pathId === leaf.pathId && n.signal === 'r')
+      && !leafOnly.nodes.some(n => n.pathId === mid.pathId && n.signal === 'w'))
+  check('展开的模块内部链路连通（d → r → q 都在）',
+    leafOnly.nodes.some(n => n.signal === 'r') && leafOnly.nodes.some(n => n.signal === 'q'))
+  check('scopesWithInternal 能列出可展开的作用域',
+    scopesWithInternal(chain).includes(leaf.pathId) && scopesWithInternal(chain).includes(mid.pathId))
+
+  // 逻辑类型识别
+  check('选择器识别为 mux',
+    classifyLogic('assign y = sel ? a : b;', 'assign') === 'mux')
+  check('与/或/非/异或识别正确',
+    classifyLogic('assign y = a & b;', 'assign') === 'and'
+      && classifyLogic('assign y = a | b;', 'assign') === 'or'
+      && classifyLogic('assign y = ~a;', 'assign') === 'not'
+      && classifyLogic('assign y = a ^ b;', 'assign') === 'xor')
+  check('时序块识别为寄存器级',
+    classifyLogic('always @(posedge clk) q <= d;', 'always') === 'seq')
+  check('算术/其它识别为 other 类（画平行四边形）',
+    classifyLogic('assign y = a + b;', 'assign') === 'arith'
+      && classifyLogic('assign y = f(x);', 'assign') === 'other')
+
+  // 深度限制
+  const shallow = traceSignalChain({
+    project: p, getSource, startPathId: leaf.pathId, signal: 'd', maxDepth: 1,
+  })
+  check('maxDepth 生效（不追到底层之外）',
+    shallow.nodes.length < chain.nodes.length
+      && !shallow.nodes.some(n => n.pathId === root.pathId && n.signal === 'out0'))
+
+  // 节点上限保护
+  const capped = traceSignalChain({
+    project: p, getSource, startPathId: leaf.pathId, signal: 'd', maxNodes: 3,
+  })
+  check('maxNodes 生效并标记截断', capped.nodes.length <= 3 && capped.truncated)
+}
+
+function diffChecks() {
+  console.log('== 行级 diff（AI 修改审核） ==')
+  const original = ['module m (', '    input wire a', ');', 'endmodule'].join('\n')
+  const proposed = ['module m (', '    input wire a,', '    input wire b', ');', 'endmodule'].join('\n')
+  const d = diffLines(original, proposed)
+  // 原文 "input wire a" 被删；新文 "input wire a," + "input wire b" 两行
+  check('统计：新增 2 行、删除 1 行', d.stats.added === 2 && d.stats.removed === 1)
+  check('未变化行被标记为 context', d.stats.context === 3)
+  check('操作序列含 add 与 remove',
+    d.lines.some(l => l.op === 'add') && d.lines.some(l => l.op === 'remove'))
+  check('相同文本无差异', diffLines(original, original).stats.added === 0
+    && diffLines(original, original).stats.removed === 0)
+}
+
+function signalFlowChecks() {
+  console.log('== 信号流向分析（来源 / 途经实例 / 去向） ==')
+  const lookup = (n: string) => project.moduleIndex.get(n)?.[0]
+
+  const topMod = project.allModules.find(m => m.moduleName === 'top' && m.file === 'top.v')
+  check('top 模块存在', !!topMod)
+  if (!topMod) return
+  const topSrc = files['top.v']
+
+  // clk_slow：由 u_clk_div.clk_out 驱动，流向三个子模块的时钟输入
+  const clkSlow = analyzeSignalFlow(topMod, topSrc, 'clk_slow', lookup)
+  check('clk_slow 来源含实例输出 u_clk_div.clk_out',
+    clkSlow.sources.some(s => s.kind === 'instance-out' && s.label === 'u_clk_div.clk_out'),
+    `来源: ${clkSlow.sources.map(s => s.label).join(',')}`)
+  check('clk_slow 去向含 u_cdc_sync.dst_clk / u_fifo.clk',
+    clkSlow.sinks.some(s => s.label === 'u_cdc_sync.dst_clk')
+      && clkSlow.sinks.some(s => s.label === 'u_fifo.clk'),
+    `去向: ${clkSlow.sinks.map(s => s.label).join(',')}`)
+  check('clk_slow 方向判定为输出→输入（无 unknown）',
+    clkSlow.viaInstances.length >= 4
+      && clkSlow.viaInstances.some(v => v.direction === 'out')
+      && clkSlow.viaInstances.filter(v => v.direction === 'in').length >= 3)
+
+  // din：输入端口 → 外部来源；去向 u_alu.a
+  const topDin = analyzeSignalFlow(topMod, topSrc, 'din', lookup)
+  check('top.din 是输入端口且来源为外部输入端口',
+    topDin.isInputPort && topDin.sources.some(s => s.kind === 'input-port' && s.label === 'din'))
+  check('top.din 去向含 u_alu.a',
+    topDin.sinks.some(s => s.kind === 'instance-in' && s.label === 'u_alu.a'),
+    `去向: ${topDin.sinks.map(s => s.label).join(',')}`)
+
+  // dout：输出端口 ← u_ring_a.dout
+  const topDout = analyzeSignalFlow(topMod, topSrc, 'dout', lookup)
+  check('top.dout 去向为输出端口（送往外部）',
+    topDout.isOutputPort && topDout.sinks.some(s => s.kind === 'output-port'))
+  check('top.dout 来源含 u_ring_a.dout（子模块输出驱动）',
+    topDout.sources.some(s => s.kind === 'instance-out' && s.label === 'u_ring_a.dout'),
+    `来源: ${topDout.sources.map(s => s.label).join(',')}`)
+
+  // fifo.v 内部信号 wr_ptr：常量驱动 + 流向 mem + 黑盒实例方向未知
+  const fifoMod = project.allModules.find(m => m.moduleName === 'fifo' && m.file === 'fifo.v')
+  check('fifo 模块存在（流向用）', !!fifoMod)
+  if (!fifoMod) return
+  const fifoSrc = files['fifo.v']
+  const wr = analyzeSignalFlow(fifoMod, fifoSrc, 'wr_ptr', lookup)
+  check('wr_ptr 有驱动语句（wr_ptr <= …）', wr.drivers.length >= 1, `drivers: ${wr.drivers.length}`)
+  check('wr_ptr 来源含常量驱动', wr.sources.some(s => s.kind === 'const'))
+  check('wr_ptr 去向含内部信号 mem（always 内被读取）',
+    wr.sinks.some(s => s.kind === 'logic' && s.label === 'mem'),
+    `去向: ${wr.sinks.map(s => s.label).join(',')}`)
+  check('wr_ptr 经 reg_val 实例且端口方向判为输入（in）',
+    wr.viaInstances.some(v => v.instanceName === 'u_wr_ptr_reg' && v.direction === 'in'),
+    `实例: ${wr.viaInstances.map(v => `${v.instanceName}.${v.portName}:${v.direction}`).join(',')}`)
+  check('wr_ptr 去向含 u_wr_ptr_reg.d（送入实例输入）',
+    wr.sinks.some(s => s.kind === 'instance-in' && s.label === 'u_wr_ptr_reg.d'))
+
+  // 黑盒（子模块无定义）→ 方向 unknown 且有 notes 说明
+  const blackboxSrc = [
+    'module m (input wire clk, output wire y);',
+    '  ip_blackbox u_ip (.clk(clk), .dout(y));',
+    'endmodule',
+  ].join('\n')
+  const bp = buildProject({ 'm.v': blackboxSrc })
+  const bMod = bp.allModules.find(m => m.moduleName === 'm')!
+  const bbFlow = analyzeSignalFlow(bMod, blackboxSrc, 'clk', (n) => bp.moduleIndex.get(n)?.[0])
+  check('黑盒实例端口方向标 unknown',
+    bbFlow.viaInstances.some(v => v.instanceName === 'u_ip' && v.direction === 'unknown'))
+  check('方向未知时给出 notes 说明', bbFlow.notes.some(n => n.includes('方向无法确定')))
+
+  // din → mem（输入端口被 always 消费）
+  const fdin = analyzeSignalFlow(fifoMod, fifoSrc, 'din', lookup)
+  check('fifo.din 来源为输入端口、去向含 mem',
+    fdin.sources.some(s => s.kind === 'input-port')
+      && fdin.sinks.some(s => s.label === 'mem'))
+
+  // dout：mem/rd_ptr 驱动，且是输出端口
+  const fdout = analyzeSignalFlow(fifoMod, fifoSrc, 'dout', lookup)
+  check('fifo.dout 来源含 mem 与 rd_ptr',
+    fdout.sources.some(s => s.label === 'mem') && fdout.sources.some(s => s.label === 'rd_ptr'),
+    `来源: ${fdout.sources.map(s => s.label).join(',')}`)
+  check('fifo.dout 去向为输出端口', fdout.sinks.some(s => s.kind === 'output-port'))
+
+  // 位宽切片连接也能识别（.a(sum[3:0]) 形式）
+  const sliceSrc = [
+    'module sub (input wire [3:0] a); endmodule',
+    'module m (input wire [7:0] bus, output wire y);',
+    '  sub u_s (.a(bus[3:0]));',
+    'endmodule',
+  ].join('\n')
+  const sp = buildProject({ 'm.v': sliceSrc })
+  const mMod = sp.allModules.find(m => m.moduleName === 'm')!
+  const busFlow = analyzeSignalFlow(mMod, sliceSrc, 'bus', (n) => sp.moduleIndex.get(n)?.[0])
+  check('位宽切片连接被识别为实例输入去向',
+    busFlow.sinks.some(s => s.kind === 'instance-in' && s.label === 'u_s.a'),
+    `去向: ${busFlow.sinks.map(s => s.label).join(',')}`)
+}
+
+main()
+async function main() {
+  fileTreeChecks()
+  moduleInsightChecks()
+  signalIndexChecks()
+  signalFlowChecks()
+  statementEditChecks()
+  configMigrationChecks()
+  generateInstanceChecks()
+  moduleScopeChecks()
+  portOnlySignalChecks()
+  modelInfoChecks()
+  tokenAndCacheChecks()
+  vibeRequestChecks()
+  duplicateInstanceChecks()
+  generateStructureChecks()
+  moduleConnectionChecks()
+  logicAttrChecks()
+  flowLayoutChecks()
+  signalChainChecks()
+  diffChecks()
+  await chatChecks()
+  console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
+  process.exit(fail > 0 ? 1 : 0)
+}

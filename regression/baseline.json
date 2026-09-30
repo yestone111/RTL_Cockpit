@@ -1,0 +1,18 @@
+{
+  "files": 65,
+  "modules": 65,
+  "instances": 235,
+  "nodes": 1272,
+  "signals": 3234,
+  "snippets": 7735,
+  "pathIdDuplicates": 0,
+  "dualEmptySignals": 0,
+  "locateMisses": 0,
+  "outOfRangeSnippets": 0,
+  "moduleDigest": "a71b62be",
+  "signalDigest": "96b32113",
+  "updatedAt": "2026-09-29T09:54:10.149Z",
+  "portSnippets": 15,
+  "smokeMin": 297,
+  "$comment": "由 regression/core-regression.ts 维护；smokeMin 由 invariants.sh 使用。更新基线请用 RTL_REG_UPDATE_BASELINE=1 并在 测试记录.md 说明原因。"
+}

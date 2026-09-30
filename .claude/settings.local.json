@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm -v)",
+      "Bash(where dsh *)",
+      "Bash(where iverilog *)",
+      "Bash(where verilator *)",
+      "Bash(npm ping *)",
+      "Bash(command -v dsh)",
+      "Read(//home/killzone/.dsh/**)",
+      "Read(//home/killzone/.config/**)",
+      "Bash(npm ls *)"
+    ]
+  }
+}

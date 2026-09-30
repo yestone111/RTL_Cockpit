@@ -1,0 +1,12 @@
+# 依赖与构建产物
+node_modules/
+rtlcockpit/dist/
+rtlcockpit-plugin/lib/
+rtlcockpit-plugin/static/
+rtlcockpit-plugin/sample-rtl/
+# 回归测试工具与产物（可随时重建，见 regression/README.md）
+regression/.tools/
+regression/artifacts/
+# 本地缓存/日志
+*.log
+.DS_Store
