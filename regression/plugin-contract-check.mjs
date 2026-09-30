@@ -78,11 +78,12 @@ if (C) {
 // ---- 运行时契约：真起一个 http 服务器，用桩 ctx 调 apply() ----
 console.log('\n== 插件宿主半契约（RT-M12 运行时部分） ==')
 
-async function withServer ({ rejection, config } = {}) {
+async function withServer ({ rejection, config, llm, selection } = {}) {
   const routes = new Map()
   const conn = rejection === undefined ? undefined : { requestRejection: () => rejection }
+  const services = { connection: conn, llm, agentDefaultModel: selection }
   const ctx = {
-    get: (k) => (k === 'connection' ? conn : undefined),
+    get: (k) => services[k],
     effect: (fn) => { fn(); return () => {} },
     webServer: {
       register: (route) => {
@@ -185,6 +186,124 @@ async function withServer ({ rejection, config } = {}) {
   const api = await fetch(`${base}/api/rtlcockpit/nope`)
   check('认证判定异常时按未认证处理（fail-closed，不静默放行）', api.status === 401, `HTTP ${api.status}`)
   await new Promise((r) => server.close(r))
+}
+
+// ⑤ 进程内模型链路（**不真调模型**：注入桩 ctx.llm）
+//
+// 这一段是为了锁住 2026-09-30 实测抓到的缺陷：宿主曾从零拼 stream 选项
+// （只给 provider/model），而 prepareCall 会**补齐默认值**（maxTokens ← 模型 defaultMaxTokens、
+// reasoningEffort ← 模型默认档），prepared.stream() 派发前用 callConfigEquals 校验
+// → 直接抛 INVALID_PREPARED_CALL，对话报错。端点此前不可达，所以从未暴露。
+{
+  const captured = { options: undefined, callConfig: undefined, aborts: 0 }
+  const llm = {
+    stream: () => { throw new Error('服务级 stream 不应被直接调用') },
+    prepareCall: async (cfg, signal) => {
+      captured.callConfig = cfg
+      // 模拟 DSH：prepareCall 返回**已解析**配置（补齐 maxTokens / reasoningEffort）
+      const resolved = { provider: cfg.provider, model: cfg.model, maxTokens: 4096, reasoningEffort: 'high' }
+      return {
+        config: Object.freeze(resolved),
+        stream: (options) => {
+          captured.options = options
+          return (async function* () {
+            yield { type: 'text-delta', text: '你好' }
+            yield { type: 'usage', usage: { inputTokens: 120, outputTokens: 3, cacheReadTokens: 100 } }
+            yield { type: 'finish', reason: { kind: 'stop' }, replayState: { r: 1 } }
+          })()
+        },
+      }
+    },
+  }
+  const selection = { currentSelection: () => ({ provider: 'stub-provider', model: 'stub-model', reasoningEffort: 'high' }) }
+  const s = await withServer({ llm, selection })
+
+  const res = await fetch(`${s.base}/api/rtlcockpit/vibe/chat/stream`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      system: 'SYS',
+      messages: [{ role: 'user', content: '你好' }],
+    }),
+  })
+  const frames = (await res.text()).trim().split('\n').map((l) => JSON.parse(l))
+  check('进程内链路：响应头标记 in-process', res.headers.get('X-RTLCockpit-Mode') === 'in-process',
+    String(res.headers.get('X-RTLCockpit-Mode')))
+  check('进程内链路：下发 delta / usage / done 三类帧',
+    frames.some((f) => f.type === 'delta' && f.text === '你好') &&
+    frames.some((f) => f.type === 'usage' && f.usage?.inputTokens === 120) &&
+    frames.some((f) => f.type === 'done'),
+    JSON.stringify(frames))
+  check('进程内链路：done 帧带 replayState（下一轮原样回传，RT-K11）',
+    frames.some((f) => f.type === 'done' && f.meta?.replayState?.r === 1),
+    JSON.stringify(frames.find((f) => f.type === 'done')))
+  check('进程内链路：没有 error 帧（尤其不得出现 INVALID_PREPARED_CALL）',
+    !frames.some((f) => f.type === 'error'),
+    JSON.stringify(frames.find((f) => f.type === 'error')))
+
+  // 核心断言：stream 选项必须**继承 prepareCall 补齐的配置**
+  const o = captured.options
+  check('stream 选项继承 prepared.config（maxTokens/reasoningEffort 不得丢）',
+    o?.provider === 'stub-provider' && o?.model === 'stub-model' &&
+    o?.maxTokens === 4096 && o?.reasoningEffort === 'high',
+    JSON.stringify(o))
+  check('stream 选项零工具面：不含 tools / purpose',
+    o !== undefined && !('tools' in o) && !('purpose' in o), JSON.stringify(Object.keys(o ?? {})))
+  check('stream 选项带 messages 与 system',
+    Array.isArray(o?.messages) && o.messages.length === 1 && o.system === 'SYS')
+  check('reasoningEffort 在 prepareCall 阶段提交（request controls 不留到 stream 阶段）',
+    captured.callConfig?.reasoningEffort === 'high', JSON.stringify(captured.callConfig))
+  await s.close()
+}
+
+// ⑥ 取消链路：客户端断开 → AbortSignal 触发（G2 可取消，替代 180s 硬超时）
+{
+  let aborted = false
+  const llm = {
+    stream: () => { throw new Error('服务级 stream 不应被直接调用') },
+    prepareCall: async (cfg) => ({
+      config: Object.freeze({ provider: cfg.provider, model: cfg.model }),
+      stream: (options) => (async function* () {
+        options.signal?.addEventListener?.('abort', () => { aborted = true })
+        yield { type: 'text-delta', text: '第一段' }
+        await new Promise((r) => setTimeout(r, 1500))
+        yield { type: 'text-delta', text: '第二段' }
+      })(),
+    }),
+  }
+  const selection = { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+  const s = await withServer({ llm, selection })
+  const ac = new AbortController()
+  const req = fetch(`${s.base}/api/rtlcockpit/vibe/chat/stream`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: 'x' }] }),
+    signal: ac.signal,
+  }).catch(() => undefined)
+  await new Promise((r) => setTimeout(r, 250))
+  ac.abort()          // 客户端断开
+  await req
+  await new Promise((r) => setTimeout(r, 200))
+  check('客户端断开 → 模型调用的 AbortSignal 被触发（不再靠硬超时）', aborted === true)
+  await s.close()
+}
+
+// ⑦ 没有 messages 时不发起模型调用（避免探测/空请求白烧 token）
+{
+  let called = 0
+  const llm = {
+    stream: () => { throw new Error('服务级 stream 不应被直接调用') },
+    prepareCall: async (cfg) => {
+      called++
+      return { config: Object.freeze({ provider: cfg.provider, model: cfg.model }), stream: () => (async function* () {})() }
+    },
+  }
+  const selection = { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+  const s = await withServer({ llm, selection })
+  const r = await fetch(`${s.base}/api/rtlcockpit/vibe/chat/stream`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task: '' }),
+  })
+  check('空 messages 不触发模型调用（回落 headless / 400，而不是真打模型）', called === 0, `prepareCall 被调用 ${called} 次`)
+  check('空 messages + 空 task → 400（明确报缺参数）', r.status === 400, `HTTP ${r.status}`)
+  await s.close()
 }
 
 console.log()

@@ -29,7 +29,7 @@ import {
 import {
   buildVibeRequest, renderFileContext, metaFromFinish,
   encodeVibeFrame, decodeVibeFrames, framesFromChunk, framesFromStream,
-  chooseVibeMode, cacheHitRate, buildInProcessOptions,
+  chooseVibeMode, cacheHitRate, buildInProcessOptions, buildInProcessCallConfig,
 } from '../src/core/vibeRequest'
 import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/tokens'
 import {
@@ -727,22 +727,39 @@ async function vibeRequestChecks() {
   check('replayState 为 undefined 时不写入该字段',
     !('replayState' in metaFromFinish('p', 'm', undefined)))
 
-  // RT-M08：进程内调用的选项必须**零工具面**、不带 purpose
+  // RT-M08：进程内调用的选项必须**以 prepared.config 为基**、**零工具面**、不带 purpose
+  // （2026-09-30 实测抓到真缺陷：P1a-2 曾从零拼 provider/model，漏掉 prepareCall 补齐的
+  //   maxTokens/reasoningEffort，被 prepared.stream 的 callConfigEquals 拦成
+  //   INVALID_PREPARED_CALL，对话直接报错 —— 端点此前不可达所以从未暴露）
+  const callConfig = { provider: 'p', model: 'm', maxTokens: 4096, reasoningEffort: 'high' }
   const opts = buildInProcessOptions({
-    provider: 'p', model: 'm',
+    callConfig,
     messages: [{ role: 'user', content: 'hi' }],
-    system: 'SYS', reasoningEffort: 'high', signal: { aborted: false },
+    system: 'SYS', signal: { aborted: false },
   })
   check('进程内选项不含 tools（模型零工具面 = 方案 A 的安全前提）', !('tools' in opts))
   check('进程内选项不含 purpose（契约只允许 compaction/session-title）', !('purpose' in opts))
-  check('进程内选项带上 provider/model/messages/system/signal',
-    opts.provider === 'p' && opts.model === 'm' && Array.isArray(opts.messages) &&
-    opts.system === 'SYS' && !!opts.signal)
-  check('未给 reasoningEffort / system 时不写入空字段',
-    !('reasoningEffort' in buildInProcessOptions({ provider: 'p', model: 'm', messages: [] })) &&
-    !('system' in buildInProcessOptions({ provider: 'p', model: 'm', messages: [] })))
+  check('进程内选项**完整继承** prepared.config（含被补齐的 maxTokens/reasoningEffort）',
+    opts.provider === 'p' && opts.model === 'm' &&
+    opts.maxTokens === 4096 && opts.reasoningEffort === 'high',
+    JSON.stringify(opts))
+  check('prepared.config 的每个键都出现在 stream 选项里（丢一个就会被拒派发）',
+    Object.keys(callConfig).every(k => k in opts), JSON.stringify(Object.keys(opts)))
+  check('进程内选项带上 messages/system/signal',
+    Array.isArray(opts.messages) && opts.system === 'SYS' && !!opts.signal)
+  check('未给 system 时不写入空字段',
+    !('system' in buildInProcessOptions({ callConfig, messages: [] })))
   check('signal 为 undefined 时不写入该字段',
-    !('signal' in buildInProcessOptions({ provider: 'p', model: 'm', messages: [] })))
+    !('signal' in buildInProcessOptions({ callConfig, messages: [] })))
+
+  // 调用配置：request controls 在 prepareCall 阶段定，不能留到 stream 阶段改
+  const cc = buildInProcessCallConfig('p', 'm', 'high')
+  check('buildInProcessCallConfig 带上 provider/model/reasoningEffort',
+    cc.provider === 'p' && cc.model === 'm' && cc.reasoningEffort === 'high')
+  check('未给 reasoningEffort 时不写入该字段（交给 prepareCall 用模型默认档）',
+    !('reasoningEffort' in buildInProcessCallConfig('p', 'm')))
+  check('buildInProcessCallConfig 不含 messages/tools（那是 stream 阶段的事）',
+    !('messages' in cc) && !('tools' in cc))
 
   // 角色与 source：user 不带 source，assistant 必须带
   const r1 = buildVibeRequest({

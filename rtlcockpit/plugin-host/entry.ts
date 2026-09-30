@@ -19,7 +19,8 @@ import z from '@deepseek-ai/schemastery'
 import { SIM_BACKENDS } from '../src/core/sim'
 import { deriveModelInfo } from '../src/core/modelInfo'
 import {
-  chooseVibeMode, encodeVibeFrame, framesFromChunk, buildInProcessOptions,
+  chooseVibeMode, encodeVibeFrame, framesFromChunk,
+  buildInProcessOptions, buildInProcessCallConfig,
   type VibeFrame, type VibeMode, type VibeRequestMessage,
 } from '../src/core/vibeRequest'
 import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
@@ -236,7 +237,13 @@ function resolveDshBin(): Promise<string> {
   })
 }
 
-function runHeadless(bin: string, task: string)
+/**
+ * 兜底链路：spawn 一个一次性 `dsh --profile rtl <task>`。
+ *
+ * `signal` 用于**客户端断开时杀掉子进程** —— 否则客户端早就走了，子进程还会继续
+ * 跑到 180s 硬超时（白烧 token）。与进程内链路的取消语义保持一致（设计稿 G2）。
+ */
+function runHeadless(bin: string, task: string, signal?: AbortSignal)
   : Promise<{ ok: boolean; text: string; error?: string }> {
   return new Promise((resolvePromise) => {
     const child = spawn(bin, ['--profile', DSH_VIBE_PROFILE, task], {
@@ -244,22 +251,34 @@ function runHeadless(bin: string, task: string)
     })
     let stdout = ''
     let stderr = ''
+    let settled = false
+    const finish = (r: { ok: boolean; text: string; error?: string }): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+      resolvePromise(r)
+    }
+    const onAbort = (): void => {
+      child.kill('SIGKILL')
+      finish({ ok: false, text: '', error: '客户端已取消' })
+    }
     const timer = setTimeout(() => {
       child.kill('SIGKILL')
-      resolvePromise({ ok: false, text: '', error: '模型调用超时' })
+      finish({ ok: false, text: '', error: '模型调用超时' })
     }, 180_000)
+    if (signal?.aborted) { onAbort(); return }
+    signal?.addEventListener?.('abort', onAbort, { once: true })
     child.stdout.on('data', d => { stdout += d.toString() })
     child.stderr.on('data', d => { stderr += d.toString() })
     child.on('error', e => {
-      clearTimeout(timer)
-      resolvePromise({ ok: false, text: '', error: errMsg(e) })
+      finish({ ok: false, text: '', error: errMsg(e) })
     })
     child.on('close', code => {
-      clearTimeout(timer)
-      if (code === 0) resolvePromise({ ok: true, text: stdout.trim() })
+      if (code === 0) finish({ ok: true, text: stdout.trim() })
       else {
         const tail = stderr.split('\n').filter(Boolean).slice(-3).join(' ')
-        resolvePromise({ ok: false, text: '', error: tail || `exit ${code}` })
+        finish({ ok: false, text: '', error: tail || `exit ${code}` })
       }
     })
   })
@@ -320,6 +339,9 @@ async function streamInProcess(
   if (typeof llm?.stream !== 'function') return false
   const sel = ctx.get('agentDefaultModel')?.currentSelection?.()
   if (!sel?.provider || !sel?.model) return false
+  // 没有 messages 就**不要**发起模型调用：否则每次探测（如 RT-M09 的空 task 探针）
+  // 都会真打一次模型，既费钱又没意义。交给调用方回落 headless（用 task）或回 400。
+  if (!body.messages?.length) return false
 
   res.statusCode = 200
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
@@ -327,23 +349,34 @@ async function streamInProcess(
   res.setHeader('X-RTLCockpit-Mode', 'in-process')
 
   const ac = new AbortController()
-  // 客户端断开/点“停止” → 立刻取消模型调用（不再等超时）
-  const onClose = (): void => ac.abort()
-  req.on('close', onClose)
+  /**
+   * 客户端断开/点“停止” → 立刻取消模型调用（不再等超时）。
+   *
+   * ⚠ **不能用 `req.on('close')`**：实测（Node 24）它在**请求体读完**时就触发（+19ms），
+   * 而那时模型调用还没开始 —— 等于每一轮都把 signal 提前 abort 掉，对话直接失败。
+   * 正确判据是**响应**的 close 且 `!res.writableEnded`：
+   *   · 正常读完 → `res.end()` 后 close 时 writableEnded=true → **不取消**；
+   *   · 客户端中途断开 → writableEnded=false → 取消。
+   */
+  const onResClose = (): void => { if (!res.writableEnded) ac.abort() }
+  res.on('close', onResClose)
 
   const write = (f: VibeFrame): void => {
     try { res.write(encodeVibeFrame(f)) } catch { /* 连接已断，忽略 */ }
   }
 
   try {
-    const prepared = await llm.prepareCall({ provider: sel.provider, model: sel.model })
-    // 选项由 core 纯函数构造：**不含 `tools`、不含 `purpose`**（RT-M08 断言锁住）
+    // request controls 必须在 prepareCall 阶段定：它会补齐默认值并校验档位能力
+    const prepared = await llm.prepareCall(
+      buildInProcessCallConfig(sel.provider, sel.model, sel.reasoningEffort),
+      ac.signal,
+    )
+    // 选项由 core 纯函数构造：**以 prepared.config 为基**（否则派发前会被 callConfigEquals 拒），
+    // 且 **不含 `tools`、不含 `purpose`**（RT-M08 断言锁住）
     const options = buildInProcessOptions({
-      provider: sel.provider,
-      model: sel.model,
-      messages: body.messages ?? [],
+      callConfig: prepared.config as Record<string, unknown>,
+      messages: body.messages,
       system: body.system,
-      reasoningEffort: sel.reasoningEffort,
       signal: ac.signal,
     })
 
@@ -358,14 +391,14 @@ async function streamInProcess(
     write({ type: 'error', message: msg, code })
     write({ type: 'done' })
   } finally {
-    req.off?.('close', onClose)
+    res.off?.('close', onResClose)
     try { res.end() } catch { /* 已结束 */ }
   }
   return true
 }
 
 /** 兜底：把 spawn 路径的结果也按同一 NDJSON 协议下发（前端只需一套消费逻辑） */
-async function streamViaHeadless(req: any, res: any, task: string): Promise<void> {
+async function streamViaHeadless(res: any, task: string): Promise<void> {
   res.statusCode = 200
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
   res.setHeader('Cache-Control', 'no-store')
@@ -377,11 +410,19 @@ async function streamViaHeadless(req: any, res: any, task: string): Promise<void
     res.end()
     return
   }
-  const r = await runHeadless(bin, task)
-  if (r.ok && r.text) res.write(encodeVibeFrame({ type: 'delta', text: r.text }))
-  else res.write(encodeVibeFrame({ type: 'error', message: r.error ?? '模型调用失败' }))
-  res.write(encodeVibeFrame({ type: 'done' }))
-  res.end()
+  // 与进程内链路同一套取消语义：客户端断开就杀掉子进程（否则它会白跑到 180s 超时）
+  const ac = new AbortController()
+  const onResClose = (): void => { if (!res.writableEnded) ac.abort() }
+  res.on('close', onResClose)
+  try {
+    const r = await runHeadless(bin, task, ac.signal)
+    if (r.ok && r.text) res.write(encodeVibeFrame({ type: 'delta', text: r.text }))
+    else res.write(encodeVibeFrame({ type: 'error', message: r.error ?? '模型调用失败' }))
+    res.write(encodeVibeFrame({ type: 'done' }))
+  } finally {
+    res.off?.('close', onResClose)
+    try { res.end() } catch { /* 已结束 */ }
+  }
 }
 
 async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: string): Promise<void> {
@@ -438,7 +479,7 @@ async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: s
       sendJson(res, 400, { ok: false, error: '缺少 task（headless 兜底需要）' })
       return
     }
-    await streamViaHeadless(req, res, task)
+    await streamViaHeadless(res, task)
     return
   }
   if (req.method === 'POST' && pathname === '/api/rtlcockpit/vibe/chat') {

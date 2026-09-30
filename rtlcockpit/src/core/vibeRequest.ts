@@ -194,35 +194,53 @@ export function framesFromChunk(chunk: unknown, provider: string, model: string)
 // ------------------------------------------------------------------
 
 export interface InProcessOptionsInput {
-  provider: string
-  model: string
+  /**
+   * `ctx.llm.prepareCall(...)` 返回的**已解析**调用配置（`PreparedLlmCall.config`）。
+   *
+   * ⚠ 必须以它为基，不能从零自己拼 provider/model：`prepareCall` 会**补齐默认值**
+   * （`maxTokens` ← 模型 `defaultMaxTokens`、`reasoningEffort` ← 模型默认档），
+   * 而 `prepared.stream(options)` 在派发前会用 `callConfigEquals(options, resolvedConfig)` 校验，
+   * 少一个被补出来的字段就直接抛
+   * `INVALID_PREPARED_CALL: prepared LLM call config changed before adapter dispatch`。
+   * 这正是 2026-09-30 实测抓到的缺陷 —— P1a-2 的端点此前一直不可达，所以从未暴露。
+   */
+  callConfig: Record<string, unknown>
   messages: readonly VibeRequestMessage[]
   /** 固定系统提示词（走独立字段，不拼进 messages —— 前缀稳定性第一要件） */
   system?: string
-  reasoningEffort?: string
   signal?: unknown
 }
 
 /**
  * 构造进程内 `ctx.llm` 调用的选项对象。
  *
- * 之所以做成**纯函数**：两条硬约束必须能被断言锁住，而不是靠人记得 ——
- *   1. **绝不传 `tools`** ⇒ 模型零工具面。这是方案 A 相对"spawn 一个完整 agent"
+ * 之所以做成**纯函数**：三条硬约束必须能被断言锁住，而不是靠人记得 ——
+ *   1. **以 `prepared.config` 为基**（否则 `callConfigEquals` 拒绝派发，见上）；
+ *   2. **绝不传 `tools`** ⇒ 模型零工具面。这是方案 A 相对"spawn 一个完整 agent"
  *      的安全前提（spawn 出来的 dsh 是完整 agent，工具面/权限都不受插件约束）；
- *   2. **绝不传 `purpose`** ⇒ 契约只允许 `compaction` / `session-title` 两个取值，
+ *   3. **绝不传 `purpose`** ⇒ 契约只允许 `compaction` / `session-title` 两个取值，
  *      旁路对话不属于任何会话能力。
  * 谁将来想加 `tools`，会先撞到冒烟断言（RT-M08），从而必须显式改设计而不是悄悄放开。
  */
 export function buildInProcessOptions(i: InProcessOptionsInput): Record<string, unknown> {
-  const o: Record<string, unknown> = {
-    provider: i.provider,
-    model: i.model,
-    messages: i.messages,
-  }
+  const o: Record<string, unknown> = { ...i.callConfig, messages: i.messages }
   if (i.system) o.system = i.system
-  if (i.reasoningEffort) o.reasoningEffort = i.reasoningEffort
   if (i.signal !== undefined) o.signal = i.signal
   return o
+}
+
+/**
+ * 组装交给 `prepareCall` 的**调用配置**（request controls 在这一步就定，不能留到 stream 阶段改）。
+ *
+ * `reasoningEffort` 必须在这里给：`prepareCall` 会拿模型的 reasoning 能力校验它，
+ * 不支持的档位当场报 `UNSUPPORTED_REASONING_EFFORT`，比派发时才发现要好。
+ */
+export function buildInProcessCallConfig(
+  provider: string, model: string, reasoningEffort?: string,
+): Record<string, unknown> {
+  const c: Record<string, unknown> = { provider, model }
+  if (reasoningEffort) c.reasoningEffort = reasoningEffort
+  return c
 }
 
 // ------------------------------------------------------------------
