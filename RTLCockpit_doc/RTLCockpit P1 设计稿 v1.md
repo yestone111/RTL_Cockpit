@@ -292,7 +292,21 @@ for await (const chunk of prepared.stream({
 `🟢 DSH 进程内 · provider/model`、`🟡 headless 兜底（rtl profile）`、`⚪ 离线演示`。
 错误分类文案：`NO_ADAPTER` → "当前 profile 未安装该 provider 适配器"（替代手册 FAQ Q4 的旧解释）。
 
-### 5.5 插件 `Config`（G7）
+### 5.5 配置分层（G7）—— **2026-09-30 修正**
+
+> **修正原因（P1a-2 复盘发现）**：初稿把 `includeFileMode`/`maxContextTokens` 也放进了插件 `Config`，
+> 但**裁剪发生在客户端**（`chatProvider.buildStreamBody()` 组请求时，文件内容来自浏览器里的
+> `fileContent`）。宿主配置要经 `health.config` 绕一圈才能到前端，且会形成"两处都能配同一个开关"的
+> 双源问题。故按"**用户偏好 vs 部署策略**"重新分层：
+
+| 旋钮 | 归属 | 理由 |
+| ---- | ---- | ---- |
+| `includeFileMode`、`maxContextTokens`、`historyKeepRounds` | **浏览器 `CockpitConfig.vibeChat`**（走 `CONFIG_VERSION` 迁移，红线 9） | 裁剪在客户端做；与既有 `autoIncludeFile` 同类，属用户即时偏好 |
+| `useInProcessLlm`、`chatTimeoutMs`、`rtlTools.enabled` | **插件 `Config`**（`cordis.patch.yml` 可覆盖、跨升级保留） | 影响宿主行为与全局 agent 工具面，属部署方策略 |
+
+`health.config` 只回传**部署策略**（供 UI 展示"当前链路为何是这样"），不再承载用户偏好。
+
+### 5.5.1 插件 `Config`（部署策略）
 
 ```ts
 export const Config = {
@@ -304,8 +318,8 @@ export const Config = {
       description: '0 = 不设硬超时（改用客户端取消）；>0 = 兜底超时毫秒' },
     maxContextTokens: { type: 'integer', default: 12000, minimum: 1000,
       description: '单轮请求的上下文预算（本地粗估口径）；超限按 §6 策略裁剪' },
-    includeFileMode: { type: 'string', enum: ['off','cursor','full'], default: 'cursor',
-      description: '当前文件注入方式：不注入 / 光标附近 / 整文件' },
+    // 注意：includeFileMode / maxContextTokens **不在这里** —— 它们是用户偏好，
+    // 归浏览器 CockpitConfig.vibeChat（裁剪在客户端做，见 §5.5 修正说明）。
     rtlTools: { type: 'object', properties: { enabled: { type: 'boolean', default: false } },
       description: '是否把 RTL 只读分析注册为 DSH 工具（默认关闭，会影响所有 agent 的工具面）' },
   },
@@ -385,6 +399,9 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
 
 ## 6. 上下文预算（G5，评审 4.3）
 
+**配置来源（§5.5 修正后）**：本节的旋钮都在**浏览器 `CockpitConfig.vibeChat`** 里，
+属用户即时偏好；宿主 `Config` 只管部署策略。
+
 **注入策略**（按 `includeFileMode`）：
 
 | 档位 | 内容 | 默认 |
@@ -459,7 +476,7 @@ UI 显示 `缓存命中率 = cacheReadTokens / inputTokens`。改造前后对比
 | `src/core/rtlTools.ts`（新） | 3 个工具的定义与执行体（纯 TS，可测） | 中 |
 | `src/ui/chatProvider.ts` | 流式帧解析、`usage` 落库、`mode` 文案 | 中 |
 | `src/ui/components/VibeChat.tsx` | 真实用量显示、截断提示、`N 轮历史已截断` | 低 |
-| `src/core/config.ts` | `includeFileMode`/`maxContextTokens` 默认值 + **迁移**（红线 9） | 中 |
+| `src/core/config.ts` | `vibeChat.includeFileMode` / `maxContextTokens` / `historyKeepRounds` 默认值 + **迁移**（红线 9） | 中 |
 | `tsconfig.node.json` / 门禁 | 加入新文件；P1 新断言 | 低 |
 
 ### 9.2 新增回归项（进 `regression/回归清单.md`）
