@@ -25,7 +25,8 @@ import { diffLines } from '../src/core/diff'
 import { deriveModelInfo } from '../src/core/modelInfo'
 import {
   buildVibeRequest, renderFileContext, metaFromFinish,
-  encodeVibeFrame, decodeVibeFrames, framesFromChunk, chooseVibeMode, cacheHitRate,
+  encodeVibeFrame, decodeVibeFrames, framesFromChunk, framesFromStream,
+  chooseVibeMode, cacheHitRate,
 } from '../src/core/vibeRequest'
 import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/tokens'
 import { resolveSimOutDir } from '../src/core/sim'
@@ -711,7 +712,7 @@ function portOnlySignalChecks() {
 
 
 /** P1a-1：进程内模型调用的请求构造与协议（设计稿 §5.1–§5.7） */
-function vibeRequestChecks() {
+async function vibeRequestChecks() {
   console.log('== P1a-1 请求构造：角色正确 / replayState 往返 / 前缀稳定 ==')
 
   const meta = metaFromFinish('ark-agent-plan-cn', 'doubao-seed-evolving', { response: { id: 'r1' } })
@@ -803,6 +804,37 @@ function vibeRequestChecks() {
   check('没拿到模型选择 → 回落 headless',
     chooseVibeMode({ llm: true, selection: false, useInProcess: true, dshBin: true }) === 'headless')
   check('dsh 也找不到 → offline', chooseVibeMode({ llm: false, selection: false, useInProcess: true, dshBin: false }) === 'offline')
+  // 异步流消费：网络分片会在任意位置切断（含把多字节字符劈开），必须容错
+  const streamOf = async function* (parts: string[]): AsyncGenerator<string> {
+    for (const p of parts) yield p
+  }
+  const wire =
+    encodeVibeFrame({ type: 'delta', text: '第一段' }) +
+    encodeVibeFrame({ type: 'usage', usage: { inputTokens: 200, outputTokens: 12, cacheReadTokens: 150 } }) +
+    encodeVibeFrame({ type: 'done', finishReason: 'stop', meta: { provider: 'p', model: 'm' } })
+  const consumed: string[] = []
+  let usageSeen: { cacheReadTokens?: number } | null = null
+  let metaSeen: unknown = null
+  await (async () => {
+    for await (const f of framesFromStream(streamOf([wire.slice(0, 9), wire.slice(9, 61), wire.slice(61)]))) {
+      consumed.push(f.type)
+      if (f.type === 'usage') usageSeen = f.usage
+      if (f.type === 'done') metaSeen = (f as { meta?: unknown }).meta
+    }
+  })()
+  check('NDJSON 流式消费：分片任意切断也能解析出全部帧',
+    consumed.join(',') === 'delta,usage,done', consumed.join(','))
+  check('流式消费：usage 与 meta 原样到达客户端',
+    usageSeen?.cacheReadTokens === 150 && !!metaSeen)
+  // 末尾没有换行的最后一帧也要能取到
+  const tailOnly: string[] = []
+  await (async () => {
+    for await (const f of framesFromStream(streamOf([encodeVibeFrame({ type: 'delta', text: 'x' }).trimEnd()]))) {
+      tailOnly.push(f.type)
+    }
+  })()
+  check('流式消费：最后一帧无换行结尾也不丢', tailOnly.join(',') === 'delta', tailOnly.join(','))
+
   check('缓存命中率 = cacheRead/input',
     cacheHitRate({ inputTokens: 200, outputTokens: 10, cacheReadTokens: 150 }) === 0.75)
   check('无输入时命中率为 null（不产生 NaN）', cacheHitRate({ inputTokens: 0, outputTokens: 0 }) === null)
@@ -1294,7 +1326,7 @@ async function main() {
   portOnlySignalChecks()
   modelInfoChecks()
   tokenAndCacheChecks()
-  vibeRequestChecks()
+  await vibeRequestChecks()
   duplicateInstanceChecks()
   generateStructureChecks()
   moduleConnectionChecks()

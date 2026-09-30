@@ -9,19 +9,17 @@
 // 红线段 3：本文件**不得** import 宿主类型（`ctx.llm` 的 `GenerateOptions` 等），
 // 这里定义**结构等价**的本地类型，由宿主适配器负责对接；这样 core 仍可搬进测试与宿主。
 
-import { VIBE_SYSTEM_PROMPT, type ChatMessage } from './chat'
+import { VIBE_SYSTEM_PROMPT, type ChatMessage, type ChatUsage, type ChatModelMeta } from './chat'
+
+/** 用量与模型归属的形状定义在 `chat.ts`（协议层唯一来源），此处仅别名 */
+export type VibeUsage = ChatUsage
 
 // ------------------------------------------------------------------
 // 1. 请求形状
 // ------------------------------------------------------------------
 
 /** provider 归属信息：回传 assistant 消息时必须带（`RequestUserInput` 明确 `source?: never`） */
-export interface VibeModelMeta {
-  provider: string
-  model: string
-  /** provider 侧的续跑/缓存状态，来自上一轮 `finish.replayState` */
-  replayState?: unknown
-}
+export type VibeModelMeta = ChatModelMeta
 
 export interface VibeRequestMessage {
   role: 'user' | 'assistant'
@@ -116,16 +114,6 @@ export function metaFromFinish(
 // 2. 流式协议（NDJSON：每行一个 JSON 帧）
 // ------------------------------------------------------------------
 
-export interface VibeUsage {
-  inputTokens: number
-  outputTokens: number
-  totalTokens?: number
-  /** 前缀缓存命中（决定成本的关键指标） */
-  cacheReadTokens?: number
-  cacheWriteTokens?: number
-  reasoningTokens?: number
-}
-
 export type VibeFrame =
   | { type: 'delta'; text: string }
   | { type: 'usage'; usage: VibeUsage }
@@ -160,6 +148,26 @@ export function decodeVibeFrames(buffer: string): { frames: VibeFrame[]; rest: s
     nl = buffer.indexOf('\n', idx)
   }
   return { frames, rest: buffer.slice(idx) }
+}
+
+/**
+ * 消费 NDJSON 异步字符流：把网络分片（可能半行、可能一次多行）转成完整帧。
+ * 客户端只需 `for await`，无需关心分片边界。
+ */
+export async function* framesFromStream(chunks: AsyncIterable<string>): AsyncGenerator<VibeFrame> {
+  let buf = ''
+  for await (const c of chunks) {
+    buf += c
+    const { frames, rest } = decodeVibeFrames(buf)
+    buf = rest
+    for (const f of frames) yield f
+  }
+  // 收尾：最后若还有完整行（无换行结尾），也解析出来
+  const tail = buf.trim()
+  if (tail) {
+    const { frames } = decodeVibeFrames(tail + '\n')
+    for (const f of frames) yield f
+  }
 }
 
 /** 把内核的 StreamChunk 形状（结构等价）折算成 UI 需要的帧序列 */

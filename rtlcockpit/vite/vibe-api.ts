@@ -133,6 +133,38 @@ export function vibeApiPlugin(): Plugin {
             return
           }
 
+          // 与插件形态同协议的流式端点（dev 无宿主 ctx.llm → 一律 headless，
+          // 能力字段如实标注；前端因此只有一套消费逻辑）
+          if (url.startsWith('/api/vibe/chat/stream') && req.method === 'POST') {
+            const body = await new Promise<string>((resolveBody, rejectBody) => {
+              let data = ''
+              req.on('data', c => { data += c })
+              req.on('end', () => resolveBody(data))
+              req.on('error', rejectBody)
+            })
+            let parsed: { task?: string } = {}
+            try { parsed = JSON.parse(body || '{}') as { task?: string } } catch { /* 非法 JSON 走下面的缺 task 分支 */ }
+            const task = (parsed.task ?? '').toString()
+            res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
+            res.setHeader('Cache-Control', 'no-store')
+            res.setHeader('X-RTLCockpit-Mode', 'headless')
+            const frame = (o: unknown): string => JSON.stringify(o) + '\n'
+            if (!task.trim()) {
+              res.end(frame({ type: 'error', message: '缺少 task', code: 'BAD_REQUEST' }) + frame({ type: 'done' }))
+              return
+            }
+            const bin = await dshBin()
+            if (!bin) {
+              res.end(frame({ type: 'error', message: '未找到 dsh 可执行文件（设置 DSH_BIN）', code: 'NO_DSH' }) + frame({ type: 'done' }))
+              return
+            }
+            const result = await runHeadless(bin, task)
+            if (result.ok && result.text) res.write(frame({ type: 'delta', text: result.text }))
+            else res.write(frame({ type: 'error', message: result.error ?? '模型调用失败' }))
+            res.end(frame({ type: 'done' }))
+            return
+          }
+
           if (url.startsWith('/api/vibe/chat') && req.method === 'POST') {
             const body = await new Promise<string>((resolveBody, rejectBody) => {
               let data = ''

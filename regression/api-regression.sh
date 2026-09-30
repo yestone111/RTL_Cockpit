@@ -92,6 +92,32 @@ fi
 probe="$APP/../rtlcockpit-plugin/sample-rtl/__regression_probe__.v"
 [ -e "$probe" ] && bad "探针文件被创建了（保护失效）" "$probe" || ok "示例工程内未产生探针文件"
 
+echo "== RT-M09 部署漂移检测（源码有的端点，线上宿主是否已上线） =="
+# 背景：宿主端改动不一定随构建生效（实测 P0-1 被重载生效、P1a-1 构建后仍未见）。
+# 判据：源码里存在某端点，而线上返回 404 → 部署落后于源码。这是**部署状态**而非代码回归，
+#     故只记 SKIP 并明确提示；发版时用 RTL_REG_STRICT=1 让它变成硬失败。
+probe_route() {
+  local path="$1" label="$2"
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' -m 15 -X POST "$BASE$path" \
+    -H 'Content-Type: application/json' --data '{"task":""}')
+  if [ "$code" = "404" ]; then
+    sk "$label 未上线（404）→ 线上宿主落后于源码，需重载/重启 dsh web"
+  else
+    ok "$label 已上线（HTTP $code）"
+  fi
+}
+if grep -q "vibe/chat/stream" "$APP/plugin-host/entry.ts"; then
+  probe_route "/api/rtlcockpit/vibe/chat/stream" "流式端点 /vibe/chat/stream"
+fi
+if grep -q "capabilities" "$APP/plugin-host/entry.ts"; then
+  if printf '%s' "$health" | grep -q '"capabilities"'; then
+    ok "health 已带 capabilities（宿主为最新版本）"
+  else
+    sk "health 尚无 capabilities → 线上宿主落后于源码（P1a-1 未上线）"
+  fi
+fi
+
 echo
 printf '插件 HTTP 回归：\033[32m%d 通过\033[0m / \033[31m%d 失败\033[0m / \033[33m%d 跳过\033[0m\n' "$pass" "$fail" "$skip"
 [ "$fail" -eq 0 ] || exit 1

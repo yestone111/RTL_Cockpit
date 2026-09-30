@@ -17,7 +17,10 @@ import { dirname, join, normalize, relative, resolve, isAbsolute, sep, posix } f
 import { fileURLToPath } from 'node:url'
 import { SIM_BACKENDS } from '../src/core/sim'
 import { deriveModelInfo } from '../src/core/modelInfo'
-import { chooseVibeMode, type VibeMode } from '../src/core/vibeRequest'
+import {
+  chooseVibeMode, encodeVibeFrame, framesFromChunk,
+  type VibeFrame, type VibeMode, type VibeRequestMessage,
+} from '../src/core/vibeRequest'
 import type { SimBackendId, SimPlatform, SimRunRequest } from '../src/core/sim'
 import { IGNORED_DIRS } from '../src/core/fileTree'
 
@@ -301,6 +304,91 @@ function probeCapabilities(ctx: any, config: any): {
   }
 }
 
+
+/**
+ * 进程内流式对话（P1a-2）。
+ *
+ * 与 spawn 路径的区别：
+ *   · 不再每轮起进程（省 3–4s 冷启动）；
+ *   · 真实 `usage`（含 cacheReadTokens）随帧下发 —— 成本第一次可度量；
+ *   · 客户端断开即 `abort()` 模型调用，替代 180s 硬超时 + SIGKILL；
+ *   · **不传 `tools`** ⇒ 模型零工具面（方案 A 的安全前提，见设计稿 §0/§5.2）；
+ *   · **不传 `purpose`**（契约只允许 compaction/session-title）。
+ *
+ * provider/model 一律由宿主从 `agentDefaultModel` 取，**不接受客户端传入**
+ * （否则前端就能把请求路由到任意 provider）。
+ */
+async function streamInProcess(
+  ctx: any, req: any, res: any,
+  body: { system?: string; messages?: VibeRequestMessage[] },
+): Promise<boolean> {
+  const llm = ctx?.get?.('llm')
+  if (typeof llm?.stream !== 'function') return false
+  const sel = ctx.get('agentDefaultModel')?.currentSelection?.()
+  if (!sel?.provider || !sel?.model) return false
+
+  res.statusCode = 200
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-RTLCockpit-Mode', 'in-process')
+
+  const ac = new AbortController()
+  // 客户端断开/点“停止” → 立刻取消模型调用（不再等超时）
+  const onClose = (): void => ac.abort()
+  req.on('close', onClose)
+
+  const write = (f: VibeFrame): void => {
+    try { res.write(encodeVibeFrame(f)) } catch { /* 连接已断，忽略 */ }
+  }
+
+  try {
+    const prepared = await llm.prepareCall({ provider: sel.provider, model: sel.model })
+    const options: Record<string, unknown> = {
+      provider: sel.provider,
+      model: sel.model,
+      messages: body.messages ?? [],
+      signal: ac.signal,
+    }
+    if (body.system) options.system = body.system
+    if (sel.reasoningEffort) options.reasoningEffort = sel.reasoningEffort
+
+    for await (const chunk of prepared.stream(options)) {
+      for (const f of framesFromChunk(chunk, sel.provider, sel.model)) write(f)
+    }
+    write({ type: 'done' })
+  } catch (e) {
+    const msg = errMsg(e)
+    // NO_ADAPTER 之类要给出可操作的解释（替代手册 FAQ Q4 的旧说明）
+    const code = /no adapter|NO_ADAPTER/i.test(msg) ? 'NO_ADAPTER' : 'LLM_ERROR'
+    write({ type: 'error', message: msg, code })
+    write({ type: 'done' })
+  } finally {
+    req.off?.('close', onClose)
+    try { res.end() } catch { /* 已结束 */ }
+  }
+  return true
+}
+
+/** 兜底：把 spawn 路径的结果也按同一 NDJSON 协议下发（前端只需一套消费逻辑） */
+async function streamViaHeadless(req: any, res: any, task: string): Promise<void> {
+  res.statusCode = 200
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-RTLCockpit-Mode', 'headless')
+  const bin = await resolveDshBin()
+  if (!bin) {
+    res.write(encodeVibeFrame({ type: 'error', message: '找不到 dsh 可执行文件（设置 DSH_BIN 或加入 PATH）', code: 'NO_DSH' }))
+    res.write(encodeVibeFrame({ type: 'done' }))
+    res.end()
+    return
+  }
+  const r = await runHeadless(bin, task)
+  if (r.ok && r.text) res.write(encodeVibeFrame({ type: 'delta', text: r.text }))
+  else res.write(encodeVibeFrame({ type: 'error', message: r.error ?? '模型调用失败' }))
+  res.write(encodeVibeFrame({ type: 'done' }))
+  res.end()
+}
+
 async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: string): Promise<void> {
   if (req.method === 'GET' && pathname === '/api/rtlcockpit/vibe/health') {
     const bin = await resolveDshBin()
@@ -333,6 +421,23 @@ async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: s
       },
       config: cap.config,
     })
+    return
+  }
+  if (req.method === 'POST' && pathname === '/api/rtlcockpit/vibe/chat/stream') {
+    const parsed = JSON.parse((await readBody(req)) || '{}') as {
+      task?: string; system?: string; messages?: VibeRequestMessage[]
+    }
+    // 优先进程内；关闭或不可用时回落 spawn（同一协议，前端无感）
+    if (config?.useInProcessLlm !== false) {
+      const done = await streamInProcess(ctx, req, res, parsed)
+      if (done) return
+    }
+    const task = (parsed.task ?? '').toString()
+    if (!task.trim()) {
+      sendJson(res, 400, { ok: false, error: '缺少 task（headless 兜底需要）' })
+      return
+    }
+    await streamViaHeadless(req, res, task)
     return
   }
   if (req.method === 'POST' && pathname === '/api/rtlcockpit/vibe/chat') {

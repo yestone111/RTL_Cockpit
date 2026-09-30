@@ -147,7 +147,7 @@ export default function VibeChat(p: Props) {
     // 输入侧预估：按**真正发给模型的 wire 内容**估算（system + 全量历史 + 可选整文件）
     if (p.fullCfg.enhancements.tokenStats.enabled) {
       const inputTokens = estimateTokensOfAll(buildWireMessages(req).map(w => w.content))
-      updateMessage(userMsg.id, { tokens: { input: inputTokens } })
+      updateMessage(userMsg.id, { tokens: { input: inputTokens, estimated: true } })
     }
 
     try {
@@ -155,6 +155,17 @@ export default function VibeChat(p: Props) {
         if (chunk.type === 'delta') {
           setMessages(prev => prev.map(m =>
             m.id === assistantId ? { ...m, content: m.content + chunk.text } : m))
+        } else if (chunk.type === 'usage') {
+          // 真实用量（含缓存命中）—— 覆盖此前的本地粗估
+          const u = chunk.usage
+          setMessages(prev => prev.map(m => m.id === assistantId
+            ? { ...m, tokens: { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, estimated: false } }
+            : m))
+        } else if (chunk.type === 'done') {
+          // replayState 必须存下来并在下一轮原样回传（见 P1 设计稿 §5.6）
+          if (chunk.meta) {
+            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, meta: chunk.meta } : m))
+          }
         } else if (chunk.type === 'error') {
           setMessages(prev => prev.map(m =>
             m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
@@ -162,7 +173,14 @@ export default function VibeChat(p: Props) {
       }
     } finally {
       setMessages(prev => prev.map(m => m.id === assistantId
-        ? { ...m, pending: false, tokens: { output: estimateTokens(m.content) } }
+        ? {
+          ...m,
+          pending: false,
+          // 已有真实 usage 就不覆盖（真实值优先）
+          tokens: m.tokens && m.tokens.estimated === false
+            ? m.tokens
+            : { input: m.tokens?.input, output: estimateTokens(m.content), estimated: true },
+        }
         : m))
       setSending(false)
     }
@@ -197,6 +215,12 @@ export default function VibeChat(p: Props) {
         {provider.live ? (
           <span className="vibe-backend live" title="RTLCockpit 不单独配置模型，始终使用 DSH 当前模型">
             🟢 {provider.label}
+            {provider.mode === 'in-process' && (
+              <span className="vibe-mode" title="调用走宿主进程内 ctx.llm：无每轮冷启动，用量与缓存命中为实测值">进程内</span>
+            )}
+            {provider.mode === 'headless' && (
+              <span className="vibe-mode headless" title="回落到 spawn dsh --profile rtl：每轮有进程冷启动，用量不可测">headless</span>
+            )}
             {provider.warning && (
               <span className="vibe-warn" title={provider.warning}>⚠ 模型不一致</span>
             )}
@@ -231,10 +255,16 @@ export default function VibeChat(p: Props) {
                 <span className="vibe-role">{m.role === 'user' ? '我' : 'AI'}</span>
                 {p.fullCfg.enhancements.tokenStats.enabled && m.tokens && (
                   <span className="vibe-tokens"
-                        title={'本地粗估（CJK≈1 token/字，其余≈1 token/4 字符）；真实用量待接入模型 usage'}>
+                        title={m.tokens.estimated === false
+                          ? `模型返回的真实用量${m.tokens.cacheRead ? `；前缀缓存命中 ${m.tokens.cacheRead}/${m.tokens.input}（${Math.round((m.tokens.cacheRead / (m.tokens.input || 1)) * 100)}%）` : ''}`
+                          : '本地粗估（CJK≈1 token/字，其余≈1 token/4 字符）'}>
                     {m.role === 'user'
                       ? `↑${formatTokens(m.tokens.input ?? 0)}`
-                      : `↓${formatTokens(m.tokens.output ?? 0)}`} 预估
+                      : `↓${formatTokens(m.tokens.output ?? 0)}`}
+                    {m.tokens.estimated === false ? ' 实测' : ' 预估'}
+                    {m.tokens.estimated === false && m.tokens.cacheRead
+                      ? ` · 缓存 ${Math.round((m.tokens.cacheRead / (m.tokens.input || 1)) * 100)}%`
+                      : ''}
                   </span>
                 )}
                 <div className="vibe-content">

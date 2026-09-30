@@ -25,14 +25,14 @@ export interface ChatMessage {
   at: number
   /** 助手消息尚未完成（流式输出中） */
   pending?: boolean
-  /** 本轮令牌数（当前为本地粗估；P1 接入进程内 usage 后改为实测） */
-  tokens?: { input?: number; output?: number; cacheRead?: number }
+  /** 本轮令牌数：`estimated` 为本地粗估，`usage` 为模型返回的真实用量 */
+  tokens?: { input?: number; output?: number; cacheRead?: number; estimated?: boolean }
   /**
    * provider 归属与续跑状态（P1 §5.6）：assistant 消息必须带上它并在下一轮原样回传，
    * 否则每轮都退化成“全新对话”，丢掉 provider 侧的续跑/前缀缓存好处。
    * 离线演示产生的消息没有它。
    */
-  meta?: { provider: string; model: string; replayState?: unknown }
+  meta?: ChatModelMeta
 }
 
 /** 当前文件上下文：随对话一起提供给模型，模型据此进行 vibe coding */
@@ -40,6 +40,24 @@ export interface ChatFileContext {
   file: string
   content: string
   cursorLine?: number
+}
+
+/** 模型用量（真实值来自 provider 的 usage 分片；此前只有本地粗估） */
+export interface ChatUsage {
+  inputTokens: number
+  outputTokens: number
+  totalTokens?: number
+  /** 前缀缓存命中（成本关键指标，可算命中率） */
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+}
+
+/** provider 归属与续跑状态：assistant 消息必须保留并原样回传（P1 设计稿 §5.6） */
+export interface ChatModelMeta {
+  provider: string
+  model: string
+  replayState?: unknown
 }
 
 export interface ChatTurnRequest {
@@ -53,8 +71,11 @@ export interface ChatTurnRequest {
 
 export type ChatStreamChunk =
   | { type: 'delta'; text: string }
-  | { type: 'done' }
-  | { type: 'error'; message: string }
+  /** 真实用量（进程内链路才有；收到后应替换本地粗估） */
+  | { type: 'usage'; usage: ChatUsage }
+  /** 结束：带上本轮 assistant 消息要保存的 meta（replayState 往返用） */
+  | { type: 'done'; finishReason?: string; meta?: ChatModelMeta }
+  | { type: 'error'; message: string; code?: string }
 
 /** 聊天后端接口：DSH 桥接实现与离线演示实现共同遵循 */
 export interface ChatProvider {
@@ -68,6 +89,8 @@ export interface ChatProvider {
    * UI 以 ⚠ 徽标 + tooltip 呈现；不影响调用。
    */
   readonly warning?: string
+  /** 实际链路（真实后端才有）：进程内 / headless 兜底 / 离线演示 */
+  readonly mode?: 'in-process' | 'headless' | 'offline'
   stream(req: ChatTurnRequest): AsyncIterable<ChatStreamChunk>
 }
 

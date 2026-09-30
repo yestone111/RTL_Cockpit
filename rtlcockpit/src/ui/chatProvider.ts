@@ -12,6 +12,7 @@ import {
   type ChatStreamChunk,
   type ChatTurnRequest,
 } from '../core/chat'
+import { buildVibeRequest, framesFromStream } from '../core/vibeRequest'
 import { getDshBridge } from './dshBridge'
 import { API_BASE } from '../core/apiBase'
 
@@ -29,6 +30,9 @@ interface VibeHealth {
   chatProfile?: string
   chatProvider?: string
   chatModel?: string
+  mode?: string
+  capabilities?: { inProcessLlm?: boolean; agentDefaultModel?: boolean; tools?: boolean }
+  config?: { useInProcessLlm?: boolean }
 }
 
 async function checkVibeApi(): Promise<VibeHealth | null> {
@@ -39,6 +43,23 @@ async function checkVibeApi(): Promise<VibeHealth | null> {
   } catch {
     return null
   }
+}
+
+/**
+ * 进程内链路请求体：结构化 messages + 独立 system（P1a-2）。
+ * 注意这里**不**把角色拍平 —— 拍平会丢角色语义，且让 provider 侧前缀缓存更易失效。
+ * 同时带上 headless 兜底所需的扁平 task 文本（宿主按能力选择用哪个）。
+ */
+function buildStreamBody(req: ChatTurnRequest): { system: string; messages: unknown[]; task: string } {
+  const files = req.fileContext
+    ? {
+      file: req.fileContext.file,
+      cursorLine: req.fileContext.cursorLine,
+      text: req.fileContext.content,
+    }
+    : undefined
+  const built = buildVibeRequest({ history: req.history, userText: req.message, fileContext: files })
+  return { system: built.system, messages: built.messages, task: buildTaskText(req) }
 }
 
 /** 构造发给模型的任务文本：系统提示 + 历史 + 可选当前文件（复用 core 的消息组装） */
@@ -53,26 +74,56 @@ function buildTaskText(req: ChatTurnRequest): string {
 /** Vite /api/vibe 后端：经本地 dsh 一次性 profile 调 DSH 当前模型 */
 function createVibeApiProvider(health: VibeHealth): ChatProvider {
   const modelText = [health.provider, health.model].filter(Boolean).join('/')
+  let mode: 'in-process' | 'headless' | 'offline' = 'headless'
   return {
-    id: 'dsh-headless',
+    id: health.capabilities?.inProcessLlm && health.config?.useInProcessLlm !== false
+      ? 'dsh-in-process'
+      : 'dsh-headless',
     live: true,
     label: `DSH 当前模型：${modelText || health.profile || 'rtl'}`,
     warning: health.drift ? health.message : undefined,
+    get mode() { return mode },
 
     async *stream(req: ChatTurnRequest): AsyncIterable<ChatStreamChunk> {
       try {
-        const res = await fetch(`${API_BASE}/vibe/chat`, {
+        const res = await fetch(`${API_BASE}/vibe/chat/stream`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ task: buildTaskText(req) }),
+          body: JSON.stringify(buildStreamBody(req)),
         })
-        const j = await res.json() as { ok?: boolean; text?: string; error?: string }
-        if (j.ok && typeof j.text === 'string') {
-          if (j.text) yield { type: 'delta', text: j.text }
-        } else {
-          yield { type: 'error', message: j.error || '模型调用失败' }
+        if (!res.ok) {
+          // 老宿主没有该端点时回落旧的非流式接口，避免前后端版本错配直接失效
+          const legacy = await fetch(`${API_BASE}/vibe/chat`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task: buildTaskText(req) }),
+          })
+          const j = await legacy.json() as { ok?: boolean; text?: string; error?: string }
+          if (j.ok && typeof j.text === 'string' && j.text) yield { type: 'delta', text: j.text }
+          else yield { type: 'error', message: j.error || `请求失败 ${res.status}` }
+          yield { type: 'done' }
+          return
         }
-        yield { type: 'done' }
+        // 真实链路模式（in-process / headless）由响应头如实告知
+        mode = (res.headers.get('X-RTLCockpit-Mode') as 'in-process' | 'headless' | null)
+          ?? 'headless'
+        const body = res.body
+        if (!body) { yield { type: 'error', message: '响应无流式主体' }; yield { type: 'done' }; return }
+        const reader = (body as ReadableStream<Uint8Array>).getReader()
+        const decoder = new TextDecoder()
+        async function* chunks(): AsyncGenerator<string> {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) return
+            yield decoder.decode(value, { stream: true })
+          }
+        }
+        for await (const frame of framesFromStream(chunks())) {
+          if (frame.type === 'delta') yield { type: 'delta', text: frame.text }
+          else if (frame.type === 'usage') yield { type: 'usage', usage: frame.usage }
+          else if (frame.type === 'error') yield { type: 'error', message: frame.message, code: frame.code }
+          else if (frame.type === 'done') yield { type: 'done', finishReason: frame.finishReason, meta: frame.meta }
+        }
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e)
         yield { type: 'error', message: msg }
