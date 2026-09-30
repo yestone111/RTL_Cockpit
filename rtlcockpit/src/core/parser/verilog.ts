@@ -2,7 +2,10 @@
 // 覆盖：module/endmodule 边界、ANSI/非 ANSI 端口声明、实例化（含 #() 参数跳过、
 // 命名/位置端口连接、.* 隐式连接标记）。web-tree-sitter 可经同一 Parser 接口替换。
 
-import type { GenerateFrame, InstanceInfo, ModuleInfo, PortConnection, PortDecl } from '../types'
+import type {
+  GenerateFrame, InstanceInfo, ModuleInfo, ParamDecl,
+  PortConnection, PortDecl,
+} from '../types'
 
 const KEYWORDS = new Set([
   'module', 'endmodule', 'input', 'output', 'inout', 'wire', 'reg', 'logic',
@@ -105,6 +108,77 @@ function parseAnsiPorts(inner: string): PortDecl[] {
     if (m[3]) ports.push({ name: m[3], dir: lastDir, width: lastWidth })
   }
   return ports
+}
+
+/** 去掉表达式/声明开头的平衡方括号（位宽 [31:0] / 数组） */
+function stripLeadingBrackets(text: string): string {
+  let t = text
+  while (/^\s*\[/.test(t)) {
+    const at = t.indexOf('[')
+    let depth = 0, end = -1
+    for (let i = at; i < t.length; i++) {
+      if (t[i] === '[') depth++
+      else if (t[i] === ']') { depth--; if (depth === 0) { end = i; break } }
+    }
+    if (end < 0) break
+    t = t.slice(end + 1).trim()
+  }
+  return t
+}
+
+/** 从一条参数声明里取 名字=表达式（支持 signed / 位宽前缀） */
+function singleParamDecl(raw: string): ParamDecl | null {
+  let t = raw.trim()
+  t = t.replace(/^(parameter|localparam)\b/, '').trim()
+  t = t.replace(/^signed\b/, '').trim()
+  t = stripLeadingBrackets(t)
+  const m = /^([A-Za-z_]\w*)\s*=\s*([\s\S]+)$/.exec(t)
+  if (!m) return null
+  return { name: m[1], expr: m[2].trim() }
+}
+
+/** 解析模块头参数表 #(parameter NAME = EXPR, ...) */
+function parseModuleParams(inner: string): ParamDecl[] {
+  const out: ParamDecl[] = []
+  for (const part of splitTopLevel(inner)) {
+    const d = singleParamDecl(part.text)
+    if (d) out.push(d)
+  }
+  return out
+}
+
+/** 非 ANSI：模块体内 parameter/localparam 声明（`parameter NAME = expr;`） */
+function scanBodyParams(body: string): ParamDecl[] {
+  const out: ParamDecl[] = []
+  const re = /\b(?:parameter|localparam)\b[^;]*?([A-Za-z_]\w*)\s*=\s*([^;]+);/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(body))) {
+    // 跳过头部 ANSI 表里也会出现的情况（body 不含头部，安全）
+    out.push({ name: m[1], expr: m[2].trim() })
+  }
+  return out
+}
+
+/**
+ * 解析实例 `#(...)` 参数覆盖：
+ *   .NAME(expr) 命名；.NAME 简写（=自身）；纯 expr 位置参数
+ */
+function parseParamOverrides(inner: string): {
+  named?: Record<string, string>; positional?: string[]
+} {
+  const named: Record<string, string> = {}
+  const positional: string[] = []
+  for (const part of splitTopLevel(inner)) {
+    const t = part.text.trim()
+    if (!t) continue
+    const nm = /^\.\s*([A-Za-z_]\w*)\s*(?:\(([\s\S]*)\))?$/.exec(t)
+    if (nm) named[nm[1]] = nm[2] !== undefined ? nm[2].trim() : nm[1]
+    else positional.push(t)
+  }
+  return {
+    named: Object.keys(named).length > 0 ? named : undefined,
+    positional: positional.length > 0 ? positional : undefined,
+  }
 }
 
 /** 非 ANSI：模块体内的端口声明补充方向/位宽 */
@@ -291,34 +365,22 @@ function scanGenerateBlocks(body: string, src: string, bodyOffset: number): GenB
   return blocks
 }
 
-/** 取某偏移处由外到内的 generate 上下文 */
-function generatePathAt(blocks: GenBlock[], offset: number, params: Map<string, number>): GenerateFrame[] {
-  const hit = blocks
+/**
+ * 取某偏移处由外到内的 generate 上下文。
+ * 注意：此处**不**解析循环组数——参数默认值不等于实际值，实例 #() 会覆盖，
+ * 组数由 project 建树（elaboration）按每个实例的参数作用域分别计算，
+ * 否则同一模块被不同参数例化时会串值（红线 1 同类问题）。
+ */
+function generatePathAt(blocks: GenBlock[], offset: number): GenerateFrame[] {
+  return blocks
     .filter(b => b.start <= offset && offset < b.end)
     .sort((a, b) => a.start - b.start)
-  const out: GenerateFrame[] = []
-  for (const b of hit) {
-    const count = b.bound !== undefined
-      ? (/^\d+$/.test(b.bound) ? Number(b.bound) : params.get(b.bound))
-      : undefined
-    out.push({ label: b.label, kind: b.kind, bound: b.bound, count, line: b.line })
-  }
-  return out
-}
-
-/** 从模块文本里收集 parameter/localparam 的数值（用于把循环边界换算成组数） */
-function resolveParams(moduleText: string): Map<string, number> {
-  const map = new Map<string, number>()
-  const re = /\b(?:parameter|localparam)\b([^;=]*?)([A-Za-z_]\w*)\s*=\s*(\d+)/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(moduleText))) map.set(m[2], Number(m[3]))
-  return map
+    .map(b => ({ label: b.label, kind: b.kind, bound: b.bound, line: b.line }))
 }
 
 /** 实例化候选扫描：modname [#(...)] instname ( conns ); */
 function scanInstances(
   body: string, bodyOffset: number, src: string, file: string,
-  params: Map<string, number>,
 ): InstanceInfo[] {
   const genBlocks = scanGenerateBlocks(body, src, bodyOffset)
   const out: InstanceInfo[] = []
@@ -336,12 +398,18 @@ function scanInstances(
     const skipWs = () => { while (cursor < body.length && /\s/.test(body[cursor])) cursor++ }
     skipWs()
     // 可选参数覆盖 #(...)
+    let overrides: InstanceInfo['paramOverrides']
+    let positionalOverrides: InstanceInfo['paramPositional']
     if (body[cursor] === '#') {
       cursor++
       skipWs()
       if (body[cursor] !== '(') continue
+      const openParen = cursor
       const close = matchParen(body, cursor)
       if (close < 0) continue
+      const parsed = parseParamOverrides(body.slice(openParen + 1, close))
+      overrides = parsed.named
+      positionalOverrides = parsed.positional
       cursor = close + 1
       skipWs()
     }
@@ -368,7 +436,9 @@ function scanInstances(
       file,
       lineRange: [lineOf(src, absStart), lineOf(src, bodyOffset + after)],
       portConnections: parsePortConnections(connsInner),
-      generatePath: generatePathAt(genBlocks, m.index, params),
+      generatePath: generatePathAt(genBlocks, m.index),
+      paramOverrides: overrides,
+      paramPositional: positionalOverrides,
     })
     re.lastIndex = after + 1
   }
@@ -384,12 +454,15 @@ export function parseVerilog(src: string, file: string, language: 'verilog' | 's
     const name = m[1]
     const startIdx = m.index
     let cursor = m.index + m[0].length
-    // 可选参数表 #(...)
+    // 可选参数表 #(...)：解析参数声明
+    let headerParams: ParamDecl[] = []
     if (m[2]) {
       while (cursor < clean.length && /\s/.test(clean[cursor])) cursor++
       if (clean[cursor] === '(') {
+        const openParen = cursor
         const close = matchParen(clean, cursor)
         if (close < 0) continue
+        headerParams = parseModuleParams(clean.slice(openParen + 1, close))
         cursor = close + 1
       }
     }
@@ -425,10 +498,12 @@ export function parseVerilog(src: string, file: string, language: 'verilog' | 's
     const body = clean.slice(bodyStart, endM.index)
     if (!headerIsAnsi) applyBodyPortDecls(body, ports)
 
-    const instances = scanInstances(
-      body, bodyStart, clean, file,
-      resolveParams(clean.slice(startIdx, endM.index)),
-    )
+    // 体内 parameter/localparam（非 ANSI 风格；头部声明过的不重复收录）
+    const bodyParams = scanBodyParams(body)
+      .filter(p => !headerParams.some(h => h.name === p.name))
+    const params = [...headerParams, ...bodyParams]
+
+    const instances = scanInstances(body, bodyStart, clean, file)
     modules.push({
       moduleName: name,
       file,
@@ -436,6 +511,7 @@ export function parseVerilog(src: string, file: string, language: 'verilog' | 's
       ports,
       instances,
       language,
+      params: params.length > 0 ? params : undefined,
     })
     modRe.lastIndex = endM.index + 'endmodule'.length
   }

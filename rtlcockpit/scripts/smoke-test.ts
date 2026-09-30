@@ -2,6 +2,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildProject } from '../src/core/project'
+import { parseVerilog } from '../src/core/parser/verilog'
 import { computeDomains, classifySignal } from '../src/core/clock'
 import { computeMetrics } from '../src/core/metrics'
 import { moduleAtLine, moduleForFile } from '../src/core/cursorMap'
@@ -1186,9 +1187,7 @@ function generateStructureChecks() {
   check('for 块的标签与类型正确',
     lane.generatePath?.[1]?.label === 'gen_lane' && lane.generatePath?.[1]?.kind === 'for')
   check('参数边界原文保留（N）', lane.generatePath?.[1]?.bound === 'N')
-  check('参数默认值解析为循环组数（N=4 → 4 组）',
-    lane.generatePath?.[1]?.count === 4,
-    `实际 ${String(lane.generatePath?.[1]?.count)}`)
+  // 组数不再在解析期求：同一模块会被不同参数例化，必须在 elaboration 后按节点读
 
   const first = byName.get('u_first')!
   check('嵌套 generate if 也被记录（含标签）',
@@ -1196,8 +1195,7 @@ function generateStructureChecks() {
   check('嵌套层级为 3 层', (first.generatePath ?? []).length === 3)
 
   const triple = byName.get('u_triple')!
-  check('数字边界直接得到组数（3）',
-    triple.generatePath?.[1]?.count === 3 && triple.generatePath?.[1]?.bound === '3')
+  check('数字边界原文保留（3）', triple.generatePath?.[1]?.bound === '3')
 
   const plain = byName.get('u_plain')!
   check('generate 之外的实例没有上下文', (plain.generatePath ?? []).length === 0)
@@ -1205,6 +1203,89 @@ function generateStructureChecks() {
   const treeTop = p.roots.find(r => r.moduleName === 'top')!
   const treeLane = treeTop.children.find(c => c.instanceName === 'u_lane')!
   check('实例树节点携带 generatePath', (treeLane.generatePath ?? []).length === 2)
+  check('参数默认值在 elaboration 后解析为循环组数（N=4 → 4 组）',
+    treeLane.generatePath?.[1]?.count === 4,
+    `实际 ${String(treeLane.generatePath?.[1]?.count)}`)
+  const treeTriple = treeTop.children.find(c => c.instanceName === 'u_triple')!
+  check('数字边界在树节点上得到组数（3）', treeTriple.generatePath?.[1]?.count === 3)
+}
+
+// 参数沿层次覆盖传递（本次真实缺陷：top_ctrl 默认 NUM_TC_QUAD=1，
+// 父模块例化传 4，旧逻辑只认默认值导致组数显示错）
+function paramOverrideChecks() {
+  console.log('== 模块参数声明与实例 #() 覆盖（层次化 elaboration） ==')
+  const src = [
+    'module leaf; endmodule',
+    // ANSI 头参数 + generate 引用参数
+    'module child #(parameter N = 1, parameter Q = 0) ();',
+    '  genvar i;',
+    '  generate',
+    '    for (i=0;i<N;i=i+1) begin : g_lane',
+    '      leaf u_lane ();',
+    '    end',
+    '  endgenerate',
+    'endmodule',
+    // 非 ANSI：体内 parameter；M 默认表达式引用同模块前参
+    'module inner;',
+    '  parameter N = 1;',
+    '  parameter M = N + 1;',
+    '  genvar i;',
+    '  generate',
+    '    for (i=0;i<N;i=i+1) begin : g_a',
+    '      leaf u_a ();',
+    '    end',
+    '  endgenerate',
+    'endmodule',
+    'module mid #(parameter OUTER = 4) ();',
+    // 命名覆盖：字面量 / 父参数引用
+    '  child #(.N(4)) u_c4 ();',
+    '  child #(.N(OUTER)) u_cx ();',
+    // 位置覆盖
+    '  child #(2, 9) u_cp ();',
+    '  inner u_inner ();',
+    'endmodule',
+  ].join('\n')
+
+  // —— parser 层：参数声明被捕获 ——
+  const mods = parseVerilog(src, 'g.sv', 'systemverilog')
+  const childDef = mods.find(m => m.moduleName === 'child')!
+  check('模块头参数声明被解析（N、Q）',
+    (childDef.params ?? []).map(p => p.name).join(',') === 'N,Q',
+    `实际 ${(childDef.params ?? []).map(p => `${p.name}=${p.expr}`).join(',')}`)
+
+  const innerDef = mods.find(m => m.moduleName === 'inner')!
+  check('体内 parameter 声明被解析',
+    (innerDef.params ?? []).some(p => p.name === 'N' && p.expr === '1'))
+  const midDef = mods.find(m => m.moduleName === 'mid')!
+  const c4 = midDef.instances.find(i => i.instanceName === 'u_c4')!
+  check('命名参数覆盖被捕获（.N(4)）', c4.paramOverrides?.N === '4')
+  const cx = midDef.instances.find(i => i.instanceName === 'u_cx')!
+  check('覆盖表达式原文保留（.N(OUTER)）', cx.paramOverrides?.N === 'OUTER')
+  const cp = midDef.instances.find(i => i.instanceName === 'u_cp')!
+  check('位置参数覆盖被捕获（2, 9）',
+    (cp.paramPositional ?? []).join(',') === '2,9')
+
+  // —— elaboration 层：树节点上的实际组数 ——
+  const p = buildProject({ 'g.sv': src })
+  const mid = p.roots.find(r => r.moduleName === 'mid')!
+  const frameCount = (instName: string) => mid.children
+    .find(c => c.instanceName === instName)!
+    .children.find(c => c.instanceName === 'u_lane')!
+    .generatePath?.find(f => f.kind === 'for')?.count
+
+  check('命名覆盖字面量 → 组数 4', frameCount('u_c4') === 4,
+    `实际 ${String(frameCount('u_c4'))}`)
+  check('覆盖引用父参数（OUTER=4）→ 组数 4', frameCount('u_cx') === 4,
+    `实际 ${String(frameCount('u_cx'))}`)
+  check('位置覆盖 → 组数 2', frameCount('u_cp') === 2,
+    `实际 ${String(frameCount('u_cp'))}`)
+
+  // 非 ANSI 参数默认值（含引用前参 M=N+1=2）照常生效
+  const innerNode = mid.children.find(c => c.instanceName === 'u_inner')!
+  const innerLaneCount = innerNode.children.find(c => c.instanceName === 'u_a')!
+    .generatePath?.find(f => f.kind === 'for')?.count
+  check('非 ANSI 默认参数 → 组数 1；同模块派生参数 M=2',
+    innerLaneCount === 1, `实际组数 ${String(innerLaneCount)}`)
 }
 
 function moduleConnectionChecks() {
@@ -1611,6 +1692,7 @@ async function main() {
   contextBudgetChecks()
   duplicateInstanceChecks()
   generateStructureChecks()
+  paramOverrideChecks()
   moduleConnectionChecks()
   logicAttrChecks()
   flowLayoutChecks()

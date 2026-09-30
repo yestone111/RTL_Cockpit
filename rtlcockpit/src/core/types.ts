@@ -34,6 +34,12 @@ export interface GenerateFrame {
   line: number
 }
 
+/** 参数声明：名字 + 默认表达式原文（如 NUM_TC_QUAD、8、32'h26_08_18_15） */
+export interface ParamDecl {
+  name: string
+  expr: string
+}
+
 export interface InstanceInfo {
   instanceName: string
   moduleName: string
@@ -44,6 +50,10 @@ export interface InstanceInfo {
   parentModule?: string
   /** 所处的 generate 嵌套路径（由外到内）；不在 generate 内则为空数组 */
   generatePath?: GenerateFrame[]
+  /** `#(.NAME(expr))` 命名参数覆盖：参数名 → 覆盖表达式原文 */
+  paramOverrides?: Record<string, string>
+  /** `#(expr)` 位置参数覆盖：按声明顺序对应模块参数 */
+  paramPositional?: string[]
 }
 
 export interface ModuleInfo {
@@ -53,6 +63,8 @@ export interface ModuleInfo {
   ports: PortDecl[]
   instances: InstanceInfo[]
   language: 'verilog' | 'systemverilog' | 'vhdl'
+  /** 模块参数声明（ANSI 头 #(...) 或体内 parameter/localparam） */
+  params?: ParamDecl[]
 }
 
 /** 实例化树节点：每个节点代表一次实例化 */

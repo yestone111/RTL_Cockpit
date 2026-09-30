@@ -9,7 +9,28 @@ body {
 
 .app { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
 .spacer { flex: 1; }
-.boot-error { padding: 40px; color: #c0392b; }
+.boot-error {
+  padding: 48px 32px; max-width: 640px; margin: 8vh auto 0;
+  border: 1px solid rgba(192,57,43,.35); border-radius: 12px;
+  background: rgba(192,57,.06); color: #c0392b;
+  font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+.boot-error-title { font-size: 20px; font-weight: 700; margin-bottom: 10px; }
+.boot-error-detail {
+  font-family: ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size: 13px; word-break: break-all; margin-bottom: 14px;
+}
+.boot-error-hint { font-size: 13px; line-height: 1.7; color: #5d6d7e; margin-bottom: 20px; }
+.boot-error-hint code {
+  background: rgba(0,0,0,.06); padding: 1px 6px; border-radius: 4px;
+  font-size: 12px; word-break: break-all;
+}
+.boot-error-actions { display: flex; gap: 10px; }
+.boot-error-actions button {
+  padding: 8px 18px; border-radius: 8px; border: 1px solid rgba(192,57,43,.4);
+  background: #fff; color: #c0392b;  font-size: 14px; cursor: pointer;
+}
+.boot-error-actions button:hover { background: rgba(192,57,43,.08); }
 
 /* ---------- 状态栏：2026-09-26 起内嵌于 Vibe Coding 窗口最上方 ---------- */
 .status-bar {

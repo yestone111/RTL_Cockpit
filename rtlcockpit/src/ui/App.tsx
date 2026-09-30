@@ -51,6 +51,8 @@ export default function App() {
   // ---- 数据层 ----
   const [files, setFiles] = useState<Record<string, string>>({})
   const [loadError, setLoadError] = useState<string | null>(null)
+  // 手动触发重新加载（错误页「重试」）
+  const [reloadNonce, setReloadNonce] = useState(0)
   const [cfg, setCfg] = useState<CockpitConfig>(loadConfig)
   const [ui, setUi] = useState<UiState>(loadUiState)
 
@@ -110,7 +112,7 @@ export default function App() {
       .catch(e => { if (!cancelled) setLoadError(String(e)) })
     return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws])
+  }, [ws, reloadNonce])
 
   // ---- 加载文件树路径（绝对路径走 fs-api，示例走 workspace-api/manifest） ----
   useEffect(() => {
@@ -127,6 +129,13 @@ export default function App() {
     setProjectRoot(normalized)
     localStorage.setItem('rtlcockpit.projectRoot', normalized)
     setShowPicker(false)
+  }, [])
+
+  // 启动失败自救：清除已保存的工程路径，回到只读示例工程（保证页面可进入）
+  const onResetToSample = useCallback(() => {
+    localStorage.removeItem('rtlcockpit.projectRoot')
+    setProjectRoot('sample-rtl/')
+    setReloadNonce(n => n + 1)
   }, [])
 
   // ---- 派生：解析 → 索引 → 树 → 域 → 度量 ----
@@ -418,7 +427,20 @@ export default function App() {
     return () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up) }
   }, [vDragging])
 
-  if (loadError) return <div className="boot-error">工程加载失败：{loadError}</div>
+  if (loadError) return (
+    <div className="boot-error">
+      <div className="boot-error-title">工程加载失败</div>
+      <div className="boot-error-detail">{String(loadError)}</div>
+      <div className="boot-error-hint">
+        当前工程路径：<code>{projectRoot}</code>
+        {' '}· 常见原因：dsh web 刚重启（浏览器会话过期）、网络代理拦截了本机请求、工程目录已移动或删除
+      </div>
+      <div className="boot-error-actions">
+        <button type="button" onClick={() => setReloadNonce(n => n + 1)}>🔄 重试</button>
+        <button type="button" onClick={onResetToSample}>🧭 恢复示例工程</button>
+      </div>
+    </div>
+  )
 
   return (
     <div className="app">
