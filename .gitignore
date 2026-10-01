@@ -1,27 +1,12 @@
-# ===== 依赖目录（npm install 重建） =====
+# 依赖与构建产物
 node_modules/
-
-# ===== 构建产物（npm run build / build-plugin.sh 重建） =====
 rtlcockpit/dist/
-rtlcockpit-plugin/
-
-# ===== 日志 =====
-*.log
-rtlcockpit/public/sample-rtl/transcript
-
-# ===== 仿真器 / 工具运行生成物 =====
-rtlcockpit/public/sample-rtl/sim/vobj/
-rtlcockpit/public/sample-rtl/sim/.rtlcockpit-out/
-*.vcd
-*.fst
-*.wlf
-
-# ===== 回归测试运行产物（另见 regression/.gitignore） =====
+rtlcockpit-plugin/lib/
+rtlcockpit-plugin/static/
+rtlcockpit-plugin/sample-rtl/
+# 回归测试工具与产物（可随时重建，见 regression/README.md）
 regression/.tools/
 regression/artifacts/
-
-# ===== 草稿 / OS / 编辑器临时文件 =====
-RTLCockpit_doc/temp.md
+# 本地缓存/日志
+*.log
 .DS_Store
-*.swp
-*.swo

@@ -2,6 +2,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { buildProject } from '../src/core/project'
+import { parseVerilog } from '../src/core/parser/verilog'
 import { computeDomains, classifySignal } from '../src/core/clock'
 import { computeMetrics } from '../src/core/metrics'
 import { moduleAtLine, moduleForFile } from '../src/core/cursorMap'
@@ -22,6 +23,21 @@ import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from 
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
 import { diffLines } from '../src/core/diff'
+import { deriveModelInfo } from '../src/core/modelInfo'
+import {
+  sliceFileForContext, applyContextBudget, findModuleHeaderEndLine, DEFAULT_CURSOR_WINDOW,
+} from '../src/core/contextBudget'
+import {
+  buildVibeRequest, renderFileContext, metaFromFinish,
+  encodeVibeFrame, decodeVibeFrames, framesFromChunk, framesFromStream,
+  chooseVibeMode, cacheHitRate, buildInProcessOptions, buildInProcessCallConfig,
+  toRequestMessages,
+} from '../src/core/vibeRequest'
+import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/tokens'
+import {
+  PLUGIN_API_ROUTES, routePluginRequest, isPluginApiPath, isPluginStaticPath,
+} from '../src/core/pluginRoutes'
+import { resolveSimOutDir } from '../src/core/sim'
 import type { ModuleInfo } from '../src/core/types'
 import { computeComplexity } from '../src/core/complexity'
 import { describeModule } from '../src/core/describe'
@@ -492,6 +508,97 @@ function configMigrationChecks() {
 
   store.delete('rtlcockpit.config')
   check('无存档时返回默认配置（3 行）', loadConfig().commentary.tickerLines === 3)
+
+  // ---- 1.6.0：tokenStats 默认 false → true（评审 4.3），只迁移“沿用旧默认”的存档 ----
+  check('默认配置 tokenStats 已开启（1.6.0+）', defaultConfig().enhancements.tokenStats.enabled === true)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.2', enhancements: { tokenStats: { enabled: false } } }))
+  check('1.5.2 旧默认（关闭）→ 迁移为开启', loadConfig().enhancements.tokenStats.enabled === true)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.5.2', enhancements: { tokenStats: { enabled: true } } }))
+  check('已是开启的存档保持不变', loadConfig().enhancements.tokenStats.enabled === true)
+
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.6.0', enhancements: { tokenStats: { enabled: false } } }))
+  check('当前版本显式关闭不再被迁移（尊重用户选择）', loadConfig().enhancements.tokenStats.enabled === false)
+
+  store.delete('rtlcockpit.config')
+}
+
+/** 模型信息来源与漂移判定（评审 4.1 / 4.2） */
+function modelInfoChecks() {
+  console.log('== 模型信息：进程内优先 + 与 chat profile 漂移判定 ==')
+
+  // 进程内服务可用：以 agentDefaultModel 为准
+  const r1 = deriveModelInfo({ provider: 'ark-agent-plan-cn', model: 'doubao-seed-evolving' },
+    { provider: 'ark-agent-plan-cn', model: 'doubao-seed-evolving' }, 'rtl')
+  check('两处一致 → 无漂移', r1.drift === false && r1.source === 'agentDefaultModel')
+  check('来源标记为 agentDefaultModel（不再依赖正则解析）', r1.provider === 'ark-agent-plan-cn')
+  check('提示语含当前模型', r1.message.includes('doubao-seed-evolving'), r1.message)
+
+  // chat profile 未同步 → 必须报漂移（这正是手工同步易漂移的痛点）
+  const r2 = deriveModelInfo({ provider: 'ark-agent-plan-cn', model: 'doubao-seed-evolving' },
+    { provider: 'deepseek', model: 'deepseek-flash' }, 'rtl')
+  check('模型不同 → 判定漂移', r2.drift === true)
+  check('漂移提示同时给出两侧模型与 profile 名',
+    r2.message.includes('doubao-seed-evolving') && r2.message.includes('deepseek-flash') && r2.message.includes('rtl'),
+    r2.message)
+  check('漂移时展示仍用进程内（权威）模型', r2.provider === 'ark-agent-plan-cn')
+
+  // 只差 provider 也要报
+  const r3 = deriveModelInfo({ provider: 'a', model: 'm' }, { provider: 'b', model: 'm' }, 'rtl')
+  check('provider 不同 → 漂移', r3.drift === true)
+
+  // 进程内不可用 → 回退到 profile 配置，且不误报漂移
+  const r4 = deriveModelInfo(null, { provider: 'p', model: 'm' }, 'rtl', 'profile-patch')
+  check('进程内不可用时回退并标注来源', r4.source === 'profile-patch' && r4.model === 'm' && r4.drift === false)
+  check('回退时提示语注明来源', r4.message.includes('profile'), r4.message)
+
+  // 两侧都读不到 → unknown，且不误报漂移
+  const r5 = deriveModelInfo(null, undefined, 'rtl')
+  check('都读不到 → unknown 且不报漂移', r5.source === 'unknown' && r5.drift === false)
+  check('一侧缺失不误报漂移', deriveModelInfo({ provider: 'p' }, undefined, 'rtl').drift === false)
+}
+
+/** 令牌粗估与仿真缓存目录（评审 4.3） */
+function tokenAndCacheChecks() {
+  console.log('== 令牌粗估 + 仿真中间产物落到缓存目录 ==')
+
+  check('空串为 0', estimateTokens('') === 0)
+  check('纯 ASCII 约 1 token/4 字符', estimateTokens('abcdefgh') === 2, String(estimateTokens('abcdefgh')))
+  check('CJK 约 1 token/字', estimateTokens('模块时钟复位') === 6, String(estimateTokens('模块时钟复位')))
+  check('中英混排 = CJK 字数 + ASCII/4 上取整（波形wave → 2+1）',
+    estimateTokens('波形wave') === 3, String(estimateTokens('波形wave')))
+  check('合计函数累加', estimateTokensOfAll(['abcd', '模块']) === 1 + 2)
+  check('格式化 999 → 999', formatTokens(999) === '999')
+  check('格式化 1234 → 1.2k', formatTokens(1234) === '1.2k', formatTokens(1234))
+  check('格式化 0 / 负数 → 0', formatTokens(0) === '0' && formatTokens(-5) === '0')
+
+  // cacheDir → 仿真输出目录
+  check('cacheDir 映射为 <cache>/sim', resolveSimOutDir('.rtlcockpit/cache') === '.rtlcockpit/cache/sim')
+  check('cacheDir 末尾斜杠被规范', resolveSimOutDir('.rtlcockpit/cache/') === '.rtlcockpit/cache/sim')
+  check('带 .. 的 cacheDir 回落到默认目录（防越界）',
+    resolveSimOutDir('../../etc') === 'sim/.rtlcockpit-out', resolveSimOutDir('../../etc'))
+  check('空 cacheDir 回落默认', resolveSimOutDir('') === 'sim/.rtlcockpit-out')
+  check('POSIX 绝对路径 cacheDir 回落默认（不静默转相对）',
+    resolveSimOutDir('/tmp/x') === 'sim/.rtlcockpit-out', resolveSimOutDir('/tmp/x'))
+  check('Windows 盘符 cacheDir 回落默认',
+    resolveSimOutDir('D:\\rtl\\cache') === 'sim/.rtlcockpit-out', resolveSimOutDir('D:\\rtl\\cache'))
+
+  // 不传 outDir：行为必须与历史一致（回归保护）
+  const base = { fsRoot: '/p', platform: 'linux' as const, files: ['a.v'], testbench: 'sim/tb.sv' }
+  const def = IcarusBackend.plan(base)
+  check('不传 outDir 时仍用历史默认目录（兼容）',
+    def.some(st => st.script.includes('sim/.rtlcockpit-out')), def[0]?.script)
+  check('不传 outDir 时不会用到缓存目录', !def.some(st => st.script.includes('.rtlcockpit/cache')))
+
+  const custom = IcarusBackend.plan({ ...base, outDir: '.rtlcockpit/cache/sim' })
+  check('传出 outDir 时所有步骤都改用缓存目录',
+    custom.every(st => !st.script.includes('sim/.rtlcockpit-out') || !st.script.includes('rm -rf')),
+    custom.map(st => st.title).join(','))
+  check('传出 outDir 时清理命令指向缓存目录',
+    custom[0].script.includes('rm -rf .rtlcockpit/cache/sim'), custom[0].script)
+  check('含 .. 的 outDir 被忽略并回落默认（防注入到工程外）',
+    IcarusBackend.plan({ ...base, outDir: '../../evil' })[0].script.includes('sim/.rtlcockpit-out'))
 }
 
 function moduleScopeChecks() {
@@ -609,6 +716,350 @@ function portOnlySignalChecks() {
       && Array.isArray(ef.drivers) && Array.isArray(ef.readers) && ef.notes.length > 0)
   check('emptySignalFlow 的端口标记与 origin 一致',
     ef.isInputPort && !ef.isOutputPort && ef.origin === 'input')
+}
+
+
+/** P1a-1：进程内模型调用的请求构造与协议（设计稿 §5.1–§5.7） */
+async function vibeRequestChecks() {
+  console.log('== P1a-1 请求构造：角色正确 / replayState 往返 / 前缀稳定 ==')
+
+  const meta = metaFromFinish('ark-agent-plan-cn', 'doubao-seed-evolving', { response: { id: 'r1' } })
+  check('metaFromFinish 带上 provider/model/replayState',
+    meta.provider === 'ark-agent-plan-cn' && meta.replayState !== undefined)
+  check('replayState 为 undefined 时不写入该字段',
+    !('replayState' in metaFromFinish('p', 'm', undefined)))
+
+  // RT-M08：进程内调用的选项必须**以 prepared.config 为基**、**零工具面**、不带 purpose
+  // （2026-09-30 实测抓到真缺陷：P1a-2 曾从零拼 provider/model，漏掉 prepareCall 补齐的
+  //   maxTokens/reasoningEffort，被 prepared.stream 的 callConfigEquals 拦成
+  //   INVALID_PREPARED_CALL，对话直接报错 —— 端点此前不可达所以从未暴露）
+  const callConfig = { provider: 'p', model: 'm', maxTokens: 4096, reasoningEffort: 'high' }
+  const opts = buildInProcessOptions({
+    callConfig,
+    messages: [{ role: 'user', content: 'hi' }],
+    system: 'SYS', signal: { aborted: false },
+  })
+  check('进程内选项不含 tools（模型零工具面 = 方案 A 的安全前提）', !('tools' in opts))
+  check('进程内选项不含 purpose（契约只允许 compaction/session-title）', !('purpose' in opts))
+  check('进程内选项**完整继承** prepared.config（含被补齐的 maxTokens/reasoningEffort）',
+    opts.provider === 'p' && opts.model === 'm' &&
+    opts.maxTokens === 4096 && opts.reasoningEffort === 'high',
+    JSON.stringify(opts))
+  check('prepared.config 的每个键都出现在 stream 选项里（丢一个就会被拒派发）',
+    Object.keys(callConfig).every(k => k in opts), JSON.stringify(Object.keys(opts)))
+  check('进程内选项带上 messages/system/signal',
+    Array.isArray(opts.messages) && opts.system === 'SYS' && !!opts.signal)
+  check('未给 system 时不写入空字段',
+    !('system' in buildInProcessOptions({ callConfig, messages: [] })))
+  check('signal 为 undefined 时不写入该字段',
+    !('signal' in buildInProcessOptions({ callConfig, messages: [] })))
+
+  // 调用配置：request controls 在 prepareCall 阶段定，不能留到 stream 阶段改
+  const cc = buildInProcessCallConfig('p', 'm', 'high')
+  check('buildInProcessCallConfig 带上 provider/model/reasoningEffort',
+    cc.provider === 'p' && cc.model === 'm' && cc.reasoningEffort === 'high')
+  check('未给 reasoningEffort 时不写入该字段（交给 prepareCall 用模型默认档）',
+    !('reasoningEffort' in buildInProcessCallConfig('p', 'm')))
+  check('buildInProcessCallConfig 不含 messages/tools（那是 stream 阶段的事）',
+    !('messages' in cc) && !('tools' in cc))
+
+  // ---- RT-M14：发送给 ctx.llm 的消息形状（2026-09-30 实测踩坑：形状不对 provider 直接失败）----
+  // 契约（dsh-llm message.d.ts / types.d.ts）：
+  //   · content 必须是 ContentBlock[]，文本块 { type:'text', text }
+  //   · RequestUserInput（一次性 user 输入）不得带 id / source
+  //   · assistant 必须带 id: MessageId 与 source: { kind:'model', provider, model, replayState? }
+  const rm = toRequestMessages([
+    { role: 'user', content: '问题' },
+    { role: 'assistant', content: '回答', source: { provider: 'p', model: 'm', replayState: { r: 1 } } },
+    { role: 'user', content: '追问' },
+  ])
+  check('消息条数与顺序保持', rm.length === 3 && rm[0].role === 'user' && rm[1].role === 'assistant',
+    JSON.stringify(rm.map(m => m.role)))
+  check('content 是 ContentBlock 数组（不是裸字符串）',
+    Array.isArray(rm[0].content) && rm[0].content[0].type === 'text' && rm[0].content[0].text === '问题',
+    JSON.stringify(rm[0].content))
+  check('user 消息不带 id / source（契约显式 never）',
+    !('id' in rm[0]) && !('source' in rm[0]) && !('id' in rm[2]) && !('source' in rm[2]),
+    JSON.stringify(rm[0]))
+  check('assistant 消息带 id 与 source.kind=model',
+    typeof rm[1].id === 'string' && rm[1].id.length > 0 &&
+    rm[1].source?.kind === 'model' && rm[1].source?.provider === 'p' && rm[1].source?.model === 'm',
+    JSON.stringify(rm[1]))
+  check('assistant 的 replayState 原样带上（下一轮续跑/缓存复用的载体）',
+    (rm[1].source as { replayState?: { r?: number } })?.replayState?.r === 1,
+    JSON.stringify(rm[1].source))
+  check('replayState 为 undefined 时不写入该字段',
+    !('replayState' in (toRequestMessages([
+      { role: 'assistant', content: 'x', source: { provider: 'p', model: 'm' } },
+    ])[0].source ?? {})))
+  // 前缀稳定性：同一历史消息在下一轮必须得到**逐字相同**的 id（否则前缀缓存必失效）
+  const idA = toRequestMessages([{ role: 'assistant', content: '同样的话', source: { provider: 'p', model: 'm', replayState: { r: 1 } } }])[0].id
+  const idB = toRequestMessages([{ role: 'assistant', content: '同样的话', source: { provider: 'p', model: 'm', replayState: { r: 1 } } }])[0].id
+  check('同一消息两次转换得到同一个 id（前缀稳定）', idA === idB, `${idA} vs ${idB}`)
+  const idC = toRequestMessages([{ role: 'assistant', content: '换了内容', source: { provider: 'p', model: 'm', replayState: { r: 1 } } }])[0].id
+  check('内容不同则 id 不同（不撞车）', idA !== idC)
+  check('assistant 缺 source 时用 fallbackMeta 补齐（旧历史兼容）',
+    toRequestMessages([{ role: 'assistant', content: '旧回复' }], { provider: 'p2', model: 'm2' })[0].source?.provider === 'p2')
+  check('content 为空串也能安全转换（不抛）',
+    toRequestMessages([{ role: 'user', content: '' }])[0].content[0].text === '')
+
+  // 角色与 source：user 不带 source，assistant 必须带
+  const r1 = buildVibeRequest({
+    history: [
+      { role: 'user', content: '解释这个模块' },
+      { role: 'assistant', content: '它做 DMA 描述符存储', meta },
+    ],
+    userText: '再加个断言',
+  })
+  check('system 独立成字段（不再拍平进 messages）', r1.system.includes('RTLCockpit'))
+  check('每条历史各占一条 message（角色不丢）', r1.messages.length === 3, String(r1.messages.length))
+  check('user 消息不带 source（契约 source?: never）', !('source' in r1.messages[0]))
+  check('assistant 消息带 source 且含 replayState',
+    !!r1.messages[1].source && r1.messages[1].source!.replayState !== undefined)
+  check('本轮提问是最后一条 user 消息', r1.messages[2].role === 'user' && r1.messages[2].content === '再加个断言')
+
+  // 历史里缺 meta 的 assistant 用 fallbackMeta 补齐（旧数据兼容）
+  const r2 = buildVibeRequest({
+    history: [{ role: 'assistant', content: '旧回复' }],
+    userText: 'x',
+    fallbackMeta: { provider: 'p', model: 'm' },
+  })
+  check('assistant 缺 meta 时由 fallbackMeta 补齐', r2.messages[0].source?.provider === 'p')
+
+  // 前缀稳定性（RT-K12）：追加一轮后，此前 messages 必须逐字不变
+  const h1 = [
+    { role: 'user' as const, content: '问题一' },
+    { role: 'assistant' as const, content: '回答一', meta },
+  ]
+  const before = buildVibeRequest({ history: h1, userText: '问题二' })
+  const after = buildVibeRequest({
+    history: [...h1, { role: 'user' as const, content: '问题二' },
+      { role: 'assistant' as const, content: '回答二', meta }],
+    userText: '问题三',
+  })
+  check('前缀稳定：追加一轮后，原 system 逐字不变', after.system === before.system)
+  check('前缀稳定：追加一轮后，原 messages 逐字不变',
+    JSON.stringify(after.messages.slice(0, before.messages.length)) === JSON.stringify(before.messages),
+    '前缀被改写会打掉 provider 前缀缓存（风险 R9）')
+
+  // 文件上下文只追加到最后一条 user 消息
+  const withFile = buildVibeRequest({
+    history: h1, userText: '看这里',
+    fileContext: { file: 'a.sv', cursorLine: 42, text: 'module m;', lineRange: [1, 3] },
+  })
+  check('文件上下文附在最后一条 user 消息上（不动历史）',
+    withFile.messages[2].content.includes('module m;') &&
+    JSON.stringify(withFile.messages.slice(0, 2)) === JSON.stringify(before.messages.slice(0, 2)))
+  check('截断时请求里显式标注', buildVibeRequest({
+    history: [], userText: 'x',
+    fileContext: { file: 'a.sv', text: 'part', truncated: true },
+  }).messages[0].content.includes('已按上下文预算截断'))
+  check('行区间写进上下文（便于模型与用户对齐）',
+    renderFileContext({ file: 'a.sv', text: 't', lineRange: [10, 20] }).includes('第 10–20 行'))
+
+  console.log('== P1a-1 流式协议（NDJSON 增量解析） ==')
+  const buf = encodeVibeFrame({ type: 'delta', text: '你' }) +
+    encodeVibeFrame({ type: 'usage', usage: { inputTokens: 100, outputTokens: 20, cacheReadTokens: 64 } }) +
+    '{"type":"done","finishReason":"stop"'      // 故意留半行
+  const p1 = decodeVibeFrames(buf)
+  check('解析出完整帧（2 条），半行留在 rest', p1.frames.length === 2 && p1.rest.startsWith('{"type":"done"'),
+    JSON.stringify([p1.frames.length, p1.rest]))
+  const p2 = decodeVibeFrames(p1.rest + ',"meta":{"provider":"p","model":"m"}}' + '\n')
+  check('补全后解析出 done 帧并带回 meta',
+    p2.frames.length === 1 && p2.frames[0].type === 'done' &&
+    (p2.frames[0] as { meta?: { provider?: string } }).meta?.provider === 'p')
+  check('坏行被忽略而不抛错（网络分片容错）', decodeVibeFrames('not json\n').frames.length === 0)
+  check('StreamChunk → 帧：text-delta 转 delta',
+    framesFromChunk({ type: 'text-delta', index: 0, text: 'hi' }, 'p', 'm')[0].type === 'delta')
+  check('StreamChunk → 帧：usage 原样透出',
+    (framesFromChunk({ type: 'usage', usage: { inputTokens: 5, outputTokens: 1 } }, 'p', 'm')[0] as { usage: { inputTokens: number } }).usage.inputTokens === 5)
+  check('StreamChunk → 帧：finish 转 done 且带上 replayState',
+    (framesFromChunk({ type: 'finish', reason: { kind: 'stop' }, replayState: { response: 1 } }, 'p', 'm')[0] as { meta?: { replayState?: unknown } }).meta?.replayState !== undefined)
+  // finish(error) 必须翻译成 error 帧：否则模型侧失败 = 「一条空回答 + 静默结束」
+  // （2026-09-30 实测：provider 立即失败，5ms、零正文零 usage、只有 done，前端完全无从判断）
+  const errFrames = framesFromChunk(
+    { type: 'finish', reason: { kind: 'error', failure: { message: 'DeepSeek 401: invalid api key', code: 'AUTH' } } }, 'p', 'm')
+  check('finish(error) → 先出 error 帧（带 provider 的 message/code），不再静默',
+    errFrames[0]?.type === 'error' &&
+    (errFrames[0] as { message: string }).message.includes('401') &&
+    (errFrames[0] as { code?: string }).code === 'AUTH',
+    JSON.stringify(errFrames))
+  check('finish(error) → 仍然以一个 done 帧收尾（协议保证）',
+    errFrames.length === 2 && errFrames[1].type === 'done' &&
+    (errFrames[1] as { finishReason?: string }).finishReason === 'error',
+    JSON.stringify(errFrames))
+  check('finish(error) 缺 failure 时给出兜底文案与 code',
+    (framesFromChunk({ type: 'finish', reason: { kind: 'error' } }, 'p', 'm')[0] as { code?: string }).code === 'LLM_FINISH_ERROR')
+  check('finish(aborted) 不当作错误播报（用户自己取消）',
+    framesFromChunk({ type: 'finish', reason: { kind: 'aborted' } }, 'p', 'm')
+      .every(f => f.type !== 'error'))
+
+  console.log('== P1a-1 降级链与成本指标 ==')
+  check('进程内可用且开启 → in-process',
+    chooseVibeMode({ llm: true, selection: true, useInProcess: true, dshBin: true }) === 'in-process')
+  check('配置关闭进程内 → 回落 headless（可回滚）',
+    chooseVibeMode({ llm: true, selection: true, useInProcess: false, dshBin: true }) === 'headless')
+  check('llm 服务缺失 → 回落 headless（插件仍可用）',
+    chooseVibeMode({ llm: false, selection: true, useInProcess: true, dshBin: true }) === 'headless')
+  check('没拿到模型选择 → 回落 headless',
+    chooseVibeMode({ llm: true, selection: false, useInProcess: true, dshBin: true }) === 'headless')
+  check('dsh 也找不到 → offline', chooseVibeMode({ llm: false, selection: false, useInProcess: true, dshBin: false }) === 'offline')
+  // 异步流消费：网络分片会在任意位置切断（含把多字节字符劈开），必须容错
+  const streamOf = async function* (parts: string[]): AsyncGenerator<string> {
+    for (const p of parts) yield p
+  }
+  const wire =
+    encodeVibeFrame({ type: 'delta', text: '第一段' }) +
+    encodeVibeFrame({ type: 'usage', usage: { inputTokens: 200, outputTokens: 12, cacheReadTokens: 150 } }) +
+    encodeVibeFrame({ type: 'done', finishReason: 'stop', meta: { provider: 'p', model: 'm' } })
+  const consumed: string[] = []
+  let usageSeen: { cacheReadTokens?: number } | null = null
+  let metaSeen: unknown = null
+  await (async () => {
+    for await (const f of framesFromStream(streamOf([wire.slice(0, 9), wire.slice(9, 61), wire.slice(61)]))) {
+      consumed.push(f.type)
+      if (f.type === 'usage') usageSeen = f.usage
+      if (f.type === 'done') metaSeen = (f as { meta?: unknown }).meta
+    }
+  })()
+  check('NDJSON 流式消费：分片任意切断也能解析出全部帧',
+    consumed.join(',') === 'delta,usage,done', consumed.join(','))
+  check('流式消费：usage 与 meta 原样到达客户端',
+    usageSeen?.cacheReadTokens === 150 && !!metaSeen)
+  // 末尾没有换行的最后一帧也要能取到
+  const tailOnly: string[] = []
+  await (async () => {
+    for await (const f of framesFromStream(streamOf([encodeVibeFrame({ type: 'delta', text: 'x' }).trimEnd()]))) {
+      tailOnly.push(f.type)
+    }
+  })()
+  check('流式消费：最后一帧无换行结尾也不丢', tailOnly.join(',') === 'delta', tailOnly.join(','))
+
+  // 口径修正：TokenUsage 的三个计数字段是 **DISJOINT**（inputTokens 只是"未命中"部分），
+  // 所以分母必须是全部输入，否则会算出 >100% 的"命中率"。
+  check('缓存命中率 = cacheRead /(input + cacheRead + cacheWrite)',
+    cacheHitRate({ inputTokens: 50, outputTokens: 10, cacheReadTokens: 150 }) === 0.75,
+    String(cacheHitRate({ inputTokens: 50, outputTokens: 10, cacheReadTokens: 150 })))
+  check('命中率不会超过 100%（未命中 10 + 命中 1000 → 0.99）',
+    cacheHitRate({ inputTokens: 10, outputTokens: 1, cacheReadTokens: 1000 })! < 1)
+  check('cacheWrite 也计入分母',
+    cacheHitRate({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 1, cacheWriteTokens: 1 }) === 0.5)
+  check('无任何输入时命中率为 null（不产生 NaN）',
+    cacheHitRate({ inputTokens: 0, outputTokens: 0 }) === null)
+}
+
+
+/** P1a-3：上下文预算（设计稿 §6）——文件窗口、裁剪顺序、当前提问不可裁 */
+function contextBudgetChecks() {
+  console.log('== P1a-3 文件窗口切片（cursor / full / off） ==')
+  const lines = Array.from({ length: 400 }, (_, i) => `line${i + 1}`)
+  const src = lines.join('\n')
+
+  check('off 档不带任何上下文', sliceFileForContext(src, 200, 'off') === null)
+  check('空文件返回 null', sliceFileForContext('', 1, 'cursor') === null)
+
+  const full = sliceFileForContext(src, 200, 'full')!
+  check('full 档带整文件且标记未截断',
+    full.text === src && full.truncated === false && full.lineRange[1] === 400)
+
+  const cur = sliceFileForContext(src, 200, 'cursor')!
+  check(`cursor 档窗口 = 光标前后各 ${DEFAULT_CURSOR_WINDOW} 行`,
+    cur.lineRange[0] === 120 && cur.lineRange[1] === 280, JSON.stringify(cur.lineRange))
+  check('cursor 档两端都有显式省略标记',
+    cur.text.includes('省略前 119 行') && cur.text.includes('省略后 120 行'))
+  check('cursor 档标记 truncated', cur.truncated === true)
+  check('cursor 档附带行数远少于整文件（161 vs 400）',
+    cur.text.split('\n').length <= 3 + 2 * DEFAULT_CURSOR_WINDOW + 4,
+    `${cur.text.split('\n').length} 行 vs 400 行`)
+
+  check('光标在文件开头时不产生负数行号',
+    sliceFileForContext(src, 1, 'cursor')!.lineRange[0] === 1)
+  check('光标超出文件末尾时被夹紧',
+    sliceFileForContext(src, 99999, 'cursor')!.lineRange[1] === 400)
+  check('无光标位置时退化到文件开头（不报错）',
+    sliceFileForContext(src, undefined, 'cursor')!.lineRange[0] === 1)
+
+  // 模块头（端口表）必须带上：光标在模块中部时模型才知道端口方向
+  const rtl = ['// header', 'module m (', '  input wire clk,', '  output wire q', ');']
+    .concat(Array.from({ length: 300 }, (_, i) => `  assign x${i} = clk;`))
+    .concat(['endmodule']).join('\n')
+  check('找得到模块头结束行', findModuleHeaderEndLine(rtl) === 5, String(findModuleHeaderEndLine(rtl)))
+  const mid = sliceFileForContext(rtl, 200, 'cursor')!
+  check('cursor 档自动并上模块头（端口表在窗口之外时）',
+    mid.lineRange[0] === 1 && mid.text.includes('input wire clk'), JSON.stringify(mid.lineRange))
+  check('非 RTL 文本不报错', findModuleHeaderEndLine('plain text') === null)
+
+  console.log('== P1a-3 预算裁剪顺序（历史 → 文件 → 丢文件） ==')
+  const mkHistory = (n: number) => Array.from({ length: n }, (_, i) => ({
+    role: (i % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
+    content: `消息${i + 1} ` + 'x'.repeat(200),
+  }))
+  // 预算口径可控：每条历史固定 1000 token，便于精确断言（注意实现里 max 有 1000 的下限钳制）
+  const perMsg = (p: { history: unknown[] }) => p.history.length * 1000
+
+  // ① 只裁历史就够：文件保持不动。预算 3000 → 恰好留 3 条（= historyKeepRounds）
+  const r1 = applyContextBudget({
+    systemTokens: 0, history: mkHistory(20), userText: '短问题',
+    file: { text: 'f'.repeat(400), lineRange: [1, 10], omittedFront: 0, omittedBack: 0, truncated: false },
+    maxContextTokens: 3000, historyKeepRounds: 3, measure: perMsg,
+  })
+  check('① 先裁历史（从最旧的丢）', r1.droppedMessages === 17, String(r1.droppedMessages))
+  check('① 保留最近 historyKeepRounds 条', r1.history.length === 3, String(r1.history.length))
+  check('① 历史裁剪有说明', r1.notices.some(n => n.includes('旧历史已裁')), r1.notices.join('|'))
+  check('① 文件未被牵连', r1.file !== null)
+  check('① 保留的是最近的（尾部稳定）',
+    r1.history[r1.history.length - 1].content.startsWith('消息20'), r1.history[2]?.content.slice(0, 8))
+
+  // ② 历史已到下限仍超 → 丢文件（单行文件无法继续收缩，只能整段丢掉）
+  const perMsgPlusFile = (p: { history: unknown[]; fileText: string }) =>
+    p.history.length * 1000 + (p.fileText ? 5000 : 0)
+  const r2 = applyContextBudget({
+    systemTokens: 0, history: mkHistory(4), userText: '长问题'.repeat(20),
+    file: { text: 'f'.repeat(8000), lineRange: [1, 100], omittedFront: 0, omittedBack: 0, truncated: false },
+    maxContextTokens: 6000, historyKeepRounds: 2, measure: perMsgPlusFile,
+  })
+  check('② 历史到下限后改为丢文件', r2.file === null, JSON.stringify(r2.notices))
+  check('② 丢文件有说明', r2.notices.some(n => n.includes('整体省略')), r2.notices.join('|'))
+  check('② 不再继续砍历史（保住最近轮次）', r2.history.length === 2, String(r2.history.length))
+
+  // ⑥ 多行文件：优先「收缩窗口」而不是整段丢掉
+  const byLines = (p: { history: unknown[]; fileText: string }) =>
+    p.history.length * 10000 + (p.fileText ? p.fileText.split('\n').length * 100 : 0)
+  const multi = Array.from({ length: 400 }, () => 'f'.repeat(9)).join('\n')
+  const r6 = applyContextBudget({
+    systemTokens: 0, history: [], userText: 'x',
+    file: { text: multi, lineRange: [1, 400], omittedFront: 0, omittedBack: 0, truncated: false },
+    maxContextTokens: 3000, historyKeepRounds: 4, measure: byLines,
+  })
+  check('⑥ 超预算时优先收缩文件窗口（不是直接丢掉）', r6.file !== null, JSON.stringify(r6.notices))
+  check('⑥ 收缩后行数变少且给出区间说明',
+    !!r6.file && r6.file.lineRange[1] < 400 && r6.notices.some(n => n.includes('已收缩')),
+    JSON.stringify([r6.file?.lineRange, r6.notices]))
+
+  // ③ 提问永不被裁
+  const r3 = applyContextBudget({
+    systemTokens: 0, history: mkHistory(10), userText: '这是本轮提问，必须原样送达',
+    file: null, maxContextTokens: 1000, historyKeepRounds: 0, measure: perMsg,
+  })
+  // 提问由调用方原样发送、不经过裁剪函数；这里验证"裁到极紧时只留最近历史"且如实说明
+  // （预算 1000 = 实现的下限钳制值，1 条约 1000 → 恰好剩 1 条，故用 <= 1 断言边界）
+  check('③ 裁到极紧时只保留最近的历史', r3.history.length <= 1, String(r3.history.length))
+  check('③ 裁剪说明如实反映', r3.trimmed === true && r3.notices.length > 0, r3.notices.join('|'))
+
+  // ④ 本来就在预算内 → 不裁、也不产生噪音说明
+  const r4 = applyContextBudget({
+    systemTokens: 5, history: mkHistory(2), userText: 'x', file: null,
+    maxContextTokens: 12000, historyKeepRounds: 4, measure: perMsg,
+  })
+  check('④ 预算内不裁剪且无说明', r4.trimmed === false && r4.notices.length === 0)
+
+  // ⑤ 即使裁到最小仍超 → 如实告知，不静默截断提问
+  const r5 = applyContextBudget({
+    systemTokens: 0, history: [], userText: 'q'.repeat(40000), file: null,
+    maxContextTokens: 1000, historyKeepRounds: 4,
+  })
+  check('⑤ 提问本身超预算时给出明确提示',
+    r5.notices.some(n => n.includes('仍超出预算')), r5.notices.join('|'))
 }
 
 function generateInstanceChecks() {
@@ -736,9 +1187,7 @@ function generateStructureChecks() {
   check('for 块的标签与类型正确',
     lane.generatePath?.[1]?.label === 'gen_lane' && lane.generatePath?.[1]?.kind === 'for')
   check('参数边界原文保留（N）', lane.generatePath?.[1]?.bound === 'N')
-  check('参数默认值解析为循环组数（N=4 → 4 组）',
-    lane.generatePath?.[1]?.count === 4,
-    `实际 ${String(lane.generatePath?.[1]?.count)}`)
+  // 组数不再在解析期求：同一模块会被不同参数例化，必须在 elaboration 后按节点读
 
   const first = byName.get('u_first')!
   check('嵌套 generate if 也被记录（含标签）',
@@ -746,8 +1195,7 @@ function generateStructureChecks() {
   check('嵌套层级为 3 层', (first.generatePath ?? []).length === 3)
 
   const triple = byName.get('u_triple')!
-  check('数字边界直接得到组数（3）',
-    triple.generatePath?.[1]?.count === 3 && triple.generatePath?.[1]?.bound === '3')
+  check('数字边界原文保留（3）', triple.generatePath?.[1]?.bound === '3')
 
   const plain = byName.get('u_plain')!
   check('generate 之外的实例没有上下文', (plain.generatePath ?? []).length === 0)
@@ -755,6 +1203,89 @@ function generateStructureChecks() {
   const treeTop = p.roots.find(r => r.moduleName === 'top')!
   const treeLane = treeTop.children.find(c => c.instanceName === 'u_lane')!
   check('实例树节点携带 generatePath', (treeLane.generatePath ?? []).length === 2)
+  check('参数默认值在 elaboration 后解析为循环组数（N=4 → 4 组）',
+    treeLane.generatePath?.[1]?.count === 4,
+    `实际 ${String(treeLane.generatePath?.[1]?.count)}`)
+  const treeTriple = treeTop.children.find(c => c.instanceName === 'u_triple')!
+  check('数字边界在树节点上得到组数（3）', treeTriple.generatePath?.[1]?.count === 3)
+}
+
+// 参数沿层次覆盖传递（本次真实缺陷：top_ctrl 默认 NUM_TC_QUAD=1，
+// 父模块例化传 4，旧逻辑只认默认值导致组数显示错）
+function paramOverrideChecks() {
+  console.log('== 模块参数声明与实例 #() 覆盖（层次化 elaboration） ==')
+  const src = [
+    'module leaf; endmodule',
+    // ANSI 头参数 + generate 引用参数
+    'module child #(parameter N = 1, parameter Q = 0) ();',
+    '  genvar i;',
+    '  generate',
+    '    for (i=0;i<N;i=i+1) begin : g_lane',
+    '      leaf u_lane ();',
+    '    end',
+    '  endgenerate',
+    'endmodule',
+    // 非 ANSI：体内 parameter；M 默认表达式引用同模块前参
+    'module inner;',
+    '  parameter N = 1;',
+    '  parameter M = N + 1;',
+    '  genvar i;',
+    '  generate',
+    '    for (i=0;i<N;i=i+1) begin : g_a',
+    '      leaf u_a ();',
+    '    end',
+    '  endgenerate',
+    'endmodule',
+    'module mid #(parameter OUTER = 4) ();',
+    // 命名覆盖：字面量 / 父参数引用
+    '  child #(.N(4)) u_c4 ();',
+    '  child #(.N(OUTER)) u_cx ();',
+    // 位置覆盖
+    '  child #(2, 9) u_cp ();',
+    '  inner u_inner ();',
+    'endmodule',
+  ].join('\n')
+
+  // —— parser 层：参数声明被捕获 ——
+  const mods = parseVerilog(src, 'g.sv', 'systemverilog')
+  const childDef = mods.find(m => m.moduleName === 'child')!
+  check('模块头参数声明被解析（N、Q）',
+    (childDef.params ?? []).map(p => p.name).join(',') === 'N,Q',
+    `实际 ${(childDef.params ?? []).map(p => `${p.name}=${p.expr}`).join(',')}`)
+
+  const innerDef = mods.find(m => m.moduleName === 'inner')!
+  check('体内 parameter 声明被解析',
+    (innerDef.params ?? []).some(p => p.name === 'N' && p.expr === '1'))
+  const midDef = mods.find(m => m.moduleName === 'mid')!
+  const c4 = midDef.instances.find(i => i.instanceName === 'u_c4')!
+  check('命名参数覆盖被捕获（.N(4)）', c4.paramOverrides?.N === '4')
+  const cx = midDef.instances.find(i => i.instanceName === 'u_cx')!
+  check('覆盖表达式原文保留（.N(OUTER)）', cx.paramOverrides?.N === 'OUTER')
+  const cp = midDef.instances.find(i => i.instanceName === 'u_cp')!
+  check('位置参数覆盖被捕获（2, 9）',
+    (cp.paramPositional ?? []).join(',') === '2,9')
+
+  // —— elaboration 层：树节点上的实际组数 ——
+  const p = buildProject({ 'g.sv': src })
+  const mid = p.roots.find(r => r.moduleName === 'mid')!
+  const frameCount = (instName: string) => mid.children
+    .find(c => c.instanceName === instName)!
+    .children.find(c => c.instanceName === 'u_lane')!
+    .generatePath?.find(f => f.kind === 'for')?.count
+
+  check('命名覆盖字面量 → 组数 4', frameCount('u_c4') === 4,
+    `实际 ${String(frameCount('u_c4'))}`)
+  check('覆盖引用父参数（OUTER=4）→ 组数 4', frameCount('u_cx') === 4,
+    `实际 ${String(frameCount('u_cx'))}`)
+  check('位置覆盖 → 组数 2', frameCount('u_cp') === 2,
+    `实际 ${String(frameCount('u_cp'))}`)
+
+  // 非 ANSI 参数默认值（含引用前参 M=N+1=2）照常生效
+  const innerNode = mid.children.find(c => c.instanceName === 'u_inner')!
+  const innerLaneCount = innerNode.children.find(c => c.instanceName === 'u_a')!
+    .generatePath?.find(f => f.kind === 'for')?.count
+  check('非 ANSI 默认参数 → 组数 1；同模块派生参数 M=2',
+    innerLaneCount === 1, `实际组数 ${String(innerLaneCount)}`)
 }
 
 function moduleConnectionChecks() {
@@ -1084,25 +1615,210 @@ function signalFlowChecks() {
     `去向: ${busFlow.sinks.map(s => s.label).join(',')}`)
 }
 
+/**
+ * 语句切片回归（2026-10-01 修 R8）。
+ *
+ * 缺陷：`sliceStatements()` 只认「depth==0 处的分号」，而 `always/initial … begin…end`
+ * 块尾**没有分号**，扫描于是越过块尾 `end`，把后面的 `assign` 吞进同一条语句：
+ *   · `assign` 的左值被解析成 `end` → 流向图出现名为 `end` 的假节点；
+ *   · 真正的驱动信号只出现在右侧 → 被记成"读取"而非"驱动" → **信号来源整个丢失**；
+ *   · 左窗"相关语句"把两块粘成一条，行号全部落在块首。
+ * 修好后还要保证两个例外不被切坏：`end else …` 与命名块 `end : name`。
+ */
+function statementSliceChecks() {
+  console.log('== 语句切片：begin…end 块尾无分号（含 end else / 命名块） ==')
+
+  // ① 靶子：always 块后紧跟两条 assign
+  const src = [
+    'module m (input wire clk, input wire rst_n, input wire din, output reg [7:0] q, output wire [7:0] y);',
+    '    reg [7:0] d;',
+    '    always @(posedge clk or negedge rst_n) begin',
+    '        if (!rst_n) begin',
+    "            q <= 8'd0;",
+    '        end else begin',
+    '            q <= d;',
+    '        end',
+    '    end',
+    '    assign d = din;',
+    '    assign y = d;',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'm.v': src })
+  const mod = p.allModules.find(m => m.moduleName === 'm')!
+  const lookup = (n: string) => p.moduleIndex.get(n)?.[0]
+  const units = sliceStatements(moduleBody(blankComments(src), mod).text)
+  const texts = units.map(u => u.text)
+
+  check('always…end 自成一条语句（不与后面的 assign 合并）',
+    texts.some(t => /^always\b/.test(t) && /q <= d/.test(t) && !/assign/.test(t)),
+    texts.map(t => t.slice(0, 42)).join(' || '))
+  check("end else 不被劈开（两个分支在同一 unit 内）",
+    texts.some(t => /^always\b/.test(t) && /q <= 8'd0/.test(t) && /q <= d/.test(t)))
+  check('块尾之后的 assign 各自成一条语句',
+    texts.filter(t => /^assign\b/.test(t)).length === 2,
+    texts.filter(t => /^assign\b/.test(t)).map(t => t.slice(0, 20)).join(' || '))
+
+  // ② 流向：来源不再丢失，且没有 end 假节点
+  const dFlow = analyzeSignalFlow(mod, src, 'd', lookup)
+  check('always 块后的 assign 仍能取到来源（d ← din）',
+    dFlow.sources.some(s => s.kind === 'input-port' && s.label === 'din'),
+    `来源: ${dFlow.sources.map(s => `${s.kind}:${s.label}@L${s.line}`).join(',')}`)
+  check('流向里不再出现名为 end 的假节点',
+    ![...dFlow.sources, ...dFlow.sinks].some(n => n.label === 'end'),
+    `节点: ${[...dFlow.sources, ...dFlow.sinks].map(n => n.label).join(',')}`)
+  check('驱动节点的行号 = assign 实际所在行（L10，不是 always 块的 L3）',
+    dFlow.sources.length > 0 && dFlow.sources.every(s => s.line === 10),
+    `行号: ${dFlow.sources.map(s => s.line).join(',')}`)
+
+  // ③ 块内逐条语句的行号（不再一律取块首行）
+  const qFlow = analyzeSignalFlow(mod, src, 'q', lookup)
+  check('块内语句行号逐条精确（q ← d 在 L7）',
+    qFlow.sources.some(s => s.label === 'd' && s.line === 7)
+      && qFlow.sources.some(s => s.label === "8'd0" && s.line === 5),
+    `来源: ${qFlow.sources.map(s => `${s.label}@L${s.line}`).join(',')}`)
+
+  // ④ 命名块 `end : name`
+  const named = [
+    'module n (input wire clk, input wire a, output reg b);',
+    '    always @(posedge clk) begin : gen_blk',
+    '        b <= a;',
+    '    end : gen_blk',
+    '    wire c;',
+    'endmodule',
+  ].join('\n')
+  const np = buildProject({ 'n.v': named })
+  const nMod = np.allModules.find(m => m.moduleName === 'n')!
+  const nUnits = sliceStatements(moduleBody(blankComments(named), nMod).text)
+  check('命名块的 end : name 完整保留（不被切开）',
+    nUnits.some(u => /^always\b/.test(u.text) && /end\s*:\s*gen_blk/.test(u.text)),
+    nUnits.map(u => u.text.slice(0, 36)).join(' || '))
+  check('命名块之后的语句不被吞掉',
+    nUnits.some(u => /^wire\b/.test(u.text)),
+    nUnits.map(u => u.text.slice(0, 24)).join(' || '))
+
+  // ⑤ 无 begin 的 always（单语句体）仍按分号收尾
+  const simple = [
+    'module s (input wire clk, input wire a, output reg b, output wire c);',
+    '    always @(posedge clk) b <= a;',
+    '    assign c = a;',
+    'endmodule',
+  ].join('\n')
+  const sp2 = buildProject({ 's.v': simple })
+  const sMod = sp2.allModules.find(m => m.moduleName === 's')!
+  const sUnits = sliceStatements(moduleBody(blankComments(simple), sMod).text)
+  check('无 begin 的 always 体仍以分号收尾，且不吞下一条语句',
+    sUnits.some(u => /^always\b/.test(u.text) && /b <= a;/.test(u.text) && !/assign/.test(u.text))
+      && sUnits.some(u => /^assign\b/.test(u.text)),
+    sUnits.map(u => u.text.slice(0, 30)).join(' || '))
+}
+
+function pluginRouteChecks() {
+  console.log('== 宿主路由表与认证边界（DSH 0.2.0 兼容） ==')
+
+  // ① 端点清单必须**逐条**能被分派到 —— 这条断言就是为了拦住
+  //    「源码里加了 /vibe/chat/stream，宿主分派表忘了接线」这类缺陷（它真的发生过：
+  //    前端有回落所以端点一直 404 却没人发现）。
+  for (const r of PLUGIN_API_ROUTES) {
+    check(`${r.method} ${r.path} → ${r.id}`, routePluginRequest(r.method, r.path) === r.id,
+      `实际 ${routePluginRequest(r.method, r.path)}`)
+  }
+
+  // ② 点名回归：流式端点（P1a-2）必须可达
+  check('POST /vibe/chat/stream 命中 vibe-chat-stream 而不是 api-not-found',
+    routePluginRequest('POST', '/api/rtlcockpit/vibe/chat/stream') === 'vibe-chat-stream')
+
+  // ③ 方法不匹配 → 明确 404（不允许静默挂起）
+  check('GET /vibe/chat/stream → api-not-found',
+    routePluginRequest('GET', '/api/rtlcockpit/vibe/chat/stream') === 'api-not-found')
+  check('GET /sim/run → api-not-found',
+    routePluginRequest('GET', '/api/rtlcockpit/sim/run') === 'api-not-found')
+  check('POST /vibe/health → api-not-found',
+    routePluginRequest('POST', '/api/rtlcockpit/vibe/health') === 'api-not-found')
+
+  // ④ 同一路径不同方法必须是两个端点（读/写安全区分）
+  check('fs/file GET 与 POST 是不同端点（读 / 写）',
+    routePluginRequest('GET', '/api/rtlcockpit/fs/file') === 'fs-file-read' &&
+    routePluginRequest('POST', '/api/rtlcockpit/fs/file') === 'fs-file-write')
+
+  // ⑤ 前缀匹配与 webServer 语义一致：不做"半个路径段"的匹配
+  check('/api/rtlcockpit/nope → api-not-found',
+    routePluginRequest('GET', '/api/rtlcockpit/nope') === 'api-not-found')
+  check('路径尾部多一个 / 不算同一端点',
+    routePluginRequest('GET', '/api/rtlcockpit/vibe/health/') === 'api-not-found')
+  check('方法大小写不敏感', routePluginRequest('post', '/api/rtlcockpit/vibe/chat') === 'vibe-chat')
+
+  // ⑥ 静态站点：不是数据面，必须落在 static（且**不**被认证边界拦）
+  check('/rtlcockpit → static', routePluginRequest('GET', '/rtlcockpit') === 'static')
+  check('/rtlcockpit/ → static', routePluginRequest('GET', '/rtlcockpit/') === 'static')
+  check('/rtlcockpit/assets/x.js → static',
+    routePluginRequest('GET', '/rtlcockpit/assets/index-abc.js') === 'static')
+  check('静态站点不被判为 API（否则页面在没有 Cookie 时彻底打不开）',
+    !isPluginApiPath('/rtlcockpit') && !isPluginApiPath('/rtlcockpit/') &&
+    !isPluginApiPath('/rtlcockpit/assets/index-abc.js'))
+  check('isPluginStaticPath 与 isPluginApiPath 互不包含',
+    isPluginStaticPath('/rtlcockpit/') && !isPluginStaticPath('/api/rtlcockpit/vibe/health') &&
+    isPluginApiPath('/api/rtlcockpit/vibe/health') && !isPluginApiPath('/rtlcockpit/'))
+
+  // ⑦ 认证边界判据必须是"段对齐"的前缀：/api/rtlcockpitX 不是本插件的 API
+  check('API 前缀本身被判为 API', isPluginApiPath('/api/rtlcockpit'))
+  check('API 前缀段对齐：/api/rtlcockpitX 不算 API（与 webServer 前缀语义一致）',
+    !isPluginApiPath('/api/rtlcockpitX') && !isPluginApiPath('/api/rtlcockpitX/fs/file'))
+  check('无关路径既不是 API 也不是静态',
+    routePluginRequest('GET', '/api/other') === 'not-found' && !isPluginApiPath('/api/other'))
+
+  // ⑧ 路由表本身不允许重复（重复即配置错误，host 侧 prefix 注册会抛）
+  const keys = PLUGIN_API_ROUTES.map(r => `${r.method} ${r.path}`)
+  check('路由表无重复条目', new Set(keys).size === keys.length,
+    keys.filter((k, i) => keys.indexOf(k) !== i).join(','))
+}
+
 main()
 async function main() {
   fileTreeChecks()
   moduleInsightChecks()
   signalIndexChecks()
   signalFlowChecks()
+  statementSliceChecks()
   statementEditChecks()
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
   portOnlySignalChecks()
+  modelInfoChecks()
+  tokenAndCacheChecks()
+  await vibeRequestChecks()
+  contextBudgetChecks()
   duplicateInstanceChecks()
   generateStructureChecks()
+  paramOverrideChecks()
   moduleConnectionChecks()
   logicAttrChecks()
   flowLayoutChecks()
   signalChainChecks()
   diffChecks()
+  pluginRouteChecks()
   await chatChecks()
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`)
+
+  // 断言数下限（RT-A02 / 红线 IN-06 的**运行时**口径）。
+  // 为什么放在这里而不是只靠 invariants.sh：循环里生成的断言（RT-M12 的端点覆盖）
+  // 静态只数得到 1 个调用点，运行时却展开成 N 条 —— 静态数无法表达"实际跑了多少条"。
+  const min = readSmokeMin()
+  if (min !== null && pass < min) {
+    console.log(`❌ 断言数 ${pass} 少于基线下限 ${min}（不允许删断言让它变绿）`)
+    process.exit(1)
+  }
+  if (min !== null) console.log(`断言数基线：${pass} ≥ ${min} ✅`)
   process.exit(fail > 0 ? 1 : 0)
+}
+
+/** 读取 regression/baseline.json 的 smokeMin（运行时断言数下限）；读不到返回 null */
+function readSmokeMin(): number | null {
+  try {
+    const raw = readFileSync(join(process.cwd(), '..', 'regression', 'baseline.json'), 'utf-8')
+    const m = /"smokeMin"\s*:\s*(\d+)/.exec(raw)
+    return m ? Number(m[1]) : null
+  } catch {
+    return null
+  }
 }

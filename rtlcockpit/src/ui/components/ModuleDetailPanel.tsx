@@ -1,14 +1,16 @@
 // 模块详情面板（图区右侧抽屉）
-// 内容：模块功能描述、时钟域信息、功能复杂度、内部逻辑条目、信号清单。
+// 内容：模块功能描述、时钟域信息、功能复杂度、generate 结构、信号清单。
+// （2026-10-01 按用户反馈移除「内部逻辑」区块：逐条逻辑与框图里的平行四边形逻辑节点重复，
+//   放在抽屉里既占地方又没人看。纯逻辑归纳仍在——框图的"内部"视图靠它画平行四边形，
+//   复杂度评分与功能描述也仍然用它，只是不再在详情面板里逐条列。）
 // 点击信号：并排弹出两窗 ——
 //   左：该信号在本文件中的全部完整相关语句（代码高亮）；
 //   右：该信号的流向图（来源 → 本模块信号 → 去向，含途经实例）。
 //   两窗共用一次关闭（任一 ✕ / 点遮罩 / Esc 都同时关闭）。
 // 描述/复杂度/流向均为结构启发式结果，固定标注“粗略”；后续可由 DSH 当前模型增强。
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { ModuleLogicAnalysis, LogicItem } from '../../core/logicAnalyzer'
 import type { ComplexityInfo } from '../../core/complexity'
 import type { ModuleDescription } from '../../core/describe'
 import type { DomainInfo } from '../../core/clock'
@@ -24,7 +26,6 @@ interface TargetRef { moduleName: string; file: string; pathId?: string }
 
 interface Props {
   target: TargetRef
-  analysis: ModuleLogicAnalysis
   complexity: ComplexityInfo
   description: ModuleDescription
   signalIndex: SignalLookup
@@ -45,23 +46,6 @@ interface Props {
 
 function ComplexityBadge(props: { level: ComplexityInfo['level']; label: string }) {
   return <span className={`detail-badge ${props.level}`}>{props.label}复杂度</span>
-}
-
-function LogicEntry(props: { item: LogicItem }) {
-  const [open, setOpen] = useState(false)
-  const it = props.item
-  return (
-    <div className="detail-logic-entry">
-      <div className="detail-logic-head" onClick={() => setOpen(v => !v)}>
-        <span>{open ? '▼' : '▶'}</span>
-        <span className="detail-line-no">L{it.lineRange[0]}</span>
-        <span className="detail-logic-summary">{it.summary}</span>
-      </div>
-      {open && (
-        <pre className="detail-logic-code">{it.text}</pre>
-      )}
-    </div>
-  )
 }
 
 const ORIGIN_LABEL: Record<SignalDef['origin'], string> = {
@@ -113,6 +97,10 @@ function SignalPopup(props: {
   editable: boolean
   onSaveSource: (newSource: string) => void
   onClose: () => void
+  /** 流向图里能否点节点切到另一个信号（本模块信号清单判定） */
+  canPick: (label: string) => boolean
+  /** 点流向图节点 / 明细行 → 以该信号为基准重开两窗 */
+  onPick: (name: string) => void
 }) {
   const { signal, snippets, flow, mod, source, editable } = props
 
@@ -176,6 +164,13 @@ function SignalPopup(props: {
     const pad = padRef.current
     if (!body || !bar || !pad) return
 
+    // 2026-10-01：切换信号（点流向图节点）时内容整体换了一茬，
+    // 必须①重算横向垫片宽度（ResizeObserver 只看容器尺寸，内容变化不触发），
+    // ②把两个方向都滚回起点，否则新信号是接着上一个信号的滚动位置显示的。
+    body.scrollTop = 0
+    body.scrollLeft = 0
+    bar.scrollLeft = 0
+
     // 垫片宽度 = 内容实际宽度（含超出部分）
     const syncWidth = () => { pad.style.width = `${body.scrollWidth}px` }
     syncWidth()
@@ -207,7 +202,7 @@ function SignalPopup(props: {
       bar.removeEventListener('scroll', onBarScroll)
       body.removeEventListener('scroll', onBodyScroll)
     }
-  }, [snippets.length])
+  }, [signal.name, snippets.length])
 
   return createPortal(
     <div className="signal-popup-mask" onClick={props.onClose}>
@@ -308,7 +303,7 @@ function SignalPopup(props: {
                     onClick={props.onClose}>✕</button>
           </div>
           <div className="signal-popup-body signal-flow-body">
-            <SignalFlowView flow={flow} />
+            <SignalFlowView flow={flow} canPick={props.canPick} onPick={props.onPick} />
           </div>
         </div>
 
@@ -367,6 +362,15 @@ export default function ModuleDetailPanel(p: Props) {
       return emptySignalFlow(activeSignal.name, origin, p.mod.language)
     }
   }, [activeSignal, p.mod, p.source, p.lookupModule])
+
+  // 信号名 → 信号定义：流向图里点节点时按名字找回定义（与点信号清单等价）
+  const signalByName = useMemo(
+    () => new Map(p.signalIndex.signals.map(s => [s.name, s])),
+    [p.signalIndex])
+  const pickSignal = useCallback((name: string) => {
+    const sig = signalByName.get(name)
+    if (sig) setActiveSignal(sig)
+  }, [signalByName])
 
   return (
     <div className="module-detail-panel">
@@ -440,13 +444,6 @@ export default function ModuleDetailPanel(p: Props) {
         )}
 
         <section className="detail-section">
-          <h4>内部逻辑（{p.analysis.items.length}）</h4>
-          {p.analysis.items.length === 0
-            ? <p className="detail-muted">无纯逻辑（模块内部仅含子实例或为空）。</p>
-            : p.analysis.items.map(it => <LogicEntry key={it.id} item={it} />)}
-        </section>
-
-        <section className="detail-section">
           <h4>信号清单（{p.signalIndex.signals.length}）</h4>
           <input
             className="signal-filter-input"
@@ -480,6 +477,10 @@ export default function ModuleDetailPanel(p: Props) {
           editable={p.editable}
           onSaveSource={p.onSaveSource}
           onClose={() => setActiveSignal(null)}
+          // 只有「本模块信号清单里的另一个信号」才可切：实例端口连的就是当前这条线，
+          // 常量/表达式占位不是信号——让它们不可点，比点了没反应诚实。
+          canPick={(label) => label !== activeSignal.name && signalByName.has(label)}
+          onPick={pickSignal}
         />
       )}
     </div>

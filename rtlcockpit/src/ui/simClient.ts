@@ -2,7 +2,7 @@
 
 import type { CockpitConfig } from '../core/config'
 import type { SimReport } from '../core/reports'
-import { parsedToReport } from '../core/sim'
+import { parsedToReport, resolveSimOutDir } from '../core/sim'
 import type { ParsedSim } from '../core/sim'
 import { API_BASE } from '../core/apiBase'
 
@@ -42,6 +42,8 @@ export async function runLiveSim(
     msys2Root: cfg.sim.msys2Root,
     questaHome: cfg.sim.questaHome,
     projectRoot: cfg.paths.projectRoot.replace(/\/+$/, ''),
+    // 中间产物落到配置的缓存目录（默认 .rtlcockpit/cache/sim），不堆在 RTL 工程里
+    outDir: resolveSimOutDir(cfg.paths.cacheDir),
     inlineFiles,
   }
   let res: Response

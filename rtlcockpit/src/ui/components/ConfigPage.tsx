@@ -31,6 +31,15 @@ function Bool(props: { value: boolean; onChange: (v: boolean) => void }) {
   return <input type="checkbox" checked={props.value} onChange={e => props.onChange(e.target.checked)} />
 }
 
+function Sel<T extends string>(props: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  return (
+    <select className="config-select" value={props.value}
+            onChange={e => props.onChange(e.target.value as T)}>
+      {props.options.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+    </select>
+  )
+}
+
 function Num(props: { value: number; onChange: (v: number) => void; step?: number; min?: number }) {
   return <input type="number" value={props.value} step={props.step ?? 1} min={props.min}
                 onChange={e => props.onChange(Number(e.target.value))} />
@@ -238,9 +247,23 @@ export default function ConfigPage(p: Props) {
             独立网页形态自动降级为离线演示，不产生外部请求。
           </span>
         </Row>
-        <Row label="自动附带当前文件" tip="发送时把当前编辑器文件完整内容作为上下文" hidden={!matches('附带')}>
+        <Row label="自动附带当前文件" tip="总开关：发送时是否把当前编辑器文件作为上下文" hidden={!matches('附带')}>
           <Bool value={c.vibeChat.autoIncludeFile}
                 onChange={v => set('vibeChat', { ...c.vibeChat, autoIncludeFile: v })} />
+        </Row>
+        <Row label="附带粒度" hidden={!matches('附带')} tip="光标附近=只带光标前后 80 行 + 模块端口表（省 token）；整文件=旧行为；不带=仅对话">
+          <Sel value={c.vibeChat.includeFileMode}
+               options={[['cursor', '光标附近（默认）'], ['full', '整文件'], ['off', '不带']]}
+               onChange={v => set('vibeChat', { ...c.vibeChat, includeFileMode: v })} />
+        </Row>
+        <Row label="上下文预算(tokens)" hidden={!matches('预算')}
+             tip="单轮请求的粗估上限；超出时按「旧历史 → 文件区间 → 整段文件」顺序裁剪，并在对话区显示裁剪说明">
+          <Num value={c.vibeChat.maxContextTokens} step={1000} min={2000}
+               onChange={v => set('vibeChat', { ...c.vibeChat, maxContextTokens: Math.max(2000, v) })} />
+        </Row>
+        <Row label="至少保留历史轮数" hidden={!matches('历史')} tip="裁历史时的下限：最近这么多条消息一定保留">
+          <Num value={c.vibeChat.historyKeepRounds} step={1} min={0}
+               onChange={v => set('vibeChat', { ...c.vibeChat, historyKeepRounds: Math.max(0, v) })} />
         </Row>
         <Row label="默认高度(%)" tip="对话区占左侧编辑区高度比例，运行时也可拖动分隔条" hidden={!matches('高度')}>
           <Num value={Math.round(c.vibeChat.defaultHeightRatio * 100)} step={2} min={20}

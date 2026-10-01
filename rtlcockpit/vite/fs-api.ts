@@ -27,11 +27,11 @@ function isInside(parent: string, target: string): boolean {
 }
 
 async function listDir(absDir: string) {
-  let dirents: Awaited<ReturnType<typeof readdir>>
+  let dirents: { name: string; isDirectory(): boolean; isFile(): boolean }[]
   try {
     dirents = await readdir(absDir, { withFileTypes: true })
   } catch (e) {
-    return { error: String(e?.message ?? e) }
+    return { error: errMsg(e) }
   }
   const dirs: string[] = []
   const files: string[] = []
@@ -75,6 +75,11 @@ async function readBody(req: any): Promise<string> {
   })
 }
 
+
+/** 统一的异常取文本：strict 下 catch 变量是 unknown，不能直接访问 .message */
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
 export function fsApiPlugin(): Plugin {
   return {
     name: 'rtlcockpit-fs-api',
@@ -127,7 +132,7 @@ export function fsApiPlugin(): Plugin {
               const content = await readFile(abs, 'utf-8')
               json(res, 200, { ok: true, path: abs, content })
             } catch (e) {
-              json(res, 400, { ok: false, error: String(e?.message ?? e) })
+              json(res, 400, { ok: false, error: errMsg(e) })
             }
             return
           }
@@ -148,14 +153,14 @@ export function fsApiPlugin(): Plugin {
               await writeFile(abs, parsed.content ?? '', 'utf-8')
               json(res, 200, { ok: true, path: abs })
             } catch (e) {
-              json(res, 400, { ok: false, error: String(e?.message ?? e) })
+              json(res, 400, { ok: false, error: errMsg(e) })
             }
             return
           }
 
           next()
         } catch (e) {
-          json(res, 500, { ok: false, error: String(e?.message ?? e) })
+          json(res, 500, { ok: false, error: errMsg(e) })
         }
       })
     },

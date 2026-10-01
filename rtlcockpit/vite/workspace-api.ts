@@ -15,7 +15,7 @@ interface Entry {
 
 async function readEntries(absDir: string): Promise<Entry[]> {
   const out: Entry[] = []
-  let dirents: Awaited<ReturnType<typeof readdir>>
+  let dirents: { name: string; isDirectory(): boolean; isFile(): boolean }[]
   try {
     dirents = await readdir(absDir, { withFileTypes: true })
   } catch {
@@ -42,6 +42,11 @@ async function collect(absDir: string, prefix: string, out: string[]): Promise<v
   }
 }
 
+
+/** 统一的异常取文本：strict 下 catch 变量是 unknown，不能直接访问 .message */
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
 export function workspaceApiPlugin(): Plugin {
   return {
     name: 'rtlcockpit-workspace-api',

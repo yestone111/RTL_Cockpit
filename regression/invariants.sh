@@ -36,36 +36,58 @@ hits=$(grep -rInE "from ['\"](vite|node:http|node:fs|node:child_process|node:pat
 [ "$hits" = "0" ] && ok "core/** 不依赖宿主/Node 模块" || bad "core/** 依赖了宿主/Node 模块（$hits 处）" "$(grep -rInE "from ['\"](vite|node:http|node:fs|node:child_process|node:path)['\"]" src/core | head -3)"
 
 echo "== IN-02 模型端点零配置（不得硬编码 provider / model / key） =="
-hits=$(grep -rInE "ark-agent-plan-cn|doubao-|deepseek-|sk-[A-Za-z0-9]{8,}|api[_-]?key|Bearer [A-Za-z0-9]" src 2>/dev/null | grep -v "core/config.ts" | wc -l | tr -d ' ')
-[ "$hits" = "0" ] && ok "src/** 无硬编码模型/provider/key" || bad "疑似硬编码模型信息（$hits 处）" "$(grep -rInE "ark-agent-plan-cn|doubao-|sk-[A-Za-z0-9]{8,}|api[_-]?key" src | head -3)"
+# 与 IN-01 一致：**注释行不算**。文档注释里写 `@deepseek-ai/dsh-llm` 这样的**包名**
+# 不是"硬编码模型端点"（曾因此误报 1 处）。
+hits=$(grep -rInE "ark-agent-plan-cn|doubao-|deepseek-|sk-[A-Za-z0-9]{8,}|api[_-]?key|Bearer [A-Za-z0-9]" src 2>/dev/null \
+  | grep -v "core/config.ts" \
+  | grep -vE "^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*)" | wc -l | tr -d ' ')
+[ "$hits" = "0" ] && ok "src/** 无硬编码模型/provider/key" \
+  || bad "疑似硬编码模型信息（$hits 处）" "$(grep -rInE "ark-agent-plan-cn|doubao-|deepseek-|sk-[A-Za-z0-9]{8,}|api[_-]?key" src | grep -vE "^[^:]+:[0-9]+:[[:space:]]*(//|\*|/\*)" | head -3)"
 
 echo "== IN-03/04 API 前缀只由 core/apiBase.ts 决定 =="
-hits=$(grep -rInE "['\"\`]/api/" src/ui src/core 2>/dev/null | grep -v "src/core/apiBase.ts" | grep -vE "^\s*[^:]+:[0-9]+:\s*//" | wc -l | tr -d ' ')
-[ "$hits" = "0" ] && ok "除 apiBase.ts 外无 '/api/' 字面量" || bad "有调用点自己拼了 /api 前缀（$hits 处）" "$(grep -rInE "['\"\`]/api/" src/ui src/core | grep -v apiBase.ts | head -3)"
+# allowlist（各带理由，与 core/config.ts 的既有例外同性质）：
+#   · core/apiBase.ts   —— 前缀的唯一定义处
+#   · core/pluginRoutes.ts —— **宿主侧**的路由注册表（服务端要认的路径清单），
+#     它不是在"拼调用前缀"，恰恰相反：它是两端共用的唯一真源。
+#     之所以放 core 而不是 plugin-host，是因为 core 纯 TS、能被冒烟直接断言（RT-M12）。
+hits=$(grep -rInE "['\"\`]/api/" src/ui src/core 2>/dev/null \
+  | grep -v "src/core/apiBase.ts" | grep -v "src/core/pluginRoutes.ts" \
+  | grep -vE "^\s*[^:]+:[0-9]+:\s*//" | wc -l | tr -d ' ')
+[ "$hits" = "0" ] && ok "除 apiBase.ts / pluginRoutes.ts(宿主路由表) 外无 '/api/' 字面量" \
+  || bad "有调用点自己拼了 /api 前缀（$hits 处）" "$(grep -rInE "['\"\`]/api/" src/ui src/core | grep -v apiBase.ts | grep -v pluginRoutes.ts | head -3)"
 if grep -q "'/api'" src/core/apiBase.ts && grep -q "'/api/rtlcockpit'" src/core/apiBase.ts; then
   ok "apiBase.ts 同时保留 dev(/api) 与插件(/api/rtlcockpit) 前缀"
 else
   bad "apiBase.ts 缺少两个前缀之一" "$(grep -n "API_BASE" src/core/apiBase.ts)"
 fi
 
-echo "== IN-05 示例工程只读保护（两种形态都要有） =="
-if grep -qE "SAMPLE|sample-rtl" plugin-host/entry.ts && grep -qE "readonly|只读|sample" vite/fs-api.ts; then
-  ok "宿主端与 dev 中间件都存在示例工程写保护相关代码"
+echo "== IN-05 示例工程只读保护（两种形态都要有，且必须挡**绝对路径**） =="
+# 注意：只检查"有没有 sample 字样"是不够的 —— 宿主端曾经只挡相对路径，
+# 于是绝对路径指向包内 sample-rtl 时照样写进去（红线 8 在插件形态失效，见 R5）。
+if grep -qE "isInside\(SAMPLE_DIR" plugin-host/entry.ts && grep -qE "isInside\(publicDir" vite/fs-api.ts; then
+  ok "宿主端与 dev 中间件都在**解析后的绝对路径**上做了示例工程写保护"
 else
-  bad "示例工程只读保护疑似缺失" "plugin-host/entry.ts / vite/fs-api.ts"
+  bad "示例工程只读保护不完整（必须挡绝对路径）" \
+      "宿主端需 isInside(SAMPLE_DIR, abs)；dev 中间件需 isInside(publicDir, abs)"
 fi
 
 echo "== IN-06 冒烟断言数只增不减（防止删测试让它变绿） =="
 base="$HERE/baseline.json"
 if [ -f "$base" ]; then
-  min=$(grep -oE '"smokeMin"[[:space:]]*:[[:space:]]*[0-9]+' "$base" | grep -oE '[0-9]+' | head -1)
-  # 数「断言调用点」：每个断言都是 check('中文描述', ...) 形式（含 await check），
-  # 与执行数一致（当前 237）；按任意缩进匹配，别用固定行首空格（会漏掉函数体内的缩进）。
-  now=$(grep -cE "(^|[^A-Za-z_])check\('" scripts/smoke-test.ts || echo 0)
+  # 两个数分别对应两种口径，缺一不可：
+  #   · smokeStaticMin —— **静态调用点**数（本文件用它，秒级、不需要跑测试）
+  #   · smokeMin       —— **实际执行**的断言数（由 smoke-test.ts 自己按它兜底）
+  # 两者会差在"循环里生成的断言"：RT-M12 的端点覆盖断言是 for 循环里的 1 个调用点、
+  # 运行时展开成 9 条。曾经把它们当成同一个数，导致误报（350 < 358）。
+  min=$(grep -oE '"smokeStaticMin"[[:space:]]*:[[:space:]]*[0-9]+' "$base" | grep -oE '[0-9]+' | head -1)
+  # 数「断言调用点」：断言首参是描述字符串，可能是单引号、双引号或**模板字符串**（反引号）。
+  #   · 不能用固定行首空格匹配（会漏掉函数体内缩进）；
+  #   · 必须允许反引号 —— 曾经只匹配单引号，漏掉 1 个调用点，导致"326 vs 327"误报。
+  now=$(grep -cE "(^|[^A-Za-z_])check\(['\"\`]" scripts/smoke-test.ts || echo 0)
   if [ -n "$min" ] && [ "$now" -ge "$min" ]; then
-    ok "冒烟断言数 $now ≥ 基线下限 $min"
+    ok "冒烟静态断言调用点 $now ≥ 基线下限 $min（运行时条数由 smoke-test.ts 自查 smokeMin）"
   else
-    bad "冒烟断言数 $now 少于基线下限 ${min:-?}（不允许删断言）"
+    bad "冒烟静态断言调用点 $now 少于基线下限 ${min:-?}（不允许删断言）"
   fi
 else
   bad "缺少 regression/baseline.json"
@@ -76,6 +98,45 @@ if grep -qE "CONFIG_VERSION" src/core/config.ts; then
   ok "config.ts 存在 CONFIG_VERSION（改默认值应走迁移链）"
 else
   bad "config.ts 找不到 CONFIG_VERSION"
+fi
+
+echo "== IN-08 插件 API 面必须走 DSH 认证围栏（DSH 0.2.0+） =="
+# 背景：插件用 webServer 自挂 /api/rtlcockpit，按最长前缀匹配会盖过 DSH
+# 自己带认证的 /api 通道 —— 不自己加围栏，插件的读写 API（含任意绝对路径读写）
+# 就是无认证的。这条红线要求：宿主端既要调用官方围栏，也要有可关闭的旋钮。
+if grep -qE "requestRejection" plugin-host/entry.ts && grep -qE "requireBrowserAuth" plugin-host/entry.ts; then
+  if grep -qE "isPluginApiPath" plugin-host/entry.ts; then
+    ok "宿主端对 API 前缀调用 connection.requestRejection（静态站点不受影响）"
+  else
+    bad "认证围栏没有按 isPluginApiPath 限定范围（可能连静态站点一起挡死）"
+  fi
+else
+  bad "插件 API 面缺少认证围栏" "plugin-host/entry.ts 需 connection.requestRejection + requireBrowserAuth 旋钮"
+fi
+
+echo "== IN-12 每条防线的断言数只增不减（UI / 核心回归，不只是冒烟） =="
+# 背景（2026-10-01）：IN-06 只锁了**冒烟**的断言数，而 R2（双窗塌成缝隙）、R7（左窗过窄、
+# 列标题被压）、R8（块尾吞语句）这些回退的防线都在 `ui-regression.cjs` / `core-regression.ts` 里。
+# 那两个文件**没有下限**时，"把红断言删掉"就能让门禁变绿——这正是 IN-06 当初要防的事。
+# 数法与 IN-06 一致：断言首参是描述字符串（单引号/双引号/模板字符串），排除函数定义本身。
+count_asserts() { grep -cE "(^|[^A-Za-z_$])(ok|bad)\(['\"\`]" "$1" 2>/dev/null || echo 0; }
+lock_floor() { # lock_floor <键名> <文件> <说明>
+  local key="$1" file="$2" label="$3"
+  local min now
+  min=$(grep -oE "\"$key\"[[:space:]]*:[[:space:]]*[0-9]+" "$base" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+  now=$(count_asserts "$file")
+  if [ -n "$min" ] && [ "$now" -ge "$min" ]; then
+    ok "$label 断言调用点 $now ≥ 基线下限 $min"
+  else
+    bad "$label 断言调用点 $now 少于基线下限 ${min:-?}（不允许删断言让门禁变绿）" \
+        "确认符合预期后用 RTL_REG_UPDATE_BASELINE=1 之外的显式方式更新 baseline.json 的 $key，并在 测试记录.md 说明"
+  fi
+}
+if [ -f "$base" ]; then
+  lock_floor uiAssertMin   "$HERE/ui-regression.cjs"   "UI 可见性回归（R2/R7/R8 的防线）"
+  lock_floor coreAssertMin "$HERE/core-regression.ts"  "真实工程核心回归（R1 的防线）"
+else
+  bad "缺少 regression/baseline.json（IN-12 无法核对下限）"
 fi
 
 echo

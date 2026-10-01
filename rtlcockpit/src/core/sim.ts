@@ -28,6 +28,12 @@ export interface SimRunRequest {
   toolHome?: string
   /** 额外内联文件（SpecLens 候选等；相对 fsRoot 写入后再参与编译） */
   inlineFiles?: { path: string; content: string }[]
+  /**
+   * 仿真中间产物目录（相对 fsRoot）。缺省 = 历史默认 `sim/.rtlcockpit-out`。
+   * 正式由宿主按配置的 `paths.cacheDir` 传入（形如 `.rtlcockpit/cache/sim`），
+   * 目的是**别把 vobj/work 这类可再生的中间产物堆在用户的 RTL 工程里**。
+   */
+  outDir?: string
 }
 
 export interface ParsedSim {
@@ -59,7 +65,27 @@ export function shq(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`
 }
 
-const OUT_DIR = 'sim/.rtlcockpit-out'
+/** 历史默认输出目录（保持兼容：不传 outDir 时行为不变） */
+const DEFAULT_OUT_DIR = 'sim/.rtlcockpit-out'
+
+/**
+ * 校验并规范化用户配置里的输出目录：只接受**相对路径**且不含 `..`，
+ * 避免把仿真中间产物写到工程外（宿主侧还会再确认落在工程根内）。
+ * 不合法一律回落到默认目录，不抛错（仿真是主流程，不能因路径配置挂掉）。
+ */
+export function resolveSimOutDir(cacheDir: string | undefined): string {
+  const base = (cacheDir ?? '').trim().replace(/\/+$/, '')
+  // 只接受工程内相对路径：绝对路径（/x 或 C:\x）与含 .. 的一律回落默认目录，
+  // 不做“悄悄改成相对路径”的隐式转换——那会让用户以为配置生效了、其实写到了别处。
+  if (!base || base.startsWith('/') || /^[A-Za-z]:/.test(base) || base.includes('..')) return DEFAULT_OUT_DIR
+  return `${base}/sim`
+}
+
+/** 本次运行实际使用的输出目录 */
+function outDirOf(req: SimRunRequest): string {
+  const d = (req.outDir ?? '').trim().replace(/\/+$/, '')
+  return d && !d.includes('..') && !d.startsWith('/') ? d : DEFAULT_OUT_DIR
+}
 
 function platformOf(req: SimRunRequest): SimPlatform {
   return req.platform ?? 'win32'
@@ -83,9 +109,9 @@ function preamble(req: SimRunRequest, clean: boolean, extraPath?: string): strin
   }
 
   if (clean) {
-    lines.push(`rm -rf ${OUT_DIR} && mkdir -p ${OUT_DIR}`)
+    lines.push(`rm -rf ${outDirOf(req)} && mkdir -p ${outDirOf(req)}`)
     for (const f of req.inlineFiles ?? []) {
-      const dest = `${OUT_DIR}/${f.path.replace(/\//g, '_')}`
+      const dest = `${outDirOf(req)}/${f.path.replace(/\//g, '_')}`
       // base64 写入避免引号/换行问题
       lines.push(`echo ${shq(btoa(f.content))} | base64 -d > ${shq(dest)}`)
     }
@@ -94,7 +120,8 @@ function preamble(req: SimRunRequest, clean: boolean, extraPath?: string): strin
 }
 
 function inlineNames(req: SimRunRequest): string[] {
-  return (req.inlineFiles ?? []).map(f => `${OUT_DIR}/${f.path.replace(/\//g, '_')}`)
+  const out = outDirOf(req)
+  return (req.inlineFiles ?? []).map(f => `${out}/${f.path.replace(/\//g, '_')}`)
 }
 
 function allInputFiles(req: SimRunRequest): string[] {
@@ -136,7 +163,7 @@ export const IcarusBackend: SimBackend = {
   id: 'icarus',
   label: 'Icarus Verilog',
   plan(req) {
-    const out = `${OUT_DIR}/simv.vvp`
+    const out = `${outDirOf(req)}/simv.vvp`
     const top = req.top ? ` -s ${shq(req.top)}` : ''
     return [
       {
@@ -160,9 +187,9 @@ export const VerilatorBackend: SimBackend = {
     // Windows/MSYS2 gcc 16.2 在 -Os 下有 codegen bug；-O2 同时适用于 Linux，保持行为一致。
     const build = [
       preamble(req, true),
-      `verilator --binary --timing -j 2 -CFLAGS -O2${top} -o simv_bin --Mdir ${OUT_DIR}/vobj ${allSources(req)}`,
+      `verilator --binary --timing -j 2 -CFLAGS -O2${top} -o simv_bin --Mdir ${outDirOf(req)}/vobj ${allSources(req)}`,
     ].join(' && ')
-    const run = `${preamble(req, false)} && ./${OUT_DIR}/vobj/${exe}`
+    const run = `${preamble(req, false)} && ./${outDirOf(req)}/vobj/${exe}`
     return [
       { title: 'verilator 构建', script: build },
       { title: `运行 ${exe}`, script: run },
@@ -177,7 +204,7 @@ export const QuestaBackend: SimBackend = {
   label: 'QuestaSim',
   plan(req) {
     if (!req.top) throw new Error('QuestaSim 后端必须指定顶层模块')
-    const worklib = `${OUT_DIR}/work`
+    const worklib = `${outDirOf(req)}/work`
     const srcs = allInputFiles(req)
     const verilogSrcs = srcs.filter(f => /\.(v|sv|svh)$/i.test(f))
     const vhdlSrcs = srcs.filter(f => /\.(vhd|vhdl|vho)$/i.test(f))

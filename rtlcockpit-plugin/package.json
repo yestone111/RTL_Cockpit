@@ -1,0 +1,55 @@
+{
+  "name": "rtlcockpit",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 插件：RTLCockpit —— 面向 RTL 工程师的可视化协同编程驾驶舱（源码编辑、模块框图、时钟域分析、仿真实跑、AI Vibe Coding）。模型始终复用 DSH 当前配置，不另配端点。",
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "cordis",
+    "plugin",
+    "rtl",
+    "verilog",
+    "vhdl",
+    "fpga"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "static",
+    "sample-rtl",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ],
+      "platform": "web"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "react": "^18.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  }
+}

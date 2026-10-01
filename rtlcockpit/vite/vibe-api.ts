@@ -72,7 +72,7 @@ function runHeadless(bin: string, task: string): Promise<{ ok: boolean; text: st
     child.stderr.on('data', d => { stderr += d.toString() })
     child.on('error', e => {
       clearTimeout(timer)
-      resolve({ ok: false, text: '', error: String(e?.message ?? e) })
+      resolve({ ok: false, text: '', error: errMsg(e) })
     })
     child.on('close', code => {
       clearTimeout(timer)
@@ -85,6 +85,11 @@ function runHeadless(bin: string, task: string): Promise<{ ok: boolean; text: st
   })
 }
 
+
+/** 统一的异常取文本：strict 下 catch 变量是 unknown，不能直接访问 .message */
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
 export function vibeApiPlugin(): Plugin {
   return {
     name: 'rtlcockpit-vibe-api',
@@ -98,11 +103,65 @@ export function vibeApiPlugin(): Plugin {
             const bin = await dshBin()
             const model = await readCurrentModel()
             res.setHeader('Content-Type', 'application/json; charset=utf-8')
+            // 与插件形态（plugin-host/entry.ts）保持同一份响应形状（红线 6：两形态 API 等价）。
+            // dev 形态拿不到宿主进程内的 agentDefaultModel —— 它自己就是被 spawn 的那个 profile，
+            // 所以按定义不存在“漂移”，只如实标注来源。
             res.end(JSON.stringify({
               available: !!bin,
               profile: PROFILE,
-              ...model,
+              provider: model.provider,
+              model: model.model,
+              source: 'settings',
+              message: model.provider || model.model
+                ? `DSH 当前模型：${[model.provider, model.model].filter(Boolean).join('/')}（来源：${PROFILE} profile 配置）`
+                : '未能读取模型配置',
+              drift: false,
+              chatProfile: PROFILE,
+              chatProvider: model.provider,
+              chatModel: model.model,
+              // dev 形态跑在 Vite 进程里，**没有**宿主 ctx → 进程内能力一律不可用。
+              // 形状与插件形态保持一致（红线 6），差异只用能力字段如实表达。
+              mode: 'headless',
+              capabilities: {
+                inProcessLlm: false,
+                agentDefaultModel: false,
+                tools: false,
+                plannedMode: 'headless',
+              },
+              config: { note: 'dev 形态无插件 Config；宿主策略项在 .dsh/profiles/*/cordis.patch.yml 里配' },
             }))
+            return
+          }
+
+          // 与插件形态同协议的流式端点（dev 无宿主 ctx.llm → 一律 headless，
+          // 能力字段如实标注；前端因此只有一套消费逻辑）
+          if (url.startsWith('/api/vibe/chat/stream') && req.method === 'POST') {
+            const body = await new Promise<string>((resolveBody, rejectBody) => {
+              let data = ''
+              req.on('data', c => { data += c })
+              req.on('end', () => resolveBody(data))
+              req.on('error', rejectBody)
+            })
+            let parsed: { task?: string } = {}
+            try { parsed = JSON.parse(body || '{}') as { task?: string } } catch { /* 非法 JSON 走下面的缺 task 分支 */ }
+            const task = (parsed.task ?? '').toString()
+            res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8')
+            res.setHeader('Cache-Control', 'no-store')
+            res.setHeader('X-RTLCockpit-Mode', 'headless')
+            const frame = (o: unknown): string => JSON.stringify(o) + '\n'
+            if (!task.trim()) {
+              res.end(frame({ type: 'error', message: '缺少 task', code: 'BAD_REQUEST' }) + frame({ type: 'done' }))
+              return
+            }
+            const bin = await dshBin()
+            if (!bin) {
+              res.end(frame({ type: 'error', message: '未找到 dsh 可执行文件（设置 DSH_BIN）', code: 'NO_DSH' }) + frame({ type: 'done' }))
+              return
+            }
+            const result = await runHeadless(bin, task)
+            if (result.ok && result.text) res.write(frame({ type: 'delta', text: result.text }))
+            else res.write(frame({ type: 'error', message: result.error ?? '模型调用失败' }))
+            res.end(frame({ type: 'done' }))
             return
           }
 
@@ -135,7 +194,7 @@ export function vibeApiPlugin(): Plugin {
           next()
         } catch (e) {
           res.statusCode = 500
-          res.end(JSON.stringify({ ok: false, error: String(e?.message ?? e) }))
+          res.end(JSON.stringify({ ok: false, error: errMsg(e) }))
         }
       })
     },

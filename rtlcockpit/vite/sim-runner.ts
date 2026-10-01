@@ -18,6 +18,7 @@ interface RunBody {
   msys2Root?: string
   questaHome?: string
   projectRoot?: string
+  outDir?: string
   inlineFiles?: { path: string; content: string }[]
 }
 
@@ -123,6 +124,12 @@ async function handleRun(req: IncomingMessage, res: ServerResponse, publicDir: s
   }
 
   const timeoutSec = Math.min(Math.max(body.timeoutSec ?? 60, 5), 600)
+  // 仿真输出目录：只接受宿主自己算出来的相对路径（cacheDir/sim）。
+  // 防御性校验：相对、无 ..、且解析后仍在工程根内 —— 否则回落默认目录。
+  const rawOut = (body.outDir ?? '').trim()
+  const outDir = rawOut && isSafeRelative(rawOut) && isInside(fsRoot, path.resolve(fsRoot, rawOut))
+    ? rawOut : undefined
+
   const simReq: SimRunRequest = {
     fsRoot,
     platform,
@@ -131,6 +138,7 @@ async function handleRun(req: IncomingMessage, res: ServerResponse, publicDir: s
     top: body.top,
     toolHome: body.backend === 'questa' ? body.questaHome : undefined,
     inlineFiles: body.inlineFiles,
+    outDir,
   }
   const steps = backend.plan(simReq)
   const results: StepResult[] = []

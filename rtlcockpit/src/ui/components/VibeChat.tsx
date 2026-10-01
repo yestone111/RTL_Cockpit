@@ -4,7 +4,9 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { CockpitConfig } from '../../core/config'
-import {
+import { estimateTokens, estimateTokensOfAll, formatTokens } from '../../core/tokens'
+import { applyContextBudget, sliceFileForContext, type IncludeFileMode } from '../../core/contextBudget'
+import { buildWireMessages, VIBE_SYSTEM_PROMPT, 
   newChatId,
   toSegments,
   OfflineChatProvider,
@@ -101,6 +103,9 @@ export default function VibeChat(p: Props) {
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [includeFile, setIncludeFile] = useState(p.cfg.autoIncludeFile)
+  /** 本轮上下文裁剪说明（P1a-3：裁剪必须可见，不能静默省钱） */
+  const [ctxNotices, setCtxNotices] = useState<string[]>([])
+  const [ctxBrief, setCtxBrief] = useState('')
   const scrollRef = useRef<HTMLDivElement>(null)
   const taRef = useRef<HTMLTextAreaElement>(null)
 
@@ -135,12 +140,43 @@ export default function VibeChat(p: Props) {
     const assistantMsg: ChatMessage = { id: assistantId, role: 'assistant', content: '', at: Date.now(), pending: true }
     setMessages(prev => [...prev.slice(-p.cfg.historyLimit), userMsg, assistantMsg])
 
-    const req = {
+    // ---- 上下文预算（P1a-3，设计稿 §6）----
+    // 档位：总开关关掉或档位为 off → 不带文件；否则按 cursor/full 切片，再按预算裁剪。
+    const vc = p.fullCfg.vibeChat
+    const mode: IncludeFileMode = (!includeFile || vc.includeFileMode === 'off') ? 'off' : vc.includeFileMode
+    const fileWindow = p.activeFile ? sliceFileForContext(p.fileContent, p.cursorLine, mode) : null
+    const budget = applyContextBudget({
+      systemTokens: estimateTokens(VIBE_SYSTEM_PROMPT),
       history,
+      userText: text,
+      file: fileWindow,
+      maxContextTokens: vc.maxContextTokens,
+      historyKeepRounds: vc.historyKeepRounds,
+    })
+    setCtxNotices(budget.notices)
+    const req = {
+      history: budget.history,
       message: text,
-      fileContext: includeFile && p.activeFile
-        ? { file: p.activeFile, content: p.fileContent, cursorLine: p.cursorLine }
+      fileContext: budget.file && p.activeFile
+        ? {
+          file: p.activeFile,
+          content: budget.file.text,
+          cursorLine: p.cursorLine,
+          truncated: budget.file.truncated,
+          lineRange: budget.file.lineRange,
+        }
         : undefined,
+    }
+
+    // 输入侧预估：按**真正发给模型的 wire 内容**估算（system + 全量历史 + 可选整文件）
+    if (p.fullCfg.enhancements.tokenStats.enabled) {
+      const inputTokens = estimateTokensOfAll(buildWireMessages(req).map(w => w.content))
+      updateMessage(userMsg.id, { tokens: { input: inputTokens, estimated: true } })
+      // 上下文简报：让"这一轮到底带了多少"一眼可见
+      const filePart = req.fileContext
+        ? `文件 ${req.fileContext.lineRange ? `第 ${req.fileContext.lineRange[0]}–${req.fileContext.lineRange[1]} 行` : '全部'}${req.fileContext.truncated ? '（已截断）' : ''}`
+        : '未带文件'
+      setCtxBrief(`${filePart} · 历史 ${req.history.length} 条 · 预估 ${formatTokens(inputTokens)} tokens`)
     }
 
     try {
@@ -148,13 +184,33 @@ export default function VibeChat(p: Props) {
         if (chunk.type === 'delta') {
           setMessages(prev => prev.map(m =>
             m.id === assistantId ? { ...m, content: m.content + chunk.text } : m))
+        } else if (chunk.type === 'usage') {
+          // 真实用量（含缓存命中）—— 覆盖此前的本地粗估
+          const u = chunk.usage
+          setMessages(prev => prev.map(m => m.id === assistantId
+            ? { ...m, tokens: { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, estimated: false } }
+            : m))
+        } else if (chunk.type === 'done') {
+          // replayState 必须存下来并在下一轮原样回传（见 P1 设计稿 §5.6）
+          if (chunk.meta) {
+            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, meta: chunk.meta } : m))
+          }
         } else if (chunk.type === 'error') {
           setMessages(prev => prev.map(m =>
             m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
         }
       }
     } finally {
-      updateMessage(assistantId, { pending: false })
+      setMessages(prev => prev.map(m => m.id === assistantId
+        ? {
+          ...m,
+          pending: false,
+          // 已有真实 usage 就不覆盖（真实值优先）
+          tokens: m.tokens && m.tokens.estimated === false
+            ? m.tokens
+            : { input: m.tokens?.input, output: estimateTokens(m.content), estimated: true },
+        }
+        : m))
       setSending(false)
     }
   }
@@ -188,6 +244,15 @@ export default function VibeChat(p: Props) {
         {provider.live ? (
           <span className="vibe-backend live" title="RTLCockpit 不单独配置模型，始终使用 DSH 当前模型">
             🟢 {provider.label}
+            {provider.mode === 'in-process' && (
+              <span className="vibe-mode" title="调用走宿主进程内 ctx.llm：无每轮冷启动，用量与缓存命中为实测值">进程内</span>
+            )}
+            {provider.mode === 'headless' && (
+              <span className="vibe-mode headless" title="回落到 spawn dsh --profile rtl：每轮有进程冷启动，用量不可测">headless</span>
+            )}
+            {provider.warning && (
+              <span className="vibe-warn" title={provider.warning}>⚠ 模型不一致</span>
+            )}
           </span>
         ) : (
           <button className="vibe-backend offline" onClick={reconnectManually} disabled={connecting}
@@ -211,12 +276,32 @@ export default function VibeChat(p: Props) {
                 和编程助手聊聊当前 RTL —— 例如让它解释模块、检查问题或生成修改建议。
                 <div className="vibe-context-note">
                   {p.activeFile ? `当前文件：${p.activeFile}` : '暂无打开文件'}
+                  {ctxBrief && <div className="vibe-ctx-brief">上轮上下文：{ctxBrief}</div>}
+                  {ctxNotices.length > 0 && (
+                    <div className="vibe-ctx-notice" title="上下文预算裁剪结果（P1：避免整文件 + 全量历史导致成本线性上涨）">
+                      ⚠ 已裁剪：{ctxNotices.join('；')}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
             {messages.map(m => (
               <div key={m.id} className={`vibe-msg ${m.role}`}>
                 <span className="vibe-role">{m.role === 'user' ? '我' : 'AI'}</span>
+                {p.fullCfg.enhancements.tokenStats.enabled && m.tokens && (
+                  <span className="vibe-tokens"
+                        title={m.tokens.estimated === false
+                          ? `模型返回的真实用量${m.tokens.cacheRead ? `；前缀缓存命中 ${m.tokens.cacheRead}/${m.tokens.input}（${Math.round((m.tokens.cacheRead / (m.tokens.input || 1)) * 100)}%）` : ''}`
+                          : '本地粗估（CJK≈1 token/字，其余≈1 token/4 字符）'}>
+                    {m.role === 'user'
+                      ? `↑${formatTokens(m.tokens.input ?? 0)}`
+                      : `↓${formatTokens(m.tokens.output ?? 0)}`}
+                    {m.tokens.estimated === false ? ' 实测' : ' 预估'}
+                    {m.tokens.estimated === false && m.tokens.cacheRead
+                      ? ` · 缓存 ${Math.round((m.tokens.cacheRead / (m.tokens.input || 1)) * 100)}%`
+                      : ''}
+                  </span>
+                )}
                 <div className="vibe-content">
                   {toSegments(m.content).map((seg, i) => seg.type === 'text'
                     ? <span key={i} className="vibe-text">{seg.text}{m.pending && i === 0 ? '▍' : ''}</span>

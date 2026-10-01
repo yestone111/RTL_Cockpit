@@ -68,7 +68,13 @@ export interface CockpitConfig {
    * 模型策略：不可在此配置 —— 统一使用 DSH 当前模型（独立 Web 形态为离线演示）。
    */
   vibeChat: {
-    autoIncludeFile: boolean              // 发送时自动附带当前文件完整内容
+    autoIncludeFile: boolean              // 总开关：发送时是否附带当前文件
+    /** 附带粒度：off（不带）/ cursor（光标附近 + 模块头，默认）/ full（整文件） */
+    includeFileMode: 'off' | 'cursor' | 'full'
+    /** 单轮上下文预算（本地粗估口径）；超限按 历史→文件区间→丢文件 的顺序裁剪 */
+    maxContextTokens: number
+    /** 至少保留最近几轮历史（超出才裁最旧的） */
+    historyKeepRounds: number
     defaultHeightRatio: number            // 对话区占左侧高度比例（0.2–0.8）
     historyLimit: number                  // 历史消息保留条数
   }
@@ -80,7 +86,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.5.2'
+export const CONFIG_VERSION = '1.6.1'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -104,7 +110,8 @@ export function defaultConfig(): CockpitConfig {
       sources: ['sim/top_dut.v', 'adder.v', 'reg.v', 'cdc_sync.v', 'fifo.v', 'alu.sv'],
       top: 'tb_smoke',
     },
-    enhancements: { speclens: { enabled: false }, tokenStats: { enabled: false } },
+    // 1.6.0 起 tokenStats 默认开启（评审 4.3：让用户对 AI 改码的上下文规模有感知）
+    enhancements: { speclens: { enabled: false }, tokenStats: { enabled: true } },
     diagram: {
       followHighlight: 'same-file', overviewInitial: 'top-only', nodeLimit: 400,
       groupSize: 20, clockDomainColor: true, clockTree: true, resetTree: true,
@@ -126,7 +133,15 @@ export function defaultConfig(): CockpitConfig {
       hoverPause: true, kaomojiLevel: 'mid',
     },
     progress: { confirmedTotalModules: null, showInstanceCount: true, dimensions: { code: true, sim: true, timing: true } },
-    vibeChat: { autoIncludeFile: true, defaultHeightRatio: 0.36, historyLimit: 200 },
+    vibeChat: {
+      autoIncludeFile: true,          // 总开关：是否附带当前文件
+      // 1.6.1（P1a-3）：附带粒度与上下文预算 —— 默认 cursor 档，
+      // 只带光标附近 + 模块头，避免"每轮整文件"导致成本线性上涨（评审 4.3）。
+      includeFileMode: 'cursor' as const,
+      maxContextTokens: 12000,
+      historyKeepRounds: 4,
+      defaultHeightRatio: 0.36, historyLimit: 200,
+    },
     paths: { projectRoot: 'sample-rtl/', cacheDir: '.rtlcockpit/cache', indexMode: 'incremental', logLevel: 'info' },
   }
 }
@@ -156,6 +171,17 @@ export function loadConfig(): CockpitConfig {
     if (lines !== merged.commentary.tickerLines) {
       merged.commentary = { ...merged.commentary, tickerLines: lines }
     }
+    // 1.6.0：tokenStats 默认值 false → true。
+    // 沿用既有口径：只迁移「仍是旧默认值」的存档；用户手改过（值为 true）不动。
+    // 注意：无法区分“显式关掉”与“沿用旧默认”，这是本迁移链固有的取舍；
+    // 被迁移的用户会看到用量标记，仍可在配置页关掉。
+    if (versionLt(stored, '1.6.0') && merged.enhancements.tokenStats.enabled === false) {
+      merged.enhancements = { ...merged.enhancements, tokenStats: { enabled: true } }
+    }
+    // 1.6.1（P1a-3）：上下文预算三件套是**新增字段**，靠上面的默认值合并即生效，
+    // 无需重写老存档。这里只保留一条显式说明，避免后来者误以为漏了迁移：
+    //   · includeFileMode 默认 'cursor'（原行为等价于 'full'）—— 用户可在配置页切回 'full'；
+    //   · maxContextTokens / historyKeepRounds 同样按默认值生效。
     return merged
   } catch {
     return defaultConfig()

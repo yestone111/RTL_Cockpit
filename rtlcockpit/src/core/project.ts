@@ -1,9 +1,11 @@
 // 工程索引 + 实例化树构建（含递归/循环截断）
 
-import type { InstanceNode, ModuleInfo } from './types'
+import type { GenerateFrame, InstanceNode, ModuleInfo } from './types'
 import { detectLanguage } from './types'
 import { parseVerilog } from './parser/verilog'
 import { parseVhdl } from './parser/vhdl'
+import { evalExpr } from './exprEval'
+import { bindParams, type BoundParams } from './params'
 
 export interface Project {
   /** moduleName → 定义列表（同名模块可能在多文件定义） */
@@ -65,6 +67,21 @@ export function buildProject(files: Record<string, string>): Project {
     nodesByFile.set(node.file, list)
   }
 
+  /**
+   * 求 generate 帧的有效循环组数：bound 表达式在**当前模块实例**的参数作用域求值。
+   * 帧对象必须按节点克隆——同一模块定义被多个实例复用时不能共享帧（否则串值）。
+   */
+  const resolveFrames = (
+    frames: GenerateFrame[] | undefined,
+    scope: BoundParams,
+  ): GenerateFrame[] | undefined => {
+    if (!frames || frames.length === 0) return undefined
+    return frames.map(f => f.bound === undefined ? f : {
+      ...f,
+      count: evalExpr(f.bound, scope),
+    })
+  }
+
   const buildNode = (
     instanceName: string,
     moduleName: string,
@@ -73,6 +90,7 @@ export function buildProject(files: Record<string, string>): Project {
     parentPath: string,
     ancestors: string[],
     portConnections: InstanceNode['portConnections'],
+    scope: BoundParams,
     parent?: InstanceNode,
     generatePath?: InstanceNode['generatePath'],
   ): InstanceNode => {
@@ -108,10 +126,13 @@ export function buildProject(files: Record<string, string>): Project {
     node.lineRange = def.lineRange
     const nextAncestors = [...ancestors, moduleName]
     for (const inst of def.instances) {
+      const childDef = lookup(inst.moduleName, def.file)
+      // 子模块参数在"父作用域 + 本实例 #() 覆盖"下绑定；黑盒无子定义时给空作用域
+      const childScope = childDef ? bindParams(childDef, inst, scope) : new Map<string, number>()
       node.children.push(
         buildNode(inst.instanceName, inst.moduleName, def.file, inst.lineRange,
-          pathId, nextAncestors, inst.portConnections, node,
-          inst.generatePath && inst.generatePath.length > 0 ? inst.generatePath : undefined)
+          pathId, nextAncestors, inst.portConnections, childScope, node,
+          resolveFrames(inst.generatePath, scope))
       )
     }
     return node
@@ -119,7 +140,10 @@ export function buildProject(files: Record<string, string>): Project {
 
   const roots: InstanceNode[] = []
   for (const top of tops) {
-    roots.push(buildNode(top.moduleName, top.moduleName, top.file, top.lineRange, '', [], [], undefined))
+    // 顶层：默认参数即实际值（无父、无覆盖）
+    const rootScope = bindParams(top, undefined, new Map<string, number>())
+    roots.push(buildNode(top.moduleName, top.moduleName, top.file, top.lineRange,
+      '', [], [], rootScope, undefined, undefined))
   }
 
   return { moduleIndex, roots, allModules, nodeByPath, nodesByFile, parentOf }
