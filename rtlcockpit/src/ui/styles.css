@@ -103,15 +103,69 @@ body {
 .explorer-splitter { flex: 0 0 5px; }
 
 .editor-side { min-width: 0; display: flex; flex-direction: column; }
-.editor-panel { display: flex; flex-direction: column; height: 100%; }
+.editor-panel { display: flex; flex-direction: column; height: 100%; position: relative; }
 .file-tabs {
   display: flex; overflow-x: auto; background: #e8e8ee; border-bottom: 1px solid #d0d0d8; flex: 0 0 auto;
 }
-.file-tab {
-  border: none; background: none; padding: 6px 12px; cursor: pointer; font-size: 12px;
-  color: #6a6a76; border-bottom: 2px solid transparent; white-space: nowrap;
+/* 保存按钮/状态钉在右侧：页签区滚动，操作区不动（2026-10-01 显式保存） */
+.file-tabs-row {
+  display: flex; align-items: stretch; background: #e8e8ee;
+  border-bottom: 1px solid #d0d0d8; flex: 0 0 auto; min-width: 0;
 }
-.file-tab.active { color: #2c2c34; border-bottom-color: #4f8ef7; background: #fff; }
+.file-tabs-row > .file-tabs { flex: 1 1 auto; min-width: 0; border-bottom: none; background: none; }
+.file-tabs-actions {
+  display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  padding: 0 8px; border-left: 1px solid #d8d8e0; background: #e8e8ee;
+}
+.save-status { font-size: 10.5px; white-space: nowrap; color: #8a8a96; }
+.save-status.dirty { color: #a05a00; }
+.save-status.saving { color: #4f8ef7; }
+.save-status.ok { color: #1f7a45; }
+.save-status.err { color: #c0392b; max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
+.save-status.ro { color: #8a8a96; }
+.save-btn { flex: 0 0 auto; white-space: nowrap; }
+.dirty-dot { color: #e6a23c; font-size: 9px; margin-left: 3px; vertical-align: super; }
+.file-tab-wrap.active .dirty-dot { color: #d98a13; }
+.file-tab {
+  border: none; background: none; padding: 6px 2px 6px 12px; cursor: pointer; font-size: 12px;
+  color: #6a6a76; white-space: nowrap;
+}
+/* 页签 + 关闭按钮（2026-10-01：页签可关，且当前页签自动滚入视野） */
+.file-tab-wrap {
+  display: inline-flex; align-items: center; flex: 0 0 auto;
+  border-bottom: 2px solid transparent;
+}
+.file-tab-wrap.active { border-bottom-color: #4f8ef7; background: #fff; }
+.file-tab-wrap.active .file-tab { color: #2c2c34; }
+.file-tab-close {
+  border: none; background: none; cursor: pointer; padding: 6px 8px 6px 3px;
+  font-size: 10px; line-height: 1; color: #a8a8b4;
+}
+.file-tab-close:hover { color: #c0392b; }
+.file-tabs-empty { font-size: 11.5px; color: #9a9aa6; padding: 6px 12px; white-space: nowrap; }
+/* 「🕘 最近」下拉 */
+.recent-menu { position: relative; flex: 0 0 auto; }
+.recent-list {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 40;
+  min-width: 220px; max-width: 460px; max-height: 320px; overflow: auto;
+  background: #fff; border: 1px solid #d8d8e0; border-radius: 6px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.16); padding: 4px;
+}
+.recent-item {
+  display: flex; align-items: center; gap: 4px; width: 100%; text-align: left;
+  border: none; background: none; cursor: pointer; border-radius: 4px;
+  padding: 4px 8px; font-size: 11.5px; color: #3a3a44;
+}
+.recent-item:hover { background: #f1f6ff; color: #4f8ef7; }
+.recent-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-empty { font-size: 11.5px; color: #9a9aa6; padding: 6px 8px; }
+/* 没打开任何页签时的占位 */
+.editor-empty {
+  position: absolute; inset: 27px 0 0 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 6px; background: #fafafc;
+}
+.editor-empty-title { font-size: 13px; color: #50505c; font-weight: 600; }
+.editor-empty-hint { font-size: 11.5px; color: #9a9aa6; }
 .editor-host { flex: 1; min-height: 0; }
 .editor-wrap { display: flex; flex-direction: column; min-height: 0; }
 .splitter { width: 5px; cursor: col-resize; background: #d0d0d8; flex: 0 0 5px; }
@@ -337,6 +391,25 @@ body {
 }
 .open-folder-btn:hover { border-color: #4f8ef7; color: #4f8ef7; background: #f5f9ff; }
 .explorer-live { font-size: 10px; flex: 0 0 auto; }
+.explorer-include {
+  font-size: 10.5px; color: #3f6ea8; background: #f4f8ff;
+  border-top: 1px solid #e2ecfb; border-bottom: 1px solid #e2ecfb;
+  padding: 2px 8px; display: flex; gap: 6px; align-items: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.explorer-include b { color: #1f4e8c; }
+.explorer-include-miss { color: #a05a00; }
+.explorer-include-files {
+  max-height: 132px; overflow-y: auto; border-bottom: 1px solid #e8e8ee; background: #fbfcff;
+}
+.explorer-include-file {
+  display: flex; align-items: center; gap: 4px; width: 100%;
+  border: 0; background: none; text-align: left; cursor: pointer;
+  font-size: 11px; color: #3f6ea8; padding: 1px 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.explorer-include-file:hover { background: #eef4ff; }
+.explorer-include-file.active { background: #e2ecfb; color: #1f4e8c; }
 .explorer-toolbar {
   flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
   padding: 2px 10px 5px; font-size: 11px; color: #6a6a76;
@@ -414,6 +487,54 @@ body {
   background: #f4f6fa; max-width: calc(100% - 40px);
 }
 .vibe-msg.user .vibe-content { background: #eef7f1; }
+
+/* 等待/生成中的可见指示（2026-10-01）：
+   以前助手气泡在"还没吐字"时是空的，用户分不清模型死了还是在回复。
+   三点脉冲 + 计时器；尊重 prefers-reduced-motion。 */
+/* 「默认针对当前文件」常驻提示（2026-10-01，R13）：让默认上下文看得见 */
+.vibe-scope-wrap { padding: 4px 10px 0; }
+.vibe-scope {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 11px; color: #4a5262;
+  background: #f1f6ff; border: 1px solid #d9e6fb; border-radius: 4px;
+  padding: 3px 8px;
+}
+.vibe-scope.off { background: #f6f6f8; border-color: #e6e6ec; color: #8a8a96; }
+.vibe-scope b { color: #1f3d75; font-family: ui-monospace, Menlo, monospace; }
+.vibe-scope-search {
+  margin-top: 3px; font-size: 10.5px; color: #3f6ea8;
+  background: #f4f8ff; border: 1px dashed #cfdffa; border-radius: 4px;
+  padding: 2px 8px;
+}
+.vibe-scope-hint { margin-left: auto; color: #8a93a3; font-size: 10.5px; }
+
+.vibe-thinking {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: #6a7280; padding: 2px 0;
+}
+.vibe-dots { display: inline-flex; gap: 3px; }
+.vibe-dots i {
+  width: 5px; height: 5px; border-radius: 50%; background: #4f8ef7;
+  display: inline-block; opacity: .3;
+  animation: vibe-dot 1.2s infinite ease-in-out;
+}
+.vibe-dots i:nth-child(2) { animation-delay: .16s; }
+.vibe-dots i:nth-child(3) { animation-delay: .32s; }
+@keyframes vibe-dot {
+  0%, 80%, 100% { opacity: .25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+.vibe-thinking-text { color: #50505c; }
+.vibe-thinking-sec { font-family: ui-monospace, Menlo, monospace; color: #4f8ef7; }
+.vibe-thinking-slow { color: #a05a00; }
+.vibe-pending-badge {
+  font-size: 10.5px; color: #4f8ef7; background: #eaf2fe;
+  border: 1px solid #d3e4fd; border-radius: 3px; padding: 0 5px;
+  font-family: ui-monospace, Menlo, monospace;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vibe-dots i { animation: none; opacity: .6; }
+}
 .vibe-text { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.55; }
 .vibe-codeblock {
   border: 1px solid #3a3a44; border-radius: 6px; margin: 6px 0; overflow: hidden;
@@ -510,19 +631,9 @@ body {
 .detail-score { color: #6a6a76; font-size: 11.5px; }
 .detail-factors { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: #6a6a76; }
 .detail-todo { color: #c0392b; }
-.detail-logic-entry { margin-bottom: 3px; }
-.detail-logic-head {
-  display: flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer;
-  padding: 2px 4px; border-radius: 4px;
-}
-.detail-logic-head:hover { background: #f0f0f4; }
+/* `.detail-line-no` 仍被信号摘选头与 generate 行使用，保留 */
 .detail-line-no { color: #4f8ef7; font-family: monospace; font-size: 10.5px; flex: 0 0 auto; }
-.detail-logic-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #50505c; }
-.detail-logic-code {
-  margin: 2px 0 4px 20px; padding: 6px 8px; background: #f6f6fa;
-  border: 1px solid #e8e8ee; border-radius: 4px; font-size: 11px;
-  max-height: 220px; overflow: auto; line-height: 1.5;
-}
+/* 原 `.detail-logic-entry/-head/-summary/-code` 随「内部逻辑」区块一起移除（2026-10-01） */
 
 /* ---------- 信号清单 ---------- */
 .signal-filter-input {
@@ -559,26 +670,31 @@ body {
 
 /* ---------- 信号双窗（左：相关语句／右：信号流向） ----------
    布局：**始终左右并排**（2026-09-29 按用户要求，取消窄屏上下堆叠），
-   宽度按「右窗优先」分配，全尺寸一条规则、无断点跳变：
-     · 右窗的流向图是 SVG，会随宽度**等比缩放**（容器越窄文字越小越糊），故给 62%、上限 780px；
-     · 左窗是固定字号的代码，窄了只是多横向滚动（底部常驻横条就是干这个的），
-       所以用 flex:1 吃掉剩余宽度，并保留 170px 下限。
-   两个窗口等高，视觉上成对（96vh 兜底）。 */
+   全尺寸一条规则、无断点跳变。2026-10-01 修正两处：
+     ① `.signal-duo` 原先是"只有 max-width 的 flex item"，宽度按内容收缩，
+        实测 1440 视口下整对窗口只有 624px（左窗仅 223px）——现在显式给宽度，
+        让它真正铺开占满视口（上限 1780px）；
+     ② 左右配比由「右窗优先 62%/780px」改为「左窗优先」：左窗用 flex:1 吃掉
+        剩余宽度，右窗退到 44%、上限 640px。
+   右窗上限 640px 的由来：流向图 SVG 的固有宽度 = 3×170 + 2×46 + 2×6 = 614px，
+   减去 `.signal-flow-body` 左右各 12px 内边距后 640px 容器 ≈ 1:1 渲染，
+   不再像原来那样被压到 0.59 缩放（那正是"字小又糊"的来源）。 */
 .signal-duo {
   display: flex; flex-direction: row; align-items: stretch; gap: 14px;
-  max-width: 98vw; max-height: 96vh;
+  width: min(1780px, 97vw);
+  max-width: 97vw; max-height: 96vh;
 }
 .signal-duo > .signal-popup {
   width: auto; max-height: none;
   height: min(1800px, 96vh);
 }
 .signal-duo > .signal-popup-code {
-  flex: 1 1 0; min-width: 170px; max-width: 1650px;
+  flex: 1 1 0; min-width: min(300px, 34vw);
 }
 .signal-duo > .signal-popup-flow {
-  flex: 0 1 auto; width: min(62%, 780px);
-  /* 下限跟随视口（48vw），极窄屏也不会把弹窗撑出视野 */
-  min-width: min(340px, 48vw); max-width: 780px;
+  flex: 0 1 auto; width: min(44%, 640px);
+  /* 下限跟随视口（40vw），极窄屏也不会把弹窗撑出视野 */
+  min-width: min(280px, 40vw); max-width: 640px;
 }
 
 /* 弹窗内编辑：草稿标记、保存提示、可编辑文本域 */
@@ -648,6 +764,24 @@ body {
 .fl-center-name { font-size: 12.5px; font-weight: 700; fill: #1f3d75; font-family: ui-monospace, Menlo, monospace; }
 .fl-center-sub { font-size: 9px; fill: #5b7bb0; }
 .fl-arrow { fill: none; stroke: #b9c4d6; stroke-width: 1.3; }
+
+/* ---------- 可点击的流向节点（切到该信号） ----------
+   放在所有 .fl-node.* 配色规则**之后**：hover/focus 规则的权重与配色规则相同（0,2,1），
+   靠源码顺序取胜，挪到前面会被配色盖掉。
+   可点提示用蓝色描边 + 手型光标；不可点的节点保持默认光标（点了没反应比看起来能点更糟）。 */
+.fl-node-pick { cursor: pointer; }
+.fl-node-pick rect { transition: stroke .12s ease, fill .12s ease; }
+.fl-node-pick:hover rect,
+.fl-node-pick:focus-visible rect { stroke: #4f8ef7; stroke-width: 1.8; fill: #f2f7ff; }
+.fl-node-pick:hover .fl-label,
+.fl-node-pick:focus-visible .fl-label { fill: #1f3d75; }
+.fl-node-pick:focus { outline: none; }
+/* 常驻的"可跳转"箭头（Hover 变色只是加强，不是唯一提示） */
+.fl-pick-mark { fill: none; stroke: #4f8ef7; stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; opacity: .75; }
+.fl-node-pick:hover .fl-pick-mark,
+.fl-node-pick:focus-visible .fl-pick-mark { opacity: 1; stroke-width: 1.6; }
+.fl-pick-hint { color: #4f8ef7; }
+.fl-pick-mark-txt { color: #4f8ef7; font-size: 11px; flex: 0 0 auto; }
 .fl-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 10.5px; color: #6a7280; }
 .fl-legend span { display: inline-flex; align-items: center; gap: 4px; }
 .fl-dot {
@@ -666,6 +800,11 @@ body {
   display: flex; align-items: baseline; gap: 7px;
   font-size: 11px; padding: 2px 0; min-width: 0;
 }
+/* 明细行与圆角矩形等价：能切的信号整行可点 */
+.fl-list-row-pick { cursor: pointer; border-radius: 4px; padding-left: 4px; padding-right: 4px; margin-left: -4px; margin-right: -4px; }
+.fl-list-row-pick:hover { background: #f1f6ff; }
+.fl-list-row-pick:hover .fl-list-label { color: #4f8ef7; }
+.fl-list-row-pick:focus-visible { outline: 1px solid #4f8ef7; outline-offset: 1px; }
 .fl-list-label { font-family: ui-monospace, Menlo, monospace; color: #2c3444; flex: 0 0 auto; }
 .fl-list-detail { color: #7a7a88; font-size: 10.5px; flex: 1 1 auto; min-width: 0;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

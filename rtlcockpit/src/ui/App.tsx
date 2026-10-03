@@ -1,6 +1,7 @@
 // RTLCockpit 主组件（v1.4 布局六区 + 全部状态编排）
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { loadIncludeClosure } from '../core/includeResolver'
 import { createWorkspace } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
 import { computeDomains } from '../core/clock'
@@ -17,6 +18,7 @@ import { loadConfig, saveConfig, loadUiState, saveUiState } from '../core/config
 import type { CockpitConfig, UiState } from '../core/config'
 import CommentaryTicker from './components/CommentaryTicker'
 import EditorPanel from './components/EditorPanel'
+import type { SaveStatus } from './components/EditorPanel'
 import DiagramPanel from './components/DiagramPanel'
 import type { DiagramView } from './components/DiagramPanel'
 import ProgressBar from './components/ProgressBar'
@@ -58,6 +60,23 @@ export default function App() {
 
   const [activeFile, setActiveFile] = useState<string>('')
   const [cursor, setCursor] = useState<{ file: string; line: number } | null>(null)
+  // 保存（2026-10-01）：编辑器改动先进缓冲区并标记脏，由「💾 保存」/Ctrl+S 显式写盘
+  const [dirtyFiles, setDirtyFiles] = useState<Set<string>>(() => new Set())
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>({ kind: 'idle' })
+  // 编辑器的**页签 = 真正打开过的文件**（2026-10-01）。
+  // 以前页签直接列 `Object.keys(files)`，也就是"工程里已加载的全部文件"——
+  // 真实工程 66 个文件会全部变成页签，用户找不到刚点开的那一个。
+  // 现在 `files` 只作为内容缓存（框图/分析仍依赖它），页签单独维护 + 可关闭 + 最近打开列表。
+  const [openTabs, setOpenTabs] = useState<string[]>([])
+  const [recentFiles, setRecentFiles] = useState<string[]>([])
+  // 保存回调要读"最新"的缓冲区与当前页签：不能依赖可能过期的闭包
+  const filesRef = useRef(files)
+  filesRef.current = files
+  const activeFileRef = useRef(activeFile)
+  activeFileRef.current = activeFile
+  const openTabsRef = useRef(openTabs)
+  openTabsRef.current = openTabs
+
   // 框图视图：框架结构 / 信号流向 / 时钟树 / 复位树（原“跟随”模式已取消）
   const [diagramView, setDiagramView] = useState<DiagramView>('structure')
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(ui.expandedNodes))
@@ -90,6 +109,10 @@ export default function App() {
   const ws = useMemo(() => createWorkspace(projectRoot), [projectRoot])
 
   const [treePaths, setTreePaths] = useState<{ paths: string[]; live: boolean }>({ paths: [], live: false })
+  /** `include 跟随结果（2026-10-01）：让"某个 include 没载入"这件事看得见，而不是静默黑盒 */
+  const [includeReport, setIncludeReport] = useState<{
+    loaded: string[]; unresolved: { from: string; target: string }[]
+  }>({ loaded: [], unresolved: [] })
 
   // 模块详情目标（点击节点 ℹ）与“内部”视图目标
   const [detailTarget, setDetailTarget] = useState<CurrentModuleRef | null>(null)
@@ -106,8 +129,32 @@ export default function App() {
         if (cancelled) return
         const map: Record<string, string> = {}
         for (const [f, content] of entries) map[f] = content
-        setFiles(map)
-        setActiveFile(list[0] ?? '')
+        // `include 跟随（2026-10-01）：真实工程的 `include 常指向工程根**之外**
+        //（如 rtl_prj/include/*.svh），只扫根目录会让这些文件从不进 files →
+        // 里面定义的模块成黑盒、信号流向解析不出端口方向。这里把能读到的都读进来。
+        let merged = map
+        let report: { loaded: string[]; unresolved: { from: string; target: string }[] } =
+          { loaded: [], unresolved: [] }
+        if (ws.readAbsolute && ws.browseAbsolute) {
+          const closure = await loadIncludeClosure({
+            files: map,
+            root: projectRoot.startsWith('/') ? projectRoot : '',
+            // 先列目录确认存在再读：不做"试读不存在的路径"，否则控制台会刷 400
+            fs: { list: dir => ws.browseAbsolute!(dir), read: abs => ws.readAbsolute!(abs) },
+            knownRootPaths: list,
+          })
+          const loaded = Object.keys(closure.added)
+          if (loaded.length > 0) merged = { ...map, ...closure.added }
+          report = { loaded, unresolved: closure.unresolved }
+        }
+        if (cancelled) return
+        setFiles(merged)
+        setIncludeReport(report)
+        // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）
+        const first = list[0] ?? ''
+        setOpenTabs(first ? [first] : [])
+        setRecentFiles(first ? [first] : [])
+        setActiveFile(first)
       })
       .catch(e => { if (!cancelled) setLoadError(String(e)) })
     return () => { cancelled = true }
@@ -273,10 +320,72 @@ export default function App() {
   const onEdit = useCallback((f: string, content: string) => {
     clockRef.current.activity()
     setFiles(prev => ({ ...prev, [f]: content }))
-    // 真实工程：编辑内容写回磁盘（示例工程只读，仅存内存）
-    if (ws.writable && ws.writeFile) {
-      ws.writeFile(f, content).catch(e => setLoadError(String(e)))
+    // 2026-10-01：不再每次按键就写盘（无提示、无顺序保证，失败还会把整个应用换成启动失败页）。
+    // 现在只标记"有未保存改动"，由「💾 保存」/Ctrl+S 显式写回。
+    setDirtyFiles(prev => prev.has(f) ? prev : new Set(prev).add(f))
+    setSaveStatus(s => (s.kind === 'saving' ? s : { kind: 'idle' }))
+  }, [])
+
+  /** 把某个文件的当前内容写回磁盘；失败时抛错（调用方决定怎么提示），同时更新保存状态 */
+  const writeFileToDisk = useCallback(async (f: string, content: string): Promise<void> => {
+    if (!ws.writable || !ws.writeFile) {
+      const msg = '内置示例工程只读，改动不会写盘（点「📂 打开」载入自己的工程）'
+      setSaveStatus({ kind: 'err', msg })
+      throw new Error(msg)
     }
+    setSaveStatus({ kind: 'saving' })
+    try {
+      await ws.writeFile(f, content)
+    } catch (e) {
+      // 关键：写盘失败**不能**走 setLoadError —— 那会把整个应用替换成启动失败页，
+      // 用户看到的现象就是"编辑了保存不了"。这里只在保存按钮旁给出可重试的原因。
+      const msg = e instanceof Error ? e.message : String(e)
+      setSaveStatus({ kind: 'err', msg })
+      throw new Error(msg)
+    }
+    // 只在这个文件"写下去的内容"仍是当前缓冲区时才清脏：
+    // 写盘期间用户又敲了字，就仍然是脏的（否则会谎报已保存）
+    setDirtyFiles(prev => {
+      if (filesRef.current[f] !== content) return prev
+      const n = new Set(prev); n.delete(f); return n
+    })
+    setSaveStatus({ kind: 'ok', msg: `已保存 ${f}` })
+  }, [ws])
+
+  /** 保存当前打开的文件（按钮 / Ctrl+S） */
+  const saveActive = useCallback(() => {
+    const f = activeFileRef.current
+    if (!f) return
+    // 失败原因已经进了 saveStatus，这里不再重复弹窗
+    void writeFileToDisk(f, filesRef.current[f] ?? '').catch(() => {})
+  }, [writeFileToDisk])
+
+  // Ctrl/Cmd+S 全局保存：焦点在 Monaco 里时由编辑器命令处理（EditorPanel 内），
+  // 焦点在别处时落到这里；两处都要 preventDefault，否则浏览器会弹"保存网页"对话框。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        saveActive()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [saveActive])
+
+  // 有未保存改动时离开页面给浏览器级提醒（显式保存下这是最后一道防线）。
+  // 只读工程不提醒：那里根本存不了，弹了也没用。
+  useEffect(() => {
+    if (dirtyFiles.size === 0 || !ws.writable) return
+    const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = '' }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirtyFiles.size, ws.writable])
+
+  // 换工程（ws 变化）→ 旧的"未保存"状态对新工程没有意义，清掉
+  useEffect(() => {
+    setDirtyFiles(new Set())
+    setSaveStatus({ kind: 'idle' })
   }, [ws])
 
   const onToggleExpand = useCallback((pathId: string) => {
@@ -313,9 +422,14 @@ export default function App() {
   }, [pushCommentary])
 
   // 文件树：点击文件 → 打开到编辑器；未加载的文件按需读入
-  const onOpenTreeFile = useCallback((path: string) => {
+  // 2026-10-01：所有"打开某个文件"的入口都走 openFile —— 它同时负责开页签、记最近、按需读内容
+  const openFile = useCallback((path: string) => {
+    if (!path) return
     clockRef.current.activity()
+    setOpenTabs(prev => prev.includes(path) ? prev : [...prev, path])
+    setRecentFiles(prev => [path, ...prev.filter(x => x !== path)].slice(0, 15))
     setActiveFile(path)
+    // 按需读入（真实工程在载入时已全量读过；这里兜住"树里点开尚未加载的文件"）
     setFiles(prev => {
       if (path in prev) return prev
       ws.readFile(path)
@@ -324,6 +438,17 @@ export default function App() {
       return { ...prev, [path]: '' }
     })
   }, [ws])
+
+  /** 关闭页签：只从页签列表移除（内容与"未保存"标记都保留，重新打开可继续保存） */
+  const closeTab = useCallback((f: string) => {
+    const tabs = openTabsRef.current
+    const i = tabs.indexOf(f)
+    if (i < 0) return
+    const next = tabs.filter(x => x !== f)
+    setOpenTabs(next)
+    // 关掉的是当前页签 → 激活右邻居，没有就左邻居
+    if (activeFileRef.current === f) setActiveFile(next[Math.min(i, next.length - 1)] ?? '')
+  }, [])
 
   // Vibe Coding：AI 代码块写回当前编辑器文件（替换 / 追加）
   // AI 代码块按钮：不直接落盘，而是产生待审修改，代码区立即显示红绿 diff
@@ -468,8 +593,9 @@ export default function App() {
               live={treePaths.live}
               projectRoot={projectRoot}
               activeFile={activeFile}
-              onOpenFile={onOpenTreeFile}
+              onOpenFile={openFile}
               onOpenFolderPicker={() => setShowPicker(true)}
+              includeReport={includeReport}
             />
           </div>
         )}
@@ -489,16 +615,25 @@ export default function App() {
                   onReject={onRejectChange}
                 />
               )
-              : activeFile && (
+              : (
+                // 即使一个页签都没打开也保留 EditorPanel：页签栏右侧的「🕘 最近」
+                // 正是"全部关掉后想找回刚看过的代码"时最顺手的入口，不能跟着一起消失。
                 <EditorPanel
                   key={editorKey}
-                  files={Object.keys(files)}
+                  files={openTabs}
                   activeFile={activeFile}
-                  content={files[activeFile] ?? ''}
-                  onSelectFile={setActiveFile}
+                  content={activeFile ? (files[activeFile] ?? '') : ''}
+                  onSelectFile={openFile}
                   onChange={onEdit}
                   onCursor={onCursor}
                   reveal={reveal}
+                  dirtyFiles={dirtyFiles}
+                  writable={ws.writable}
+                  onSave={saveActive}
+                  saveStatus={saveStatus}
+                  onCloseFile={closeTab}
+                  recentFiles={recentFiles}
+                  hiddenDirty={[...dirtyFiles].filter(f => !openTabs.includes(f)).length}
                 />
               )}
           </div>
@@ -513,6 +648,7 @@ export default function App() {
               projectRoot={cfg.paths.projectRoot}
               activeFile={activeFile}
               fileContent={files[activeFile] ?? ''}
+              projectFiles={files}
               cursorLine={cursor?.file === activeFile ? cursor.line : undefined}
               collapsed={ui.vibeCollapsed}
               onToggleCollapsed={() => setUi(prev => ({ ...prev, vibeCollapsed: !prev.vibeCollapsed }))}
@@ -598,7 +734,6 @@ export default function App() {
             return (
               <ModuleDetailPanel
                 target={detailTarget}
-                analysis={insight.analysis}
                 complexity={insight.complexity}
                 description={insight.description}
                 signalIndex={insight.signalIndex}
@@ -607,7 +742,12 @@ export default function App() {
                 source={insight.src}
                 lookupModule={lookupModule}
                 editable={ws.writable}
-                onSaveSource={(next) => onEdit(insight.mod.file, next)}
+                onSaveSource={async (next) => {
+                  // 弹窗里的「保存」是显式动作：立即写盘并等结果（失败要如实告诉用户，
+                  // 不能像以前那样同步返回、然后自己宣告"已保存 N 处"）
+                  onEdit(insight.mod.file, next)
+                  await writeFileToDisk(insight.mod.file, next)
+                }}
                 onClose={() => setDetailTarget(null)}
                 onViewInOverview={onViewInOverview}
               />

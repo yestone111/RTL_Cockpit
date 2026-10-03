@@ -14,6 +14,10 @@ import { buildWireMessages, VIBE_SYSTEM_PROMPT,
   type ChatProvider,
 } from '../../core/chat'
 import { selectChatProvider } from '../chatProvider'
+import {
+  buildProjectSearchContext, extractSearchTerms, searchProject,
+  type ProjectSearchResult,
+} from '../../core/projectSearch'
 import StatusBar from './StatusBar'
 
 const QUICK_PROMPTS = [
@@ -29,6 +33,8 @@ interface Props {
   projectRoot: string
   activeFile: string
   fileContent: string
+  /** 整个工程的文件（相对路径 → 内容），全工程检索用 */
+  projectFiles: Record<string, string>
   cursorLine?: number
   collapsed: boolean
   onToggleCollapsed: () => void
@@ -102,6 +108,12 @@ export default function VibeChat(p: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(p.projectRoot))
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
+  /** 本轮已等待秒数（等待指示必须能看出"还在动"，否则用户分不清卡死还是在回复） */
+  const [elapsed, setElapsed] = useState(0)
+  /** 上一轮全工程检索的结果摘要（让"搜了整个工程"这件事看得见） */
+  const [lastSearch, setLastSearch] = useState<
+    { terms: string[]; total: number; files: number; truncated: boolean; dropped: boolean } | null
+  >(null)
   const [includeFile, setIncludeFile] = useState(p.cfg.autoIncludeFile)
   /** 本轮上下文裁剪说明（P1a-3：裁剪必须可见，不能静默省钱） */
   const [ctxNotices, setCtxNotices] = useState<string[]>([])
@@ -122,7 +134,15 @@ export default function VibeChat(p: Props) {
   useEffect(() => {
     const el = scrollRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [messages])
+  }, [messages, sending])
+
+  // 等待计时：sending 期间每 500ms 刷新一次，回合结束归零
+  useEffect(() => {
+    if (!sending) { setElapsed(0); return }
+    const t0 = Date.now()
+    const id = setInterval(() => setElapsed((Date.now() - t0) / 1000), 500)
+    return () => clearInterval(id)
+  }, [sending])
 
   const updateMessage = (id: string, patch: Partial<ChatMessage>) => {
     setMessages(prev => prev.map(m => m.id === id ? { ...m, ...patch } : m))
@@ -145,18 +165,36 @@ export default function VibeChat(p: Props) {
     const vc = p.fullCfg.vibeChat
     const mode: IncludeFileMode = (!includeFile || vc.includeFileMode === 'off') ? 'off' : vc.includeFileMode
     const fileWindow = p.activeFile ? sliceFileForContext(p.fileContent, p.cursorLine, mode) : null
+    // 全工程检索（2026-10-01）：提问里若出现**当前文件没有的标识符**，或点名了工程内的文件，
+    // 就先把整个工程搜一遍，把命中位置附给模型 —— 这样"默认针对当前文件"与"需要时搜全工程"两件事同时成立。
+    const search = vc.projectSearch
+      ? buildProjectSearchContext(text, p.projectFiles, p.activeFile || undefined, p.fileContent)
+      : { text: '', result: { terms: [], mentionedFiles: [], hits: [], files: [], total: 0, truncated: false, text: '' } as ProjectSearchResult }
+
     const budget = applyContextBudget({
       systemTokens: estimateTokens(VIBE_SYSTEM_PROMPT),
       history,
       userText: text,
       file: fileWindow,
+      search: search.text,
       maxContextTokens: vc.maxContextTokens,
       historyKeepRounds: vc.historyKeepRounds,
     })
     setCtxNotices(budget.notices)
+    const sentSearch = !!budget.search
+    setLastSearch(search.result.terms.length > 0 || search.result.mentionedFiles.length > 0
+      ? {
+        terms: search.result.terms,
+        total: sentSearch ? search.result.total : 0,
+        files: sentSearch ? search.result.files.length : 0,
+        truncated: search.result.truncated,
+        dropped: !sentSearch,
+      }
+      : null)
     const req = {
       history: budget.history,
       message: text,
+      searchContext: budget.search,
       fileContext: budget.file && p.activeFile
         ? {
           file: p.activeFile,
@@ -176,7 +214,8 @@ export default function VibeChat(p: Props) {
       const filePart = req.fileContext
         ? `文件 ${req.fileContext.lineRange ? `第 ${req.fileContext.lineRange[0]}–${req.fileContext.lineRange[1]} 行` : '全部'}${req.fileContext.truncated ? '（已截断）' : ''}`
         : '未带文件'
-      setCtxBrief(`${filePart} · 历史 ${req.history.length} 条 · 预估 ${formatTokens(inputTokens)} tokens`)
+      const searchPart = budget.search ? ` · 工程检索 ${search.result.total} 处` : ''
+      setCtxBrief(`${filePart} · 历史 ${req.history.length} 条${searchPart} · 预估 ${formatTokens(inputTokens)} tokens`)
     }
 
     try {
@@ -200,20 +239,49 @@ export default function VibeChat(p: Props) {
             m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
         }
       }
-    } finally {
+    } catch (e) {
+      // 2026-10-01：provider.stream 抛异常以前会直接冒出去（未捕获）——
+      // 气泡永远空着、也没有任何提示，用户只能猜"是不是死了"。现在如实写进气泡。
+      const msg = e instanceof Error ? e.message : String(e)
       setMessages(prev => prev.map(m => m.id === assistantId
-        ? {
+        ? { ...m, content: m.content + `\n⚠️ 请求失败：${msg}` } : m))
+    } finally {
+      setMessages(prev => prev.map(m => {
+        if (m.id !== assistantId) return m
+        // 正常收尾但一个字都没有 → 也必须说清楚，别留一个空气泡
+        const empty = m.content.trim() === ''
+        return {
           ...m,
+          content: empty ? '（模型没有返回内容：可能是链路中断或本轮被取消）' : m.content,
           pending: false,
           // 已有真实 usage 就不覆盖（真实值优先）
           tokens: m.tokens && m.tokens.estimated === false
             ? m.tokens
             : { input: m.tokens?.input, output: estimateTokens(m.content), estimated: true },
         }
-        : m))
+      }))
       setSending(false)
     }
   }
+
+  /** 输入过程中预览：这一问会不会触发"全工程检索"（只看当前文件里没有的标识符） */
+  const previewTerms = useMemo(
+    () => (p.fullCfg.vibeChat.projectSearch ? extractSearchTerms(input, p.fileContent) : []),
+    [input, p.fileContent, p.fullCfg.vibeChat.projectSearch])
+
+  /**
+   * 本轮实际会附带什么（2026-10-01，R13）。
+   * 与 send() 里用的是**同一个** `sliceFileForContext`，所以这条提示不会撒谎。
+   * 目的：让"默认就是针对当前文件提问"这件事**看得见**，用户不必在问题里再报文件名。
+   */
+  const attach = useMemo(() => {
+    const vc = p.fullCfg.vibeChat
+    const mode: IncludeFileMode = (!includeFile || vc.includeFileMode === 'off') ? 'off' : vc.includeFileMode
+    if (mode === 'off') return { on: false as const, noFile: false }
+    const win = sliceFileForContext(p.fileContent, p.cursorLine, mode)
+    if (!win) return { on: false as const, noFile: !p.activeFile }
+    return { on: true as const, noFile: false, range: win.lineRange, truncated: win.truncated }
+  }, [includeFile, p.fullCfg.vibeChat, p.activeFile, p.fileContent, p.cursorLine])
 
   const clearHistory = () => {
     if (confirm('确定清空当前工程的 Vibe Coding 对话历史？')) {
@@ -261,7 +329,7 @@ export default function VibeChat(p: Props) {
           </button>
         )}
         <span className="spacer" />
-        <label className="vibe-toggle" title="发送时附带当前文件完整内容">
+        <label className="vibe-toggle" title="默认开启：发送时附带当前文件（按上下文预算裁剪；关闭后本轮不带文件）">
           <input type="checkbox" checked={includeFile} onChange={e => setIncludeFile(e.target.checked)} />
           附带当前文件
         </label>
@@ -288,6 +356,12 @@ export default function VibeChat(p: Props) {
             {messages.map(m => (
               <div key={m.id} className={`vibe-msg ${m.role}`}>
                 <span className="vibe-role">{m.role === 'user' ? '我' : 'AI'}</span>
+                {/* 等待/生成中：必须**常驻可见且会动**，否则用户分不清"卡死"与"正在回复" */}
+                {m.role === 'assistant' && m.pending && (
+                  <span className="vibe-pending-badge" title="模型正在生成这一轮回复">
+                    {m.content ? '生成中' : '等待模型'} {elapsed.toFixed(1)}s
+                  </span>
+                )}
                 {p.fullCfg.enhancements.tokenStats.enabled && m.tokens && (
                   <span className="vibe-tokens"
                         title={m.tokens.estimated === false
@@ -303,6 +377,21 @@ export default function VibeChat(p: Props) {
                   </span>
                 )}
                 <div className="vibe-content">
+                  {/* 还没有任何正文时的等待指示：三点脉冲 + 计时 + 一句状态。
+                      以前这里是**空气泡**——用户完全看不出模型是死了还是在回复。 */}
+                  {m.role === 'assistant' && m.pending && m.content === '' && (
+                    <div className="vibe-thinking" role="status" aria-live="polite"
+                         title="已发出请求，正在等模型返回第一个字">
+                      <span className="vibe-dots" aria-hidden="true"><i /><i /><i /></span>
+                      <span className="vibe-thinking-text">正在等待模型回复…</span>
+                      <span className="vibe-thinking-sec">{elapsed.toFixed(1)}s</span>
+                      {elapsed >= 15 && (
+                        <span className="vibe-thinking-slow" title="等待超过 15 秒：模型可能较慢，或链路卡住">
+                          （较久，仍在等待）
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {toSegments(m.content).map((seg, i) => seg.type === 'text'
                     ? <span key={i} className="vibe-text">{seg.text}{m.pending && i === 0 ? '▍' : ''}</span>
                     : (
@@ -339,12 +428,48 @@ export default function VibeChat(p: Props) {
             ))}
           </div>
 
+          <div className="vibe-scope-wrap">
+            <div className={`vibe-scope ${attach.on ? 'on' : 'off'}`}
+                 title="这一行就是本轮会发给模型的文件上下文；与真正发送时用的是同一个切片函数">
+              {attach.on
+                ? (
+                  <>
+                    🎯 默认针对：<b>{p.activeFile}</b>
+                    {p.cursorLine ? `（光标第 ${p.cursorLine} 行）` : ''}
+                    {attach.range ? ` · 附带第 ${attach.range[0]}–${attach.range[1]} 行` : ''}
+                    {attach.truncated ? ' · 已裁剪' : ''}
+                  </>
+                )
+                : attach.noFile
+                  ? <>未打开文件 —— 本轮不带文件内容</>
+                  : <>未附带文件 —— 勾选右上「附带当前文件」即可</>}
+              <span className="vibe-scope-hint">
+                {previewTerms.length > 0
+                  ? `🔍 将全工程检索：${previewTerms.join('、')}`
+                  : '直接问就行，不用说明是哪个文件；问别处的名字会自动搜整个工程'}
+              </span>
+            </div>
+            {lastSearch && (
+              <div className="vibe-scope-search" title="上一轮实际执行的全工程检索（命中的文件与行号已附给模型）">
+                🔍 {lastSearch.terms.length > 0 ? `已搜 ${lastSearch.terms.join('、')}` : '已附你点名的文件'}
+                {' · '}
+                {lastSearch.dropped
+                  ? '检索结果因超出上下文预算被省略（可调高预算或改小附带粒度）'
+                  : lastSearch.total > 0
+                    ? `命中 ${lastSearch.total} 处 / ${lastSearch.files} 个文件${lastSearch.truncated ? '（已截断）' : ''}`
+                    : '工程内无命中（可确认下名字拼写）'}
+              </div>
+            )}
+          </div>
+
           <div className="vibe-input">
             <textarea
               ref={taRef}
               value={input}
               rows={2}
-              placeholder="描述你想做的修改…（Enter 发送，Shift+Enter 换行）"
+              placeholder={p.activeFile
+                ? `针对 ${p.activeFile} 提问…（Enter 发送，Shift+Enter 换行）`
+                : '描述你想做的修改…（Enter 发送，Shift+Enter 换行）'}
               onChange={e => setInput(e.target.value)}
               onKeyDown={e => {
                 if (e.key === 'Enter' && !e.shiftKey) {
