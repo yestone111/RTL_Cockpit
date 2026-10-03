@@ -25,6 +25,18 @@ const KEYWORDS = new Set([
 ])
 
 /** 去除注释与字符串内容，保留行号结构 */
+/**
+ * 编译器指令关键字（IEEE 1800 §22）。
+ * 只有这些词跟在反引号后才是"整行指令"，可以整行吞掉；其余一律按**宏使用**处理（R18）。
+ */
+const DIRECTIVES = new Set([
+  'include', 'define', 'undef', 'undefineall', 'ifdef', 'ifndef', 'elsif', 'else', 'endif',
+  'timescale', 'default_nettype', 'resetall', 'celldefine', 'endcelldefine',
+  'unconnected_drive', 'nounconnected_drive', 'line', 'begin_keywords', 'end_keywords',
+  'pragma', '__FILE__', '__LINE__',
+  'delay_mode_path', 'delay_mode_unit', 'delay_mode_zero', 'protect', 'endprotect',
+])
+
 export function stripComments(src: string): string {
   let out = ''
   let i = 0
@@ -37,8 +49,23 @@ export function stripComments(src: string): string {
       if (c === '/' && c2 === '/') { state = 'line'; out += '  '; i += 2; continue }
       if (c === '/' && c2 === '*') { state = 'block'; out += '  '; i += 2; continue }
       if (c === '"') { state = 'str'; out += '"'; i++; continue }
-      if (c === '`') { // 宏：吞掉整行（保留换行）
-        while (i < n && src[i] !== '\n') { out += ' '; i++ }
+      if (c === '`') {
+        // 反引号有两种完全不同的含义，**必须分开处理**（2026-10-01 修 R18）：
+        //   ① 行首的编译器**指令**（`include/`define/`ifdef/`timescale…）→ 整行吞掉（保留换行）；
+        //   ② 表达式里的**宏使用**（如 `.TX_RX_MODE (`ACX_ETH_MODE_100G),`）→ **只**把反引号去掉、
+        //      保留宏名与整行其余内容。绝不能吞整行：那会连带吃掉同一行后面的 `),`，
+        //      在 `#(...)` 里留下**永不闭合的括号**，使 matchParen 一路匹配到文件尾返回 -1
+        //      → **整个实例被静默丢弃**（真实工程 `ebl_ep_link.sv` 例化 `eth_board_link_channel` 就是这样丢的）。
+        //      同理，`logic [`W-1:0] x;` 这类声明以前整行被吞 → 信号直接消失。
+        let k = i + 1
+        while (k < n && /[A-Za-z0-9_$]/.test(src[k])) k++
+        const word = src.slice(i + 1, k)
+        if (DIRECTIVES.has(word)) {
+          while (i < n && src[i] !== '\n') { out += ' '; i++ }
+          continue
+        }
+        i++            // 宏使用：去掉反引号，宏名原样写出
+        out += ' '
         continue
       }
       out += c; i++; continue
@@ -93,19 +120,39 @@ function splitTopLevel(inner: string): { text: string; start: number }[] {
   return parts
 }
 
-/** 解析 ANSI 端口列表 */
+/**
+ * ANSI 端口列表。
+ *
+ * 2026-10-01 修：位宽原先写成 `(\[[^\]]*\])?`——**只认一个方括号组**，
+ * 遇到二维端口（`output wire [NUM_TC_QUAD-1:0][6:0] o_tc_ffn_layer`）整个正则匹配失败，
+ * 代码走到 `continue` **静默丢掉该端口**：端口表、模块详情信号清单、时钟域/复杂度全都看不到它。
+ * 实测 `top_ctrl` 53 个端口只解析出 41 个，丢的 10 个**全是二维端口**。
+ * 现在按 IEEE 1800 的次序匹配：`dir? net_type? signed? packed_dims* name unpacked_dims*`，
+ * 并允许「先 signed 后位宽」的常见写法（`input signed [7:0] a`，旧正则同样会丢）。
+ */
 function parseAnsiPorts(inner: string): PortDecl[] {
   const ports: PortDecl[] = []
   let lastDir: PortDecl['dir'] = 'unknown'
   let lastWidth: string | undefined
+  // 维度文本：连续的方括号组（可 0 个，可以是 [A][B]）
+  const DIMS = '((?:\\[[^\\]]*\\]\\s*)*)'
+  const re = new RegExp(
+    `^(?:(input|output|inout)\\b)?\\s*(?:(?:wire|reg|logic|tri|var)\\s+)?`
+    + `(?:(?:signed|unsigned)\\s+)?${DIMS}\\s*([A-Za-z_]\\w*)?\\s*${DIMS}\\s*(?:=\\s*.*)?$`,
+  )
   for (const part of splitTopLevel(inner)) {
     const t = part.text.trim()
     if (!t) continue
-    const m = t.match(/^(?:(input|output|inout)\b)?\s*(?:(?:wire|reg|logic|tri|var)\s+)?(\[[^\]]*\])?\s*(?:signed|unsigned)?\s*([A-Za-z_]\w*)?\s*(?:=\s*.*)?$/)
+    const m = t.match(re)
     if (!m) continue
     if (m[1]) { lastDir = m[1] as PortDecl['dir']; lastWidth = undefined }
-    if (m[2]) lastWidth = m[2]
-    if (m[3]) ports.push({ name: m[3], dir: lastDir, width: lastWidth })
+    const packed = m[2]?.trim()
+    const unpacked = m[4]?.trim()
+    if (packed) lastWidth = packed
+    if (!m[3]) continue
+    // packed（类型自带的维度）+ unpacked（名字后面的维度）都记下来，二维才显示得全
+    const width = [lastWidth, unpacked].filter(Boolean).join('')
+    ports.push({ name: m[3], dir: lastDir, width: width || undefined })
   }
   return ports
 }
@@ -181,13 +228,13 @@ function parseParamOverrides(inner: string): {
   }
 }
 
-/** 非 ANSI：模块体内的端口声明补充方向/位宽 */
+/** 非 ANSI：模块体内的端口声明补充方向/位宽（同样要认多个方括号组，见 parseAnsiPorts 的说明） */
 function applyBodyPortDecls(body: string, ports: PortDecl[]): void {
-  const re = /\b(input|output|inout)\b\s*(?:(?:wire|reg|logic)\s+)?(\[[^\]]*\])?\s*([^;]+);/g
+  const re = /\b(input|output|inout)\b\s*(?:(?:wire|reg|logic|var)\s+)?(?:(?:signed|unsigned)\s+)?((?:\[[^\]]*\]\s*)*)\s*([^;]+);/g
   let m: RegExpExecArray | null
   while ((m = re.exec(body))) {
     const dir = m[1] as PortDecl['dir']
-    const width = m[2]
+    const width = m[2]?.trim()
     for (const raw of m[3].split(',')) {
       const name = raw.trim().match(/([A-Za-z_]\w*)/)?.[1]
       if (!name) continue
@@ -478,9 +525,11 @@ export function parseVerilog(src: string, file: string, language: 'verilog' | 's
           ports = parseAnsiPorts(inner)
           headerIsAnsi = true
         } else {
+          // 非 ANSI 头部只列名字：名字后面可能带维度（`(a [0:3], b)`），
+          // 取首个标识符当名字，否则端口名会变成 "a [0:3]" 这种，后续 find(p => p.name === name) 永远配不上
           ports = splitTopLevel(inner)
-            .map(p => p.text.trim())
-            .filter(Boolean)
+            .map(p => p.text.trim().match(/^([A-Za-z_]\w*)/)?.[1])
+            .filter((n): n is string => !!n)
             .map(n => ({ name: n, dir: 'unknown' as const }))
         }
         cursor = close + 1

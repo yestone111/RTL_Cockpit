@@ -165,18 +165,29 @@ function wholeWordRe(name: string): RegExp {
   return new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`)
 }
 
-/** 按分号切内层语句（忽略 ()[]{} 内部的分号，避免 for 头被切断） */
-function innerStatements(text: string): string[] {
-  const out: string[] = []
+/** 按分号切内层语句（忽略 ()[]{} 内部的分号，避免 for 头被切断）
+ *
+ *  每段带上它在入参 `text` 里的起始偏移：调用方据此算**每条语句自己的行号**。
+ *  2026-10-01 修：早期只返回字符串，调用方只能用整个 unit 的起始行，
+ *  导致 always 块内所有语句的行号都显示成块首那一行（`sync1 <= din;` 在 L16，
+ *  却显示 L11）——流向图节点的 L 号、驱动/使用语句列表都跟着错。
+ */
+function innerStatements(text: string): { text: string; start: number }[] {
+  const out: { text: string; start: number }[] = []
   let depth = 0
-  let cur = ''
-  for (const ch of text) {
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
     if (ch === '(' || ch === '[' || ch === '{') depth++
     else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1)
-    if (ch === ';' && depth === 0) { out.push(cur); cur = ''; continue }
-    cur += ch
+    else if (ch === ';' && depth === 0) {
+      // 与旧实现一致：段文本**不含**分号
+      out.push({ text: text.slice(start, i), start })
+      start = i + 1
+    }
   }
-  if (cur.trim()) out.push(cur)
+  const tail = text.slice(start)
+  if (tail.trim()) out.push({ text: tail, start })
   return out
 }
 
@@ -260,9 +271,50 @@ function lhsBefore(s: string, idx: number): string {
   let last = -1
   while ((m = kw.exec(text)) !== null) last = m.index + m[0].length
   if (last >= 0) text = text.slice(last)
+  // 2026-10-01（R14）：**声明即赋值**（`wire [W-1:0] x = expr;`）的赋值目标以前解析不出来——
+  // 这里只剥了 assign/always 等语句关键字，没剥**类型词**，于是 `wire [W-1:0] rtn_now` 的
+  // "目标"被当成 `wire`，真正的信号名落进 indexIds（当成下标读取）→ 信号来源整个丢失，
+  // 还会多出一个名叫 `wire` 的假节点。真实工程里这种写法有 272 处。
+  // 现在按声明前缀的正确次序反复剥：`方向? 类型? 限定词?` + 前置打包维度 `[..]`。
+  for (let guard = 0; guard < 8 && DECL_PREFIX_RE.test(text); guard++) {
+    text = text.replace(DECL_PREFIX_RE, '')
+  }
+  return stripLeadingBracketGroups(text).trim()
+}
+
+/** 声明前缀关键字（方向词、类型词、限定词）——声明即赋值的赋值目标解析用 */
+const DECL_PREFIX_RE =
+  /^\s*(?:assign|always(?:_(?:ff|comb|latch))?|initial|process|signal|variable|if|else|begin|end|input|output|inout|wire|reg|logic|bit|byte|integer|longint|shortint|time|realtime|real|var|tri|tri0|tri1|triand|trior|wand|wor|supply0|supply1|signed|unsigned|automatic|static|const|local|protected|rand|randc|genvar)\b/
+
+/** 去掉开头的平衡方括号组（`[7:0] a` → `a`；可有多组，如 `[A][B] a`） */
+function stripLeadingBracketGroups(text: string): string {
+  let t = text.trimStart()
+  while (t.startsWith('[')) {
+    let depth = 0
+    let end = -1
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === '[') depth++
+      else if (t[i] === ']') { depth--; if (depth === 0) { end = i; break } }
+    }
+    if (end < 0) break
+    t = t.slice(end + 1).trimStart()
+  }
+  return t
+}
+
+/** 单元是否以声明开头（`wire/reg/logic/...`）——决定 RHS 要不要按顶层逗号截断 */
+const DECL_UNIT_RE = /^\s*(?:wire|reg|logic|bit|byte|integer|longint|shortint|time|realtime|real|var|tri|tri0|tri1|wand|wor)\b/
+
+/** 取到第一个**顶层**逗号为止（声明多声明符 `wire a = x, b = y;` 时只保留第一个声明符的表达式） */
+function beforeFirstTopComma(text: string): string {
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '(' || ch === '[' || ch === '{') depth++
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1)
+    else if (ch === ',' && depth === 0) return text.slice(0, i)
+  }
   return text
-    .replace(/^\s*(assign|always(?:_(?:ff|comb|latch))?|initial|process|signal|variable|if|else|begin|end)\b/g, '')
-    .trim()
 }
 
 // ------------------------------------------------------------------
@@ -507,6 +559,10 @@ export function analyzeSignalFlow(
   const ci = mod.language === 'vhdl'
 
   const portDir = new Map(mod.ports.map(p => [p.name, p.dir]))
+  // 模块参数/局部参数：elaboration 时就是常量，**不是信号**。
+  // 2026-10-01（R14）：以前它们和普通标识符一样被当成"内部逻辑"来源（如 `RD_LAT`），
+  // 在界面上看着像信号、点它又什么都切不过去；现在按常量标注，诚实且不误导。
+  const paramNames = new Set((mod.params ?? []).map(p => p.name))
   const ownDir = portDir.get(signalName)
   const origin: SignalFlow['origin'] =
     ownDir === 'input' ? 'input' : ownDir === 'output' ? 'output' : ownDir === 'inout' ? 'inout' : 'internal'
@@ -584,22 +640,31 @@ export function analyzeSignalFlow(
   for (const u of units) {
     if (!re.test(u.text)) continue
     if (isInstanceUnit(u.text)) continue
-    const line = lineOfOffset(bodyStart + u.start, clean)
+    const unitLine = lineOfOffset(bodyStart + u.start, clean)
     let touched = false
 
-    for (const st of innerStatements(u.text)) {
+    for (const seg of innerStatements(u.text)) {
+      const st = seg.text
       if (!re.test(st)) continue
       const op = firstAssignOp(st)
       if (!op) {
         // 无赋值的出现：事件控制（时钟/复位）等
         if (/\b(posedge|negedge|edge|wait|@|process)\b/.test(st)) {
+          const line = lineOfOffset(bodyStart + u.start + seg.start, clean)
           notes.push(`L${line}：作为时序/事件控制参与（${oneLine(st, 46)}）`)
           touched = true
         }
         continue
       }
+      // 行号取**赋值运算符**所在位置：innerStatements 的段起点在上一条语句的分号之后
+      // （含换行与缩进），块内第一段还带着 `always @(...) begin` 前言，
+      // 拿段起点算会分别偏 1 行和偏到块首行。运算符一定落在真正那条语句的行上。
+      const line = lineOfOffset(bodyStart + u.start + seg.start + op.idx, clean)
       const lhsText = lhsBefore(st, op.idx)
-      const rhsText = st.slice(op.idx + op.op.length)
+      // 声明即赋值可能一条里写多个声明符（`wire a = x, b = y;`）：
+      // 只保留第一个声明符的表达式，否则 b/y 会被当成 a 的来源（宁可少算，不要算错）
+      const rhsRaw = st.slice(op.idx + op.op.length)
+      const rhsText = DECL_UNIT_RE.test(st) ? beforeFirstTopComma(rhsRaw) : rhsRaw
       const { targets, indexIds } = assignTargets(lhsText, ci)
       const rhsIds = identifiersIn(rhsText, ci)
       const inTarget = targets.includes(signalName)
@@ -614,7 +679,9 @@ export function analyzeSignalFlow(
         drivers.push(`L${line} ${oneLine(st, 78)}`)
         for (const id of rhsIds) {
           if (id === signalName) { notes.push(`L${line}：自反馈（右侧引用自身）`); continue }
-          if (portDir.get(id) === 'input') {
+          if (paramNames.has(id)) {
+            sources.push({ kind: 'const', label: id, detail: '模块参数（elaboration 时常量，不是信号）', line })
+          } else if (portDir.get(id) === 'input') {
             sources.push({ kind: 'input-port', label: id, detail: '本模块输入端口 · 参与驱动该信号', line })
           } else {
             sources.push({
@@ -657,8 +724,8 @@ export function analyzeSignalFlow(
 
     // 兜底说明只对行为块有意义：声明语句（wire/reg/signal…）里出现信号属于正常定义
     if (!touched && BLOCK_KINDS.test(u.kind)) {
-      readers.push(`L${line} ${oneLine(u.text, 78)}`)
-      notes.push(`L${line}：出现在 ${u.kind} 语句中，但未能判定流向（启发式）`)
+      readers.push(`L${unitLine} ${oneLine(u.text, 78)}`)
+      notes.push(`L${unitLine}：出现在 ${u.kind} 语句中，但未能判定流向（启发式）`)
     }
   }
 

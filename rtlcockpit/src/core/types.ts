@@ -87,10 +87,22 @@ export interface InstanceNode {
 
 export type Language = 'verilog' | 'systemverilog' | 'vhdl'
 
+/**
+ * 由文件扩展名判定语言。
+ *
+ * 2026-10-01（R16）：以前**不认头文件扩展名**（`.svh`/`.vh`），而文件树/加载侧的
+ * `RTL_EXTENSIONS` 认 —— 于是头文件被载入、被列进树，却**从不进解析**：
+ * 里面定义的模块（如 `include/ethernet_utils.svh` 的 `acx_byte_order_reverse`）
+ * 永远不会进工程模型，实例化它的文件就成了黑盒（代码框架看不到子结构、
+ * 信号流向解析不出端口方向）。用户报的"include 的文件的信号关系体现不出来"根因之一。
+ *
+ * 口径与 `RTL_EXTENSIONS` 对齐：`.vh` = Verilog 头，`.svh` = SystemVerilog 头。
+ * （`.vho` 是综合后网表，仍在 `RTL_EXTENSIONS` 里可浏览，但**不解析**，避免与 RTL 同名模块互相干扰。）
+ */
 export function detectLanguage(file: string): Language | null {
   const ext = file.toLowerCase().split('.').pop() ?? ''
-  if (ext === 'v') return 'verilog'
-  if (ext === 'sv') return 'systemverilog'
+  if (ext === 'v' || ext === 'vh') return 'verilog'
+  if (ext === 'sv' || ext === 'svh') return 'systemverilog'
   if (ext === 'vhd' || ext === 'vhdl') return 'vhdl'
   return null
 }

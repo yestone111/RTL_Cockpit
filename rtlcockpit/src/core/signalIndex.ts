@@ -106,11 +106,13 @@ function parseVerilogDecl(statement: string): { names: string[]; typeText?: stri
   ).exec(statement)
   if (!m) return { names: [] }
   const rest = m[1]
-  // 位宽：第一个 [..]（跳过比较符；声明里 [ 位于开头区域）
-  const widthM = /^\s*(\[[^\]]*\])?/.exec(rest)
-  const typeText = widthM?.[1]?.trim()
+  // 类型前缀：`signed?` + **连续的**方括号组。
+  // 2026-10-01 修：原先只取第一个 `[..]`，二维声明（`logic [A][B] x;`）在信号清单里
+  // 只会显示 `[A]`，看不出来是二维数组（名字本身一直能取到，所以只是显示不全）。
+  const dimsM = /^\s*(?:(?:signed|unsigned)\s+)?((?:\[[^\]]*\]\s*)*)/.exec(rest)
+  const typeText = dimsM?.[1]?.trim() || undefined
   // 去掉 signed/位宽，剩余按逗号分割，每段取首个标识符（去掉数组下标 [..]）
-  let tail = rest.replace(/^\s*\[[^\]]*\]/, '').replace(/^\s*signed\b/, '')
+  let tail = rest.replace(/^\s*(?:(?:signed|unsigned)\s+)?(?:\[[^\]]*\]\s*)*/, '')
   // 只取第一个 '=' 之前的声明名列表
   tail = tail.split('=')[0]
   const names: string[] = []
@@ -251,6 +253,11 @@ export function sliceStatements(clean: string): StatementUnit[] {
   const skipSpace = () => {
     while (i < n && /\s/.test(clean[i])) i++
   }
+  const skipSpaceFrom = (from: number): number => {
+    let k = from
+    while (k < n && /\s/.test(clean[k])) k++
+    return k
+  }
 
   while (i < n) {
     skipSpace()
@@ -259,12 +266,13 @@ export function sliceStatements(clean: string): StatementUnit[] {
     const word = WORD_AT(clean, i)
     const isBlockIntro = BLOCK_INTRO.test(word)
 
-    // 找到语句终点：用“顶层分号”。
+    // 找到语句终点：用“顶层分号”，或者 **begin…end 块的配对闭合处**。
     // 深度计入 ()[]{} 以及 begin/end，因此 always/process 块内部分号不会提前结束。
     let depth = 0
     let j = i
     let end = -1
     let hardStop = -1   // 设计单元/可续块结束关键字位置
+    let blockEnd = -1   // begin…end 配对闭合处（块尾没有分号，必须在这里收尾）
     while (j < n) {
       const ch = clean[j]
       const w = WORD_AT(clean, j)
@@ -274,7 +282,31 @@ export function sliceStatements(clean: string): StatementUnit[] {
       else if (ch === ')' || ch === ']' || ch === '}') depth--
       if (w === 'begin') depth++
       // 仅匹配独立 end（不匹配 endmodule/endcase/endprocess）
-      if (w === 'end') depth--
+      if (w === 'end') {
+        depth--
+        if (depth === 0) {
+          // begin…end 闭合，且块外没有分号——语句就到这里。
+          // 2026-10-01 修：早期实现只认“depth==0 处的分号”，而块尾 `end` 之后
+          // 常常直接跟下一条语句（`end` 后换行写 `assign dout = sync2;`），
+          // 于是扫描越过块尾把下一条语句吞进同一个 unit：
+          //   · `assign` 的左值被解析成 `end` → 流向图出现名为 `end` 的假节点，
+          //     真正的驱动信号（如 sync2）只出现在右侧 → 被记成“读取”而不是“驱动”，
+          //     表现为**信号来源整个丢失**、左窗“相关语句”把两块粘成一条；
+          //   · 语句行号全部落在块首那一行。
+          // 两个例外必须继续/延伸，否则会把一条语句劈成两半：
+          //   · `end else …`：if/else 是一条语句，不能切在 else 前；
+          //   · `end : 块名`（命名块）：块名属于这条语句。
+          const after = skipSpaceFrom(j + w.length)
+          if (WORD_AT(clean, after) === 'else') { j = after; continue }
+          if (clean[after] === ':') {
+            const m = /^:\s*[A-Za-z_]\w*/.exec(clean.slice(after))
+            blockEnd = m ? after + m[0].length - 1 : after
+          } else {
+            blockEnd = j + w.length - 1
+          }
+          break
+        }
+      }
       if (ch === ';' && depth === 0) { end = j; break }
       j += w ? w.length : 1
     }
@@ -288,7 +320,9 @@ export function sliceStatements(clean: string): StatementUnit[] {
       break
     }
 
-    let stop = hardStop >= 0 ? hardStop - 1 : (end >= 0 ? end : n - 1)
+    let stop = hardStop >= 0 ? hardStop - 1
+      : blockEnd >= 0 ? blockEnd
+      : (end >= 0 ? end : n - 1)
     // 回退掉尾部的空白/空行，使语句原文以最后一个非空白字符结尾
     while (stop > start && /\s/.test(clean[stop])) stop--
     stop = Math.max(stop, start)
