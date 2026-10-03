@@ -71,6 +71,12 @@ export interface CockpitConfig {
     autoIncludeFile: boolean              // 总开关：发送时是否附带当前文件
     /** 附带粒度：off（不带）/ cursor（光标附近 + 模块头，默认）/ full（整文件） */
     includeFileMode: 'off' | 'cursor' | 'full'
+    /**
+     * 全工程检索（2026-10-01）：提问里出现**当前文件里没有的标识符**时，
+     * 在整个工程内整词搜索，把命中位置附给模型（默认开）。
+     * 关掉后助手只能看到当前文件（省 token）。
+     */
+    projectSearch: boolean
     /** 单轮上下文预算（本地粗估口径）；超限按 历史→文件区间→丢文件 的顺序裁剪 */
     maxContextTokens: number
     /** 至少保留最近几轮历史（超出才裁最旧的） */
@@ -86,7 +92,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.6.1'
+export const CONFIG_VERSION = '1.7.0'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -137,7 +143,8 @@ export function defaultConfig(): CockpitConfig {
       autoIncludeFile: true,          // 总开关：是否附带当前文件
       // 1.6.1（P1a-3）：附带粒度与上下文预算 —— 默认 cursor 档，
       // 只带光标附近 + 模块头，避免"每轮整文件"导致成本线性上涨（评审 4.3）。
-      includeFileMode: 'cursor' as const,
+      includeFileMode: 'full' as const,
+      projectSearch: true,
       maxContextTokens: 12000,
       historyKeepRounds: 4,
       defaultHeightRatio: 0.36, historyLimit: 200,
@@ -180,8 +187,15 @@ export function loadConfig(): CockpitConfig {
     }
     // 1.6.1（P1a-3）：上下文预算三件套是**新增字段**，靠上面的默认值合并即生效，
     // 无需重写老存档。这里只保留一条显式说明，避免后来者误以为漏了迁移：
-    //   · includeFileMode 默认 'cursor'（原行为等价于 'full'）—— 用户可在配置页切回 'full'；
-    //   · maxContextTokens / historyKeepRounds 同样按默认值生效。
+    //   · maxContextTokens / historyKeepRounds 按默认值生效。
+    //
+    // 1.7.0（2026-10-01）：`includeFileMode` 默认 'cursor' → 'full'。
+    // 原因：用户反馈"默认针对当前文件提问"却只看到**光标附近几十行**，
+    // 以为助手看不到整份文件。默认改成整文件后，大文件仍由上下文预算裁剪（并有可见提示）。
+    // 沿用既有口径：只迁移「仍是旧默认值 cursor」的存档；用户手改过就尊重其选择。
+    if (versionLt(stored, '1.7.0') && merged.vibeChat.includeFileMode === 'cursor') {
+      merged.vibeChat = { ...merged.vibeChat, includeFileMode: 'full' }
+    }
     return merged
   } catch {
     return defaultConfig()

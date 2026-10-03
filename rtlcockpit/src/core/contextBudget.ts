@@ -107,6 +107,11 @@ export interface BudgetInput<H extends Pick<ChatMessage, 'role' | 'content'> = C
   /** 本轮提问（**永不裁剪**） */
   userText: string
   file: FileWindow | null
+  /**
+   * 全工程检索结果（已渲染文本，见 core/projectSearch.ts）。
+   * 2026-10-01：这是"用户在问当前文件之外的东西"时唯一的线索，**最后**才裁它。
+   */
+  search?: string
   maxContextTokens: number
   /** 至少保留最近几轮历史（超出才裁） */
   historyKeepRounds: number
@@ -118,6 +123,8 @@ export interface BudgetResult<H extends Pick<ChatMessage, 'role' | 'content'> = 
   /** 实际要发送的历史（截断后的前缀；元素类型与入参一致，meta 等字段不丢） */
   history: H[]
   file: FileWindow | null
+  /** 实际保留的全工程检索结果（可能因预算被丢弃） */
+  search?: string
   /** 估算令牌（裁剪后） */
   estimatedTokens: number
   /** 被丢弃的历史条数 */
@@ -156,11 +163,12 @@ export function applyContextBudget<H extends Pick<ChatMessage, 'role' | 'content
 
   let history = [...input.history]
   let file = input.file
+  let search = input.search ?? ''
   let dropped = 0
 
   const size = (): number =>
     input.systemTokens +
-    measure({ history, userText: input.userText, fileText: file?.text ?? '' })
+    measure({ history, userText: input.userText, fileText: (file?.text ?? '') + search })
 
   // ① 裁历史（至少留 historyKeepRounds 条；从最旧的开始丢）
   const keep = Math.max(0, input.historyKeepRounds)
@@ -196,6 +204,12 @@ export function applyContextBudget<H extends Pick<ChatMessage, 'role' | 'content
     notices.push('当前文件上下文因超出预算已整体省略（可在配置页调高预算或改用整文件档）')
   }
 
+  // ④ 还超预算：先丢**全工程检索结果**（它是"当前文件之外"的线索，但不如当前文件本身重要）
+  if (search && size() > max) {
+    search = ''
+    notices.push('全工程检索结果因超出预算已省略（可在配置页调高上下文预算）')
+  }
+
   const estimatedTokens = size()
   if (estimatedTokens > max) {
     // 极端情况：提问本身就超预算 —— 如实告知，不静默截断用户的提问
@@ -205,6 +219,7 @@ export function applyContextBudget<H extends Pick<ChatMessage, 'role' | 'content
   return {
     history,
     file,
+    search: search || undefined,
     estimatedTokens,
     droppedMessages: dropped,
     notices,

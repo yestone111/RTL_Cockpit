@@ -60,7 +60,13 @@ function buildStreamBody(req: ChatTurnRequest): { system: string; messages: unkn
       lineRange: req.fileContext.lineRange,
     }
     : undefined
-  const built = buildVibeRequest({ history: req.history, userText: req.message, fileContext: files })
+  // 注意：这里必须把 `searchContext`（全工程检索结果）一起传下去 ——
+  // 漏传过一次：进程内链路（真实链路）收不到检索结果，而 headless 兜底的 task 文本却有，
+  // 表现为"界面上说搜到了，模型却说没看到"。两条链路的入参必须一一对应。
+  const built = buildVibeRequest({
+    history: req.history, userText: req.message, fileContext: files,
+    searchContext: req.searchContext,
+  })
   return { system: built.system, messages: built.messages, task: buildTaskText(req) }
 }
 
