@@ -58,6 +58,11 @@ echo "RTLCockpit P0 回归门禁   $(date '+%Y-%m-%d %H:%M:%S')"
 echo "应用目录：$APP"
 echo "产物目录：$OUT"
 
+# 每次跑门禁先把「本次改动 → 必跑项 + 纪律五条」摆在眼前（回归清单.md §1 的可执行版）。
+# 纯提示、不影响 PASS/FAIL；它读的是 git 工作区，所以在 CI 的干净检出上会显示"工作区干净"。
+bash "$HERE/affected.sh" 2>/dev/null || true
+echo
+
 run P0-1 "类型检查（src + vite/plugin-host）" "$OUT/01-tsc.log" \
   bash -c "cd '$APP' && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/tsc -p tsconfig.node.json --noEmit"
 

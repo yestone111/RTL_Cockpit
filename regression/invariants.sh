@@ -114,6 +114,31 @@ else
   bad "插件 API 面缺少认证围栏" "plugin-host/entry.ts 需 connection.requestRejection + requireBrowserAuth 旋钮"
 fi
 
+echo "== IN-12 每条防线的断言数只增不减（UI / 核心回归，不只是冒烟） =="
+# 背景（2026-10-01）：IN-06 只锁了**冒烟**的断言数，而 R2（双窗塌成缝隙）、R7（左窗过窄、
+# 列标题被压）、R8（块尾吞语句）这些回退的防线都在 `ui-regression.cjs` / `core-regression.ts` 里。
+# 那两个文件**没有下限**时，"把红断言删掉"就能让门禁变绿——这正是 IN-06 当初要防的事。
+# 数法与 IN-06 一致：断言首参是描述字符串（单引号/双引号/模板字符串），排除函数定义本身。
+count_asserts() { grep -cE "(^|[^A-Za-z_$])(ok|bad)\(['\"\`]" "$1" 2>/dev/null || echo 0; }
+lock_floor() { # lock_floor <键名> <文件> <说明>
+  local key="$1" file="$2" label="$3"
+  local min now
+  min=$(grep -oE "\"$key\"[[:space:]]*:[[:space:]]*[0-9]+" "$base" 2>/dev/null | grep -oE '[0-9]+' | head -1)
+  now=$(count_asserts "$file")
+  if [ -n "$min" ] && [ "$now" -ge "$min" ]; then
+    ok "$label 断言调用点 $now ≥ 基线下限 $min"
+  else
+    bad "$label 断言调用点 $now 少于基线下限 ${min:-?}（不允许删断言让门禁变绿）" \
+        "确认符合预期后用 RTL_REG_UPDATE_BASELINE=1 之外的显式方式更新 baseline.json 的 $key，并在 测试记录.md 说明"
+  fi
+}
+if [ -f "$base" ]; then
+  lock_floor uiAssertMin   "$HERE/ui-regression.cjs"   "UI 可见性回归（R2/R7/R8 的防线）"
+  lock_floor coreAssertMin "$HERE/core-regression.ts"  "真实工程核心回归（R1 的防线）"
+else
+  bad "缺少 regression/baseline.json（IN-12 无法核对下限）"
+fi
+
 echo
 printf '红线检查：\033[32m%d 通过\033[0m / \033[31m%d 失败\033[0m\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1

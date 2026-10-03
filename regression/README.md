@@ -38,10 +38,17 @@
 
 ```bash
 # 在 fpga_work_plant/ 下（或任意目录，脚本自己定位）
-bash regression/run-all.sh              # 跑 P0 门禁
+bash regression/affected.sh             # 先看：本次改动该跑哪些项（+ 纪律五条）
+bash regression/run-all.sh              # 跑 P0 门禁（开头会自动打印上一条的内容）
 RTL_REG_STRICT=1 bash regression/run-all.sh   # 严格模式：SKIP 也算失败
 bash regression/run-all.sh --list       # 只列出检查项，不执行
+
+# 带真实工程的完整口径（否则 P0-5/P0-7 会 SKIP）
+RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh
 ```
+
+> **给 AI agent / 新人的强制流程在 [`../AGENTS.md`](../AGENTS.md)**（每次改动必做的六件事）。
+> 那份文件会被 harness 自动读入，是"纪律不靠人记"的入口。
 
 产物：`regression/artifacts/<时间戳>/` 内含各步日志与 UI 截图，供测试记录留证。
 
@@ -61,14 +68,15 @@ bash regression/ui-regression.cjs       # 真实浏览器可见性（需先 setu
 ```
 regression/
 ├── README.md            本文：流程、门禁、纪律
+├── affected.sh          「本次改动 → 必跑项」+ 纪律五条（run-all.sh 会自动调用）
 ├── 回归清单.md           应该回归测试的全部项目 + 「改哪里必跑什么」映射
 ├── 测试记录.md           测试记录表（含模板与历史记录）—— 每次改动必须追加
-├── baseline.json        自动回归基线：真实工程统计量、解析/信号摘要哈希、断言数下限
+├── baseline.json        自动回归基线：真实工程统计量、解析/信号摘要哈希、断言数下限（smoke/ui/core）
 ├── run-all.sh           一键 P0 门禁（PASS/FAIL/SKIP 汇总，失败非零退出）
-├── invariants.sh        红线静态检查（core 纯度、模型零配置、API 前缀、只读保护…）
+├── invariants.sh        红线静态检查（core 纯度、模型零配置、API 前缀、只读保护、**各脚本断言数下限**…）
 ├── core-regression.ts   真实工程解析/信号回归（模块/实例数、摘要哈希、双空信号、写回定位率）
 ├── api-regression.sh    插件形态 HTTP 端到端（静态站点、health、树、只读拒绝写入）
-├── ui-regression.cjs    真实浏览器可见性/响应式回归（多视口、左右并排、无 console 报错）
+├── ui-regression.cjs    真实浏览器可见性/响应式回归（多视口、双窗宽度与占比、可点节点切换、无 console 报错）
 ├── setup-ui.sh          按需安装 Playwright + Chromium headless shell 到 regression/.tools/（约 285MB）
 └── artifacts/           运行产物（日志、截图）—— 可随时删，不进版本库
 ```
@@ -90,15 +98,20 @@ regression/
 ## 5. 新增功能时必须做的四件事（纪律）
 
 > 这是"不再出现功能回退"的执行条款。缺任何一件都视为未完成。
+> **同一套条款已写进 [`../AGENTS.md`](../AGENTS.md)**，会被 agent harness 自动读入——纪律不靠人记。
 
 1. **清单加项**：在 `回归清单.md` 里为新功能补一行（回归项 + 自动化方式 + 触发条件）。
    新功能若属于已有一条的范畴（如"新增一个视图"属于"四框图视图"），则补充该条的检查点。
 2. **能自动化就自动化**：
-   - 纯逻辑 → 在 `scripts/smoke-test.ts` 加断言（本项目已有 237 项，**断言数只能增不能减**，见 `invariants.sh` 的断言数下限检查）；
+   - 纯逻辑 → 在 `scripts/smoke-test.ts` 加断言（本项目已有 399 项，**断言数只能增不能减**，见 `invariants.sh` 的 IN-06）；
    - 影响解析/信号结果 → 会体现在 `core-regression.ts` 的**摘要哈希**上（哈希变化即提示）；
-   - 影响 UI 可见性/布局 → 在 `ui-regression.cjs` 补视口或断言。
+     ⚠ 但**摘选/切片类改动摘要哈希不会变**，必须同时看 `snippets` 计数与定位率；
+   - 影响 UI 可见性/布局/交互 → 在 `ui-regression.cjs` 补视口或断言（断言数下限由 IN-12 把守）；
+   - **修回退必须补一道"能抓住它"的检查，并把实现切回旧版本验证它确实变红**（负向验证）——
+     不会变红的断言等于没补。
 3. **写记录**：在 `测试记录.md` 追加一行（含构建号，见下）。
 4. **基线只在预期变化时更新**：`RTL_REG_UPDATE_BASELINE=1` 更新后，**必须在记录里写明"基线变化原因"**。
+   断言数下限（`smokeMin`/`smokeStaticMin`/`uiAssertMin`/`coreAssertMin`）同理，不允许为了让门禁变绿而下调。
 
 ### 构建号怎么拿
 
