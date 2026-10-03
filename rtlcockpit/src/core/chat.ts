@@ -71,6 +71,12 @@ export interface ChatTurnRequest {
   message: string
   /** 当前编辑器文件上下文（可由用户配置是否自动附带） */
   fileContext?: ChatFileContext
+  /**
+   * 全工程检索结果（已渲染成文本，见 core/projectSearch.ts）。
+   * 2026-10-01：默认针对当前文件提问；当提问涉及当前文件之外的标识符时，
+   * 由 UI 侧先在全工程检索，把命中位置附在这里 —— 两条链路都追加同一段文本。
+   */
+  searchContext?: string
 }
 
 export type ChatStreamChunk =
@@ -112,7 +118,35 @@ export const VIBE_SYSTEM_PROMPT = [
   '2. 先简要说明修改思路，再给代码，代码块内只放 RTL，不要混入解释；',
   '3. 不臆造不存在的模块端口；不确定时主动说明；',
   '4. 回复使用中文，简洁直接。',
+  // 2026-10-01（R13）：用户默认就是"针对当前打开的文件"提问，不该再要求用户报文件名。
+  // 这段规则必须放在 system（恒为同一字符串 → 不破坏前缀缓存），不能塞进每轮都变的 user 消息。
+  '5. 用户的问题**默认针对消息里附带的「当前文件」**：不要反问“是哪个文件”，',
+  '   也不要要求用户重复文件名，直接按这个文件作答。',
+  '6. 若附带内容被标注为裁剪/截断，或不足以回答，直接说明你需要该文件的哪一段（文件名 + 行号），',
+  '   不要泛泛地要求“请提供代码”。',
+  '7. 引用代码位置时写清 文件名 + 行号。',
 ].join('\n')
+
+/**
+ * 文件上下文的**唯一**渲染实现（2026-10-01，R13）。
+ *
+ * 为什么必须唯一：同一段文本有两个消费方 ——
+ *   · `buildWireMessages()`：token 估算 / 离线演示 / DSH 桥接（本文件）
+ *   · `buildVibeRequest()`：进程内流式链路**真正发给模型**的 messages（vibeRequest.ts）
+ * 早期两处各写一份、措辞不同（估算路径少了行区间与截断说明），
+ * 于是"估算的 token"与"真发的 token"对不上，模型看到的上下文也与离线时不一致。
+ *
+ * 措辞上把它写成**本轮的默认上下文**（而不是附在问题后面的注脚）：
+ * 用户提问默认就是针对这个文件。
+ */
+export function renderFileContext(fc: ChatFileContext): string {
+  const parts: string[] = [`【本轮默认上下文】当前打开的文件：${fc.file}`]
+  if (fc.cursorLine) parts.push(`光标位于第 ${fc.cursorLine} 行`)
+  if (fc.lineRange) parts.push(`已附带第 ${fc.lineRange[0]}–${fc.lineRange[1]} 行`)
+  if (fc.truncated) parts.push('内容已按上下文预算裁剪，未展示全文')
+  const fence = '```'
+  return `\n\n${parts.join(' · ')}\n${fence}\n${fc.content}\n${fence}`
+}
 
 const FENCE_RE = /```([^\n`]*)\n([\s\S]*?)```/g
 
@@ -155,12 +189,9 @@ export function buildWireMessages(req: ChatTurnRequest): WireMessage[] {
     out.push({ role: m.role, content: m.content })
   }
   let userText = req.message
-  if (req.fileContext) {
-    const fc = req.fileContext
-    const pos = fc.cursorLine ? `（光标位于第 ${fc.cursorLine} 行）` : ''
-    userText += `\n\n当前文件：${fc.file}${pos}\n` +
-      '```\n' + fc.content + '\n```'
-  }
+  // 与 buildVibeRequest（进程内真实链路）共用同一个渲染函数，两处文案必须逐字一致
+  if (req.fileContext) userText += renderFileContext(req.fileContext)
+  if (req.searchContext) userText += req.searchContext
   out.push({ role: 'user', content: userText })
   return out
 }

@@ -39,7 +39,7 @@ interface Props {
   /** 当前工程是否可写回（示例工程只读 → 弹窗内不可编辑） */
   editable: boolean
   /** 保存整份文件新内容（由 App 写回磁盘/状态） */
-  onSaveSource: (newSource: string) => void
+  onSaveSource: (newSource: string) => Promise<void>
   onClose: () => void
   onViewInOverview: () => void
 }
@@ -95,7 +95,7 @@ function SignalPopup(props: {
   mod: ModuleInfo
   source: string
   editable: boolean
-  onSaveSource: (newSource: string) => void
+  onSaveSource: (newSource: string) => Promise<void>
   onClose: () => void
   /** 流向图里能否点节点切到另一个信号（本模块信号清单判定） */
   canPick: (label: string) => boolean
@@ -114,8 +114,8 @@ function SignalPopup(props: {
 
   const dirtyCount = snippets.filter((sn, i) => drafts[i] !== undefined && drafts[i] !== sn.text).length
 
-  /** 保存：把改动过的语句按原文位置写回整份文件 */
-  const doSave = () => {
+  /** 保存：把改动过的语句按原文位置写回整份文件（等真实写盘结果，失败要如实报） */
+  const doSave = async () => {
     const edits: { span: StatementSpan; text: string }[] = []
     const missed: number[] = []
     snippets.forEach((sn, i) => {
@@ -134,13 +134,18 @@ function SignalPopup(props: {
       })
       return
     }
-    props.onSaveSource(applyStatementEdits(source, edits))
+    const suffix = missed.length > 0 ? `（另有 ${missed.length} 处未定位，已跳过）` : ''
+    setSaveMsg({ kind: 'ok', text: `正在保存 ${edits.length} 处…` })
+    try {
+      await props.onSaveSource(applyStatementEdits(source, edits))
+    } catch (e) {
+      // 2026-10-01：以前这里同步返回后直接宣告"已保存"，写盘失败也会谎报成功
+      setSaveMsg({ kind: 'err', text: `写盘失败：${e instanceof Error ? e.message : String(e)}${suffix}` })
+      return
+    }
     setDrafts({})
     setEditing(false)
-    setSaveMsg({
-      kind: 'ok',
-      text: `已保存 ${edits.length} 处${missed.length > 0 ? `（另有 ${missed.length} 处未定位，已跳过）` : ''}`,
-    })
+    setSaveMsg({ kind: 'ok', text: `已保存 ${edits.length} 处${suffix}` })
   }
 
   // Esc：编辑中先取消编辑；否则与 ✕ 一样关掉两窗
@@ -220,7 +225,7 @@ function SignalPopup(props: {
             {editing ? (
               <>
                 {dirtyCount > 0 && <span className="signal-edit-badge">已改 {dirtyCount} 处</span>}
-                <button className="mini-btn primary" title="写回源文件" onClick={doSave}>保存</button>
+                <button className="mini-btn primary" title="写回源文件" onClick={() => { void doSave() }}>保存</button>
                 <button className="mini-btn" title="放弃本次编辑（Esc）"
                         onClick={() => { setEditing(false); setDrafts({}); setSaveMsg(null) }}>取消</button>
               </>
@@ -270,7 +275,7 @@ function SignalPopup(props: {
                           onKeyDown={e => {
                             // Ctrl/Cmd+S 保存；Tab 插入两个空格而不是跳出焦点
                             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-                              e.preventDefault(); doSave()
+                              e.preventDefault(); void doSave()
                             } else if (e.key === 'Tab') {
                               e.preventDefault()
                               const ta = e.currentTarget

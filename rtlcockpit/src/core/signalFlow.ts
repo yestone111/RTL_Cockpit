@@ -271,9 +271,50 @@ function lhsBefore(s: string, idx: number): string {
   let last = -1
   while ((m = kw.exec(text)) !== null) last = m.index + m[0].length
   if (last >= 0) text = text.slice(last)
+  // 2026-10-01（R14）：**声明即赋值**（`wire [W-1:0] x = expr;`）的赋值目标以前解析不出来——
+  // 这里只剥了 assign/always 等语句关键字，没剥**类型词**，于是 `wire [W-1:0] rtn_now` 的
+  // "目标"被当成 `wire`，真正的信号名落进 indexIds（当成下标读取）→ 信号来源整个丢失，
+  // 还会多出一个名叫 `wire` 的假节点。真实工程里这种写法有 272 处。
+  // 现在按声明前缀的正确次序反复剥：`方向? 类型? 限定词?` + 前置打包维度 `[..]`。
+  for (let guard = 0; guard < 8 && DECL_PREFIX_RE.test(text); guard++) {
+    text = text.replace(DECL_PREFIX_RE, '')
+  }
+  return stripLeadingBracketGroups(text).trim()
+}
+
+/** 声明前缀关键字（方向词、类型词、限定词）——声明即赋值的赋值目标解析用 */
+const DECL_PREFIX_RE =
+  /^\s*(?:assign|always(?:_(?:ff|comb|latch))?|initial|process|signal|variable|if|else|begin|end|input|output|inout|wire|reg|logic|bit|byte|integer|longint|shortint|time|realtime|real|var|tri|tri0|tri1|triand|trior|wand|wor|supply0|supply1|signed|unsigned|automatic|static|const|local|protected|rand|randc|genvar)\b/
+
+/** 去掉开头的平衡方括号组（`[7:0] a` → `a`；可有多组，如 `[A][B] a`） */
+function stripLeadingBracketGroups(text: string): string {
+  let t = text.trimStart()
+  while (t.startsWith('[')) {
+    let depth = 0
+    let end = -1
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === '[') depth++
+      else if (t[i] === ']') { depth--; if (depth === 0) { end = i; break } }
+    }
+    if (end < 0) break
+    t = t.slice(end + 1).trimStart()
+  }
+  return t
+}
+
+/** 单元是否以声明开头（`wire/reg/logic/...`）——决定 RHS 要不要按顶层逗号截断 */
+const DECL_UNIT_RE = /^\s*(?:wire|reg|logic|bit|byte|integer|longint|shortint|time|realtime|real|var|tri|tri0|tri1|wand|wor)\b/
+
+/** 取到第一个**顶层**逗号为止（声明多声明符 `wire a = x, b = y;` 时只保留第一个声明符的表达式） */
+function beforeFirstTopComma(text: string): string {
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '(' || ch === '[' || ch === '{') depth++
+    else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1)
+    else if (ch === ',' && depth === 0) return text.slice(0, i)
+  }
   return text
-    .replace(/^\s*(assign|always(?:_(?:ff|comb|latch))?|initial|process|signal|variable|if|else|begin|end)\b/g, '')
-    .trim()
 }
 
 // ------------------------------------------------------------------
@@ -518,6 +559,10 @@ export function analyzeSignalFlow(
   const ci = mod.language === 'vhdl'
 
   const portDir = new Map(mod.ports.map(p => [p.name, p.dir]))
+  // 模块参数/局部参数：elaboration 时就是常量，**不是信号**。
+  // 2026-10-01（R14）：以前它们和普通标识符一样被当成"内部逻辑"来源（如 `RD_LAT`），
+  // 在界面上看着像信号、点它又什么都切不过去；现在按常量标注，诚实且不误导。
+  const paramNames = new Set((mod.params ?? []).map(p => p.name))
   const ownDir = portDir.get(signalName)
   const origin: SignalFlow['origin'] =
     ownDir === 'input' ? 'input' : ownDir === 'output' ? 'output' : ownDir === 'inout' ? 'inout' : 'internal'
@@ -616,7 +661,10 @@ export function analyzeSignalFlow(
       // 拿段起点算会分别偏 1 行和偏到块首行。运算符一定落在真正那条语句的行上。
       const line = lineOfOffset(bodyStart + u.start + seg.start + op.idx, clean)
       const lhsText = lhsBefore(st, op.idx)
-      const rhsText = st.slice(op.idx + op.op.length)
+      // 声明即赋值可能一条里写多个声明符（`wire a = x, b = y;`）：
+      // 只保留第一个声明符的表达式，否则 b/y 会被当成 a 的来源（宁可少算，不要算错）
+      const rhsRaw = st.slice(op.idx + op.op.length)
+      const rhsText = DECL_UNIT_RE.test(st) ? beforeFirstTopComma(rhsRaw) : rhsRaw
       const { targets, indexIds } = assignTargets(lhsText, ci)
       const rhsIds = identifiersIn(rhsText, ci)
       const inTarget = targets.includes(signalName)
@@ -631,7 +679,9 @@ export function analyzeSignalFlow(
         drivers.push(`L${line} ${oneLine(st, 78)}`)
         for (const id of rhsIds) {
           if (id === signalName) { notes.push(`L${line}：自反馈（右侧引用自身）`); continue }
-          if (portDir.get(id) === 'input') {
+          if (paramNames.has(id)) {
+            sources.push({ kind: 'const', label: id, detail: '模块参数（elaboration 时常量，不是信号）', line })
+          } else if (portDir.get(id) === 'input') {
             sources.push({ kind: 'input-port', label: id, detail: '本模块输入端口 · 参与驱动该信号', line })
           } else {
             sources.push({

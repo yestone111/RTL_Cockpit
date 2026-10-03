@@ -106,11 +106,13 @@ function parseVerilogDecl(statement: string): { names: string[]; typeText?: stri
   ).exec(statement)
   if (!m) return { names: [] }
   const rest = m[1]
-  // 位宽：第一个 [..]（跳过比较符；声明里 [ 位于开头区域）
-  const widthM = /^\s*(\[[^\]]*\])?/.exec(rest)
-  const typeText = widthM?.[1]?.trim()
+  // 类型前缀：`signed?` + **连续的**方括号组。
+  // 2026-10-01 修：原先只取第一个 `[..]`，二维声明（`logic [A][B] x;`）在信号清单里
+  // 只会显示 `[A]`，看不出来是二维数组（名字本身一直能取到，所以只是显示不全）。
+  const dimsM = /^\s*(?:(?:signed|unsigned)\s+)?((?:\[[^\]]*\]\s*)*)/.exec(rest)
+  const typeText = dimsM?.[1]?.trim() || undefined
   // 去掉 signed/位宽，剩余按逗号分割，每段取首个标识符（去掉数组下标 [..]）
-  let tail = rest.replace(/^\s*\[[^\]]*\]/, '').replace(/^\s*signed\b/, '')
+  let tail = rest.replace(/^\s*(?:(?:signed|unsigned)\s+)?(?:\[[^\]]*\]\s*)*/, '')
   // 只取第一个 '=' 之前的声明名列表
   tail = tail.split('=')[0]
   const names: string[] = []

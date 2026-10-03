@@ -251,10 +251,15 @@ export default function ConfigPage(p: Props) {
           <Bool value={c.vibeChat.autoIncludeFile}
                 onChange={v => set('vibeChat', { ...c.vibeChat, autoIncludeFile: v })} />
         </Row>
-        <Row label="附带粒度" hidden={!matches('附带')} tip="光标附近=只带光标前后 80 行 + 模块端口表（省 token）；整文件=旧行为；不带=仅对话">
+        <Row label="附带粒度" hidden={!matches('附带')} tip="整文件=默认，助手能看到当前文件的全部内容；光标附近=只带光标前后 80 行 + 模块端口表（省 token）；不带=仅对话">
           <Sel value={c.vibeChat.includeFileMode}
-               options={[['cursor', '光标附近（默认）'], ['full', '整文件'], ['off', '不带']]}
+               options={[['full', '整文件（默认）'], ['cursor', '光标附近'], ['off', '不带']]}
                onChange={v => set('vibeChat', { ...c.vibeChat, includeFileMode: v })} />
+        </Row>
+        <Row label="全工程检索" hidden={!matches('工程检索')}
+             tip="提问里出现当前文件没有的标识符时，自动在整个工程内整词搜索，把命中位置（文件:行）附给模型。关掉后助手只能看到当前文件">
+          <Bool value={c.vibeChat.projectSearch}
+                onChange={v => set('vibeChat', { ...c.vibeChat, projectSearch: v })} />
         </Row>
         <Row label="上下文预算(tokens)" hidden={!matches('预算')}
              tip="单轮请求的粗估上限；超出时按「旧历史 → 文件区间 → 整段文件」顺序裁剪，并在对话区显示裁剪说明">

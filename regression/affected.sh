@@ -42,10 +42,12 @@ need() { [ -n "${SEEN[$1]:-}" ] && return 0; SEEN[$1]=1; ITEMS+=("$1"); }
 
 for f in $CHANGED; do
   case "$f" in
-    rtlcockpit/src/core/parser/*)      need "RT-B01…B12、RT-C01…C04、摘要哈希（P0-5 会比对）" ;;
+    rtlcockpit/src/core/parser/*)      need "RT-B01…B13、**RT-B14/B15（include 跟随 / 宏行）**、RT-C01…C04、摘要哈希（P0-5 会比对；宏行修复会改基线）" ;;
+    rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx)
+                                       need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16" ;;
     rtlcockpit/src/core/project.ts)    need "RT-C01…C05（pathId 全树唯一）、RT-F01" ;;
     rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、RT-N02 双窗可见性" ;;
-    rtlcockpit/src/core/signalFlow.ts) need "RT-H01…H04、**RT-B12（切片/行号）**、RT-N10（流向节点可点）" ;;
+    rtlcockpit/src/core/signalFlow.ts) need "RT-H01…H04、**RT-B12（切片/行号）**、**RT-H08（声明即赋值的来源）**、RT-N10（流向节点可点）" ;;
     rtlcockpit/src/core/signalChain.ts) need "RT-H05…H07" ;;
     rtlcockpit/src/core/clock.ts)      need "RT-D01…D05" ;;
     rtlcockpit/src/core/logicAnalyzer.ts|rtlcockpit/src/core/complexity.ts|rtlcockpit/src/core/describe.ts)
@@ -53,13 +55,17 @@ for f in $CHANGED; do
     rtlcockpit/src/core/config.ts)     need "RT-O01…O05（**改默认值必须补迁移链**）" ;;
     rtlcockpit/src/core/sim.ts|rtlcockpit/vite/sim-runner.ts)
                                        need "RT-L01…L06（三后端命令；不传 outDir 行为必须不变）" ;;
-    rtlcockpit/src/ui/styles.css)      need "**RT-N01…N11**（真实浏览器多视口：并排/铺开/占比/标题净空）" ;;
-    rtlcockpit/src/ui/components/*)    need "**RT-N01…N11** + 该组件涉及的 RT-I/J/K" ;;
+    rtlcockpit/src/ui/styles.css)      need "**RT-N01…N17**（真实浏览器多视口：并排/铺开/占比/标题净空）" ;;
+    rtlcockpit/src/ui/components/*)    need "**RT-N01…N17** + 该组件涉及的 RT-I/J/K" ;;
     rtlcockpit/src/ui/App.tsx)         need "RT-I01、RT-J01、RT-K01、RT-N01" ;;
     rtlcockpit/src/core/apiBase.ts)    need "RT-M01…M04、红线 IN-03（API 前缀错 → 404 → 永久离线演示）" ;;
     rtlcockpit/src/core/modelInfo.ts)  need "RT-K05（模型来源/漂移判定）" ;;
     rtlcockpit/vite/*)                 need "**RT-A05**（宿主/中间件类型检查）、RT-M02/M04（两种形态 API 等价）、RT-K05" ;;
     rtlcockpit/plugin-host/*)          need "**RT-A05**、**P0-8 离线契约**、RT-M01…M06、RT-M07/M09/M10/M12、RT-K05" ;;
+    rtlcockpit/src/core/includeResolver.ts|rtlcockpit/src/core/types.ts)
+                                       need "**RT-B14（include 跟随/头文件解析）**、RT-N17、摘要哈希（P0-5 会比对）" ;;
+    rtlcockpit/src/core/projectSearch.ts|rtlcockpit/src/core/contextBudget.ts)
+                                       need "**RT-N16（整文件默认 + 全工程检索）**、RT-K12 上下文预算" ;;
     rtlcockpit/src/core/vibeRequest.ts) need "**RT-M14 消息形状**、RT-M08 零工具面、RT-K11/K12、P0-8；改模型调用路径还要跑 **RT-M13 真机**" ;;
     rtlcockpit/src/core/pluginRoutes.ts) need "**RT-M12 路由表覆盖**、P0-8、RT-M09（线上是否已上线）" ;;
     rtlcockpit/scripts/smoke-test.ts)  need "断言数只增不减（**IN-06** 会拦）" ;;

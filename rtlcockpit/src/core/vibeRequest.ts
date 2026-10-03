@@ -9,7 +9,10 @@
 // 红线段 3：本文件**不得** import 宿主类型（`ctx.llm` 的 `GenerateOptions` 等），
 // 这里定义**结构等价**的本地类型，由宿主适配器负责对接；这样 core 仍可搬进测试与宿主。
 
-import { VIBE_SYSTEM_PROMPT, type ChatMessage, type ChatUsage, type ChatModelMeta } from './chat'
+import {
+  VIBE_SYSTEM_PROMPT, renderFileContext as renderChatFileContext,
+  type ChatMessage, type ChatUsage, type ChatModelMeta,
+} from './chat'
 
 /** 用量与模型归属的形状定义在 `chat.ts`（协议层唯一来源），此处仅别名 */
 export type VibeUsage = ChatUsage
@@ -51,6 +54,8 @@ export interface BuildVibeRequestInput {
   /** 本轮用户提问 */
   userText: string
   fileContext?: VibeFileContext
+  /** 全工程检索结果（已渲染文本）——与 chat.ts 的 searchContext 追加次序必须一致 */
+  searchContext?: string
   /**
    * 历史里的 assistant 消息若缺 `meta`（旧数据 / 离线演示产物），
    * 用当前模型信息补齐 —— 契约要求 assistant 消息必须带 `source`。
@@ -59,12 +64,11 @@ export interface BuildVibeRequestInput {
 }
 
 /** 文件上下文块：附在**最后一条 user 消息**上，保证此前前缀逐字不变 */
+// 文件上下文的渲染**唯一实现在 core/chat.ts**（R13：两条链路必须逐字一致）。
+// 这里只做字段适配（本文件的 VibeFileContext 用 `text`，chat 的 ChatFileContext 用 `content`），
+// 不再各写一份文案 —— 早期两份措辞不同，导致估算 token 与真实请求对不上。
 export function renderFileContext(fc: VibeFileContext): string {
-  const pos = fc.cursorLine ? `（光标位于第 ${fc.cursorLine} 行）` : ''
-  const range = fc.lineRange ? `（第 ${fc.lineRange[0]}–${fc.lineRange[1]} 行）` : ''
-  const tail = fc.truncated ? '\n（注意：以上内容已按上下文预算截断，未展示全文）' : ''
-  const fence = '```'
-  return `\n\n当前文件：${fc.file}${pos}${range}\n${fence}\n${fc.text}\n${fence}${tail}`
+  return renderChatFileContext({ ...fc, content: fc.text })
 }
 
 /**
@@ -93,7 +97,10 @@ export function buildVibeRequest(input: BuildVibeRequestInput): VibeRequest {
     }
   }
 
-  const text = input.userText + (input.fileContext ? renderFileContext(input.fileContext) : '')
+  // 顺序必须与 chat.ts 的 buildWireMessages 完全一致：文件上下文 → 全工程检索结果
+  const text = input.userText
+    + (input.fileContext ? renderFileContext(input.fileContext) : '')
+    + (input.searchContext ?? '')
   messages.push({ role: 'user', content: text })
 
   return { system: VIBE_SYSTEM_PROMPT, messages }

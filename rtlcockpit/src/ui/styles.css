@@ -103,15 +103,69 @@ body {
 .explorer-splitter { flex: 0 0 5px; }
 
 .editor-side { min-width: 0; display: flex; flex-direction: column; }
-.editor-panel { display: flex; flex-direction: column; height: 100%; }
+.editor-panel { display: flex; flex-direction: column; height: 100%; position: relative; }
 .file-tabs {
   display: flex; overflow-x: auto; background: #e8e8ee; border-bottom: 1px solid #d0d0d8; flex: 0 0 auto;
 }
-.file-tab {
-  border: none; background: none; padding: 6px 12px; cursor: pointer; font-size: 12px;
-  color: #6a6a76; border-bottom: 2px solid transparent; white-space: nowrap;
+/* 保存按钮/状态钉在右侧：页签区滚动，操作区不动（2026-10-01 显式保存） */
+.file-tabs-row {
+  display: flex; align-items: stretch; background: #e8e8ee;
+  border-bottom: 1px solid #d0d0d8; flex: 0 0 auto; min-width: 0;
 }
-.file-tab.active { color: #2c2c34; border-bottom-color: #4f8ef7; background: #fff; }
+.file-tabs-row > .file-tabs { flex: 1 1 auto; min-width: 0; border-bottom: none; background: none; }
+.file-tabs-actions {
+  display: flex; align-items: center; gap: 6px; flex: 0 0 auto;
+  padding: 0 8px; border-left: 1px solid #d8d8e0; background: #e8e8ee;
+}
+.save-status { font-size: 10.5px; white-space: nowrap; color: #8a8a96; }
+.save-status.dirty { color: #a05a00; }
+.save-status.saving { color: #4f8ef7; }
+.save-status.ok { color: #1f7a45; }
+.save-status.err { color: #c0392b; max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
+.save-status.ro { color: #8a8a96; }
+.save-btn { flex: 0 0 auto; white-space: nowrap; }
+.dirty-dot { color: #e6a23c; font-size: 9px; margin-left: 3px; vertical-align: super; }
+.file-tab-wrap.active .dirty-dot { color: #d98a13; }
+.file-tab {
+  border: none; background: none; padding: 6px 2px 6px 12px; cursor: pointer; font-size: 12px;
+  color: #6a6a76; white-space: nowrap;
+}
+/* 页签 + 关闭按钮（2026-10-01：页签可关，且当前页签自动滚入视野） */
+.file-tab-wrap {
+  display: inline-flex; align-items: center; flex: 0 0 auto;
+  border-bottom: 2px solid transparent;
+}
+.file-tab-wrap.active { border-bottom-color: #4f8ef7; background: #fff; }
+.file-tab-wrap.active .file-tab { color: #2c2c34; }
+.file-tab-close {
+  border: none; background: none; cursor: pointer; padding: 6px 8px 6px 3px;
+  font-size: 10px; line-height: 1; color: #a8a8b4;
+}
+.file-tab-close:hover { color: #c0392b; }
+.file-tabs-empty { font-size: 11.5px; color: #9a9aa6; padding: 6px 12px; white-space: nowrap; }
+/* 「🕘 最近」下拉 */
+.recent-menu { position: relative; flex: 0 0 auto; }
+.recent-list {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 40;
+  min-width: 220px; max-width: 460px; max-height: 320px; overflow: auto;
+  background: #fff; border: 1px solid #d8d8e0; border-radius: 6px;
+  box-shadow: 0 10px 30px rgba(0,0,0,.16); padding: 4px;
+}
+.recent-item {
+  display: flex; align-items: center; gap: 4px; width: 100%; text-align: left;
+  border: none; background: none; cursor: pointer; border-radius: 4px;
+  padding: 4px 8px; font-size: 11.5px; color: #3a3a44;
+}
+.recent-item:hover { background: #f1f6ff; color: #4f8ef7; }
+.recent-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-empty { font-size: 11.5px; color: #9a9aa6; padding: 6px 8px; }
+/* 没打开任何页签时的占位 */
+.editor-empty {
+  position: absolute; inset: 27px 0 0 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 6px; background: #fafafc;
+}
+.editor-empty-title { font-size: 13px; color: #50505c; font-weight: 600; }
+.editor-empty-hint { font-size: 11.5px; color: #9a9aa6; }
 .editor-host { flex: 1; min-height: 0; }
 .editor-wrap { display: flex; flex-direction: column; min-height: 0; }
 .splitter { width: 5px; cursor: col-resize; background: #d0d0d8; flex: 0 0 5px; }
@@ -337,6 +391,25 @@ body {
 }
 .open-folder-btn:hover { border-color: #4f8ef7; color: #4f8ef7; background: #f5f9ff; }
 .explorer-live { font-size: 10px; flex: 0 0 auto; }
+.explorer-include {
+  font-size: 10.5px; color: #3f6ea8; background: #f4f8ff;
+  border-top: 1px solid #e2ecfb; border-bottom: 1px solid #e2ecfb;
+  padding: 2px 8px; display: flex; gap: 6px; align-items: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.explorer-include b { color: #1f4e8c; }
+.explorer-include-miss { color: #a05a00; }
+.explorer-include-files {
+  max-height: 132px; overflow-y: auto; border-bottom: 1px solid #e8e8ee; background: #fbfcff;
+}
+.explorer-include-file {
+  display: flex; align-items: center; gap: 4px; width: 100%;
+  border: 0; background: none; text-align: left; cursor: pointer;
+  font-size: 11px; color: #3f6ea8; padding: 1px 6px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.explorer-include-file:hover { background: #eef4ff; }
+.explorer-include-file.active { background: #e2ecfb; color: #1f4e8c; }
 .explorer-toolbar {
   flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
   padding: 2px 10px 5px; font-size: 11px; color: #6a6a76;
@@ -414,6 +487,54 @@ body {
   background: #f4f6fa; max-width: calc(100% - 40px);
 }
 .vibe-msg.user .vibe-content { background: #eef7f1; }
+
+/* 等待/生成中的可见指示（2026-10-01）：
+   以前助手气泡在"还没吐字"时是空的，用户分不清模型死了还是在回复。
+   三点脉冲 + 计时器；尊重 prefers-reduced-motion。 */
+/* 「默认针对当前文件」常驻提示（2026-10-01，R13）：让默认上下文看得见 */
+.vibe-scope-wrap { padding: 4px 10px 0; }
+.vibe-scope {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: 11px; color: #4a5262;
+  background: #f1f6ff; border: 1px solid #d9e6fb; border-radius: 4px;
+  padding: 3px 8px;
+}
+.vibe-scope.off { background: #f6f6f8; border-color: #e6e6ec; color: #8a8a96; }
+.vibe-scope b { color: #1f3d75; font-family: ui-monospace, Menlo, monospace; }
+.vibe-scope-search {
+  margin-top: 3px; font-size: 10.5px; color: #3f6ea8;
+  background: #f4f8ff; border: 1px dashed #cfdffa; border-radius: 4px;
+  padding: 2px 8px;
+}
+.vibe-scope-hint { margin-left: auto; color: #8a93a3; font-size: 10.5px; }
+
+.vibe-thinking {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: #6a7280; padding: 2px 0;
+}
+.vibe-dots { display: inline-flex; gap: 3px; }
+.vibe-dots i {
+  width: 5px; height: 5px; border-radius: 50%; background: #4f8ef7;
+  display: inline-block; opacity: .3;
+  animation: vibe-dot 1.2s infinite ease-in-out;
+}
+.vibe-dots i:nth-child(2) { animation-delay: .16s; }
+.vibe-dots i:nth-child(3) { animation-delay: .32s; }
+@keyframes vibe-dot {
+  0%, 80%, 100% { opacity: .25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-3px); }
+}
+.vibe-thinking-text { color: #50505c; }
+.vibe-thinking-sec { font-family: ui-monospace, Menlo, monospace; color: #4f8ef7; }
+.vibe-thinking-slow { color: #a05a00; }
+.vibe-pending-badge {
+  font-size: 10.5px; color: #4f8ef7; background: #eaf2fe;
+  border: 1px solid #d3e4fd; border-radius: 3px; padding: 0 5px;
+  font-family: ui-monospace, Menlo, monospace;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vibe-dots i { animation: none; opacity: .6; }
+}
 .vibe-text { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.55; }
 .vibe-codeblock {
   border: 1px solid #3a3a44; border-radius: 6px; margin: 6px 0; overflow: hidden;
