@@ -9,6 +9,7 @@
 // 前置：bash regression/setup-ui.sh   （装 Playwright + Chromium 到 regression/.tools）
 
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 
@@ -54,6 +55,152 @@ const VIEWPORTS = [
   [520, 320],    // 极窄
 ]
 const MIN = { codeW: 120, codeH: 120, flowW: 200, flowH: 120 }
+
+/**
+ * 在框图里展开根节点、并打开某个**实例节点**（如 u_cdc_sync）的模块详情。
+ * 必须在页面里跑：只有"直接子 text"才能区分外层容器 <g> 与真正的节点 <g>
+ * （early 版本用 querySelectorAll('text').some(...) 命中了外层容器，点到的永远是根节点的 ⓘ）。
+ * @returns 'opened' | 'expanded'（刚展开，需再调一次） | 'not-found' | 'no-info-button'
+ */
+const openInstanceDetail = (instanceLabel) => {
+  const directTexts = g => Array.from(g.children)
+    .filter(c => c.tagName.toLowerCase() === 'text').map(t => t.textContent.trim())
+  const node = Array.from(document.querySelectorAll('.diagram-svg g'))
+    .find(gg => directTexts(gg).some(t => t.startsWith(instanceLabel)))
+  if (!node) {
+    const plus = Array.from(document.querySelectorAll('.diagram-svg text'))
+      .find(t => t.textContent.trim() === '+')
+    if (!plus) return 'not-found'
+    plus.closest('g')?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    return 'expanded'
+  }
+  const iGroup = Array.from(node.children).find(c => c.tagName.toLowerCase() === 'g'
+    && Array.from(c.children).some(t => t.textContent.trim() === 'i'))
+  const i = iGroup && Array.from(iGroup.children).find(t => t.textContent.trim() === 'i')
+  if (!i) return 'no-info-button'
+  i.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+  return 'opened'
+}
+
+/** 读取编辑器保存区的状态（RT-N12 用） */
+const readSaveUi = () => {
+  const btn = document.querySelector('.save-btn')
+  const st = document.querySelector('.save-status')
+  return {
+    hasBtn: !!btn,
+    disabled: btn ? btn.disabled : null,
+    btnText: btn ? btn.textContent.trim() : '',
+    status: st ? st.textContent.trim() : null,
+    statusCls: st ? st.className : null,
+    dots: document.querySelectorAll('.file-tab .dirty-dot').length,
+    bootError: !!document.querySelector('.boot-error'),
+    editorAlive: !!document.querySelector('.editor-host .monaco-editor'),
+  }
+}
+
+/** 读取 `include 跟随相关的界面状态（RT-N17 用） */
+const readIncludeUi = () => {
+  const inc = document.querySelector('.explorer-include')
+  return {
+    notice: inc ? inc.textContent.trim() : null,
+    tip: inc ? (inc.getAttribute('title') || '') : '',
+    followed: Array.from(document.querySelectorAll('.explorer-include-file')).map(e => e.textContent.trim()),
+    // 目录树里可见的文件行数（用于"首次默认展开全部目录"）
+    visibleFiles: document.querySelectorAll('.explorer-row.file').length,
+    tabs: Array.from(document.querySelectorAll('.file-tab')).map(b => b.textContent.trim()),
+  }
+}
+
+/** 读取框图里的节点文本（RT-N17 用：判定"黑盒"标记） */
+const readDiagramNodes = () => Array.from(document.querySelectorAll('.diagram-svg text'))
+  .map(t => t.textContent.trim())
+
+/** 读取"默认针对哪个文件 + 全工程检索"的提示（RT-N16 用） */
+const readSearchUi = () => {
+  const sc = document.querySelector('.vibe-scope')
+  const sr = document.querySelector('.vibe-scope-search')
+  return {
+    scope: sc ? sc.textContent.trim() : null,
+    search: sr ? sr.textContent.trim() : null,
+    activeTab: document.querySelector('.file-tab-wrap.active .file-tab')?.textContent?.trim() ?? null,
+  }
+}
+
+/** 读取"默认针对哪个文件"的常驻提示（RT-N15 用） */
+const readScopeUi = () => {
+  const el = document.querySelector('.vibe-scope')
+  return {
+    present: !!el,
+    text: el ? el.textContent.trim() : null,
+    cls: el ? el.className : null,
+    placeholder: document.querySelector('.vibe-input textarea')?.getAttribute('placeholder') ?? null,
+    activeTab: document.querySelector('.file-tab-wrap.active .file-tab')?.textContent?.trim() ?? null,
+  }
+}
+
+/** 读取 Vibe 对话的等待/生成状态（RT-N14 用） */
+const readVibeUi = () => {
+  const btn = document.querySelector('.vibe-input .mini-btn')
+  return {
+    thinking: !!document.querySelector('.vibe-thinking'),
+    role: document.querySelector('.vibe-thinking')?.getAttribute('role') ?? null,
+    dots: document.querySelectorAll('.vibe-thinking .vibe-dots i').length,
+    badge: document.querySelector('.vibe-pending-badge')?.textContent?.trim() ?? null,
+    sendBtn: btn ? btn.textContent.trim() : null,
+    sendDisabled: btn ? btn.disabled : null,
+    lastAssistant: Array.from(document.querySelectorAll('.vibe-msg.assistant .vibe-content'))
+      .pop()?.textContent?.trim() ?? null,
+    backend: document.querySelector('.vibe-backend')?.textContent?.trim() ?? '',
+  }
+}
+
+/** NDJSON 帧序列（RT-N14 的桩响应体） */
+const ndjsonFrames = frames => frames.map(f => JSON.stringify(f)).join('\n') + '\n'
+
+/** 读取编辑器页签区状态（RT-N13 用） */
+const readTabsUi = () => {
+  const box = document.querySelector('.file-tabs')
+  const cur = document.querySelector('.file-tab-wrap.active')
+  return {
+    tabs: Array.from(document.querySelectorAll('.file-tab')).map(b => b.textContent.trim()),
+    closes: document.querySelectorAll('.file-tab-close').length,
+    active: cur ? cur.querySelector('.file-tab').textContent.trim() : null,
+    dots: document.querySelectorAll('.file-tab .dirty-dot').length,
+    // 当前页签是否真的在可视区内（滚动容器的几何判断，而不是"scrollLeft>0"这种间接指标）
+    activeVisible: !!(box && cur
+      && cur.offsetLeft >= box.scrollLeft - 1
+      && cur.offsetLeft + cur.offsetWidth <= box.scrollLeft + box.clientWidth + 1),
+    empty: !!document.querySelector('.editor-empty'),
+    recentBtn: !!Array.from(document.querySelectorAll('.file-tabs-actions button'))
+      .find(b => b.textContent.includes('最近')),
+    hiddenDirty: Array.from(document.querySelectorAll('.save-status'))
+      .map(e => e.textContent.trim()).find(t => t.includes('另有')) || null,
+    hasTrace: Array.from(document.querySelectorAll('.view-lines'))
+      .map(e => e.textContent).join('\n').includes('RT-N13'),
+  }
+}
+
+/**
+ * 读取信号双窗的可切换状态（RT-N10 用）
+ */
+const readFlowPopup = () => {
+  const mask = document.querySelector('.signal-popup-mask')
+  if (!mask) return null
+  const heads = mask.querySelectorAll('.signal-popup-header b')
+  const labelOf = g => g.querySelector('.fl-label')?.textContent ?? ''
+  return {
+    name: heads[0]?.textContent ?? '',
+    flowTitle: heads[1]?.textContent ?? '',
+    snippetLines: Array.from(mask.querySelectorAll('.signal-snippet-head .detail-line-no')).map(e => e.textContent),
+    pickNodes: Array.from(mask.querySelectorAll('.fl-node-pick')).map(labelOf),
+    pickRows: Array.from(mask.querySelectorAll('.fl-list-row-pick .fl-list-label')).map(e => e.textContent),
+    staticNodes: Array.from(mask.querySelectorAll('.fl-node:not(.fl-node-pick)')).map(labelOf),
+    // 常驻箭头 + 非可点节点不得带 role=button（不能"看起来能点"）
+    arrows: mask.querySelectorAll('.fl-node-pick .fl-pick-mark').length,
+    staticWithRole: Array.from(mask.querySelectorAll('.fl-node:not(.fl-node-pick)'))
+      .filter(g => g.getAttribute('role') === 'button').length,
+  }
+}
 
 let pass = 0, fail = 0, skip = 0
 const ok = m => { console.log(`  \x1b[32m✅\x1b[0m ${m}`); pass++ }
@@ -138,6 +285,22 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   await page.waitForTimeout(500)
   ;(await page.$('.module-detail-panel')) ? ok('详情抽屉已打开') : bad('详情抽屉未打开')
 
+  // RT-N11 详情面板的区块清单（2026-10-01：按用户反馈移除「内部逻辑」——
+  // 它把纯逻辑逐条铺在抽屉里，与框图"内部"视图的平行四边形逻辑节点重复，实际没人用）。
+  // 这条断言双向锁住：该有的区块还在，且已被移除的区块没有被悄悄改回来。
+  const sections = await page.$$eval('.module-detail-panel .detail-section h4',
+    els => els.map(e => e.textContent.trim()))
+  const mustHave = ['功能描述', '时钟域信息', '功能复杂度', '信号清单']
+  const missing = mustHave.filter(m => !sections.some(s => s.startsWith(m)))
+  missing.length === 0
+    ? ok(`详情面板区块齐全（${sections.map(s => s.replace(/（.*$/, '')).join(' / ')}）`)
+    : bad(`详情面板缺少区块：${missing.join('、')}`, `实际区块：${sections.join('、') || '(一个都没有)'}`)
+  const logicSection = sections.filter(s => s.startsWith('内部逻辑'))
+  logicSection.length === 0
+    ? ok('详情面板不再有「内部逻辑」区块（已按用户要求移除，且未被改回）')
+    : bad(`详情面板又出现「内部逻辑」区块：${logicSection.join('、')}`,
+        '若确要加回，请同步更新 产品手册 §5.7 与 回归清单 RT-N11 的说明')
+
   const chipCount = (await page.$$('.signal-list .signal-chip')).length
   chipCount > 0 ? ok(`信号清单渲染出 ${chipCount} 个可点信号`) : bad('信号清单为空')
 
@@ -149,6 +312,26 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     const popup = await page.evaluate(() => {
       const mask = document.querySelector('.signal-popup-mask')
       if (!mask) return { present: false }
+      // 列标题「来源 / 本模块信号 / 去向」必须与节点圆角矩形保持净空：
+      // 2026-10-01 修复前 SVG 顶部没有列标题带，最上一行矩形顶边正好落在标题基线上，
+      // 实测重叠 2px（矩形压住字）。这里用真实排版几何断言，jsdom 抓不到。
+      const titles = Array.from(mask.querySelectorAll('.fl-col-title'))
+      const rects = Array.from(mask.querySelectorAll('.fl-node rect'))
+      const clash = []
+      let minClearance = Infinity
+      for (const t of titles) {
+        const tb = t.getBoundingClientRect()
+        let topMost = Infinity
+        for (const r of rects) {
+          const rb = r.getBoundingClientRect()
+          const xOverlap = Math.min(tb.right, rb.right) - Math.max(tb.left, rb.left)
+          if (xOverlap <= 0.5) continue
+          const yOverlap = Math.min(tb.bottom, rb.bottom) - Math.max(tb.top, rb.top)
+          if (yOverlap > 0) clash.push(`${t.textContent}×[${Math.round(rb.left)}]`)
+          if (rb.top < topMost) topMost = rb.top
+        }
+        if (topMost !== Infinity) minClearance = Math.min(minClearance, topMost - tb.bottom)
+      }
       return {
         present: true,
         parent: mask.parentElement?.tagName,
@@ -156,6 +339,9 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         emptyLeft: mask.textContent.includes('没有可摘选的语句'),
         hasFlowSvg: !!mask.querySelector('.fl-svg'),
         badges: Array.from(mask.querySelectorAll('.fl-badge')).map(e => e.textContent),
+        colTitles: titles.length,
+        titleClash: clash,
+        titleClearance: Number.isFinite(minClearance) ? +minClearance.toFixed(1) : null,
       }
     })
     popup.present ? ok('点信号后弹窗出现（不再"点了没反应"）') : bad('点信号后没有弹窗', '这是 R2 的典型表现')
@@ -165,6 +351,15 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       n >= 1 ? ok(`左窗有相关语句（${popup.counts[0]}）`) : bad(`左窗语句数为 0（${popup.counts[0]}）`)
       !popup.emptyLeft ? ok('左窗未出现"没有可摘选的语句"') : bad('左窗显示"没有可摘选的语句"')
       popup.hasFlowSvg ? ok(`右窗有流向图（${popup.badges.join(' / ')}）`) : bad('右窗没有流向图')
+      if (popup.colTitles > 0) {
+        popup.titleClash.length === 0
+          ? ok(`流向图列标题未被圆角矩形遮挡（净空 ${popup.titleClearance}px）`)
+          : bad(`流向图列标题被圆角矩形压住：${popup.titleClash.join('、')}`,
+              '列标题带（TITLE_H）被改小或 yOf 又按整图高度居中')
+        popup.titleClash.length === 0 && popup.titleClearance !== null && popup.titleClearance >= 2
+          ? ok('列标题与最近节点保持 ≥2px 净空（可读，不贴边）')
+          : bad(`列标题净空不足（${popup.titleClearance}px，要求 ≥2px）`)
+      }
     }
   }
 
@@ -192,7 +387,7 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         present: !!q('.signal-popup-mask'),
         code: code && { l: Math.round(code.left), t: Math.round(code.top), w: Math.round(code.width), h: Math.round(code.height) },
         flow: flow && { l: Math.round(flow.left), t: Math.round(flow.top), w: Math.round(flow.width), h: Math.round(flow.height) },
-        duo: duo && { l: Math.round(duo.left), t: Math.round(duo.top), r: Math.round(duo.right), b: Math.round(duo.bottom) },
+        duo: duo && { l: Math.round(duo.left), t: Math.round(duo.top), r: Math.round(duo.right), b: Math.round(duo.bottom), w: Math.round(duo.width), h: Math.round(duo.height) },
         scale: svg && vb ? +(svg.getBoundingClientRect().width / Number(vb.split(' ')[2])).toFixed(2) : null,
         vw: innerWidth, vh: innerHeight,
       }
@@ -202,9 +397,15 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     const sideBySide = Math.abs(m.code.t - m.flow.t) <= 2 && m.flow.l > m.code.l
     const sized = m.code.w >= MIN.codeW && m.code.h >= MIN.codeH && m.flow.w >= MIN.flowW && m.flow.h >= MIN.flowH
     const fits = m.duo.r <= m.vw + 1 && m.duo.b <= m.vh + 1 && m.duo.l >= -1 && m.duo.t >= -1
-    const line = `左窗 ${m.code.w}×${m.code.h} / 右窗 ${m.flow.w}×${m.flow.h} / 流向图缩放 ${m.scale}`
-    if (sideBySide && sized && fits) ok(`${tag} 左右并排且可见 — ${line}`)
-    else bad(`${tag} 布局异常（并排=${sideBySide} 尺寸=${sized} 视野内=${fits}）`, line)
+    // 2026-10-01 修复：`.signal-duo` 原先只有 max-width，宽度按内容收缩到 ~624px，
+    // 1440 视口下左窗只有 223px（占 36%）。这两条断言锁住"必须铺开 + 左窗不得被挤窄"。
+    const intendedDuo = Math.min(1780, 0.97 * m.vw)
+    const fillsViewport = m.duo.w >= intendedDuo * 0.9
+    const codeShare = m.code.w / (m.code.w + m.flow.w)
+    const codeWide = codeShare >= 0.45
+    const line = `左窗 ${m.code.w}×${m.code.h}（占 ${(codeShare * 100).toFixed(0)}%）/ 右窗 ${m.flow.w}×${m.flow.h} / 双窗 ${m.duo.w}（视口 ${m.vw}）/ 流向图缩放 ${m.scale}`
+    if (sideBySide && sized && fits && fillsViewport && codeWide) ok(`${tag} 左右并排且可见 — ${line}`)
+    else bad(`${tag} 布局异常（并排=${sideBySide} 尺寸=${sized} 视野内=${fits} 铺满视口=${fillsViewport} 左窗占比≥45%=${codeWide}）`, line)
     await page.screenshot({ path: path.join(outDir, `popup-${w}x${h}.png`) })
   }
 
@@ -222,8 +423,558 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     ;(await page.$('.signal-popup-mask')) ? bad('Esc 没能关闭弹窗') : ok('Esc 可关闭弹窗')
   }
 
+  console.log('\n== RT-N10 流向图节点可点击切换信号（2026-10-01 新增） ==')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  // 本项**固定用内置示例工程**：RTL_REG_PROJECT 可能是任意真实工程，
+  // 而这一项需要一个"流向里确定存在另一个本模块信号"的靶子（示例的 cdc_sync：
+  // `assign dout = sync2;` + `sync2 <= sync1;`）。不固定的话，在真实工程上跑门禁
+  // 会因找不到 u_cdc_sync 而假红——那是测试自己的问题，不是产品缺陷。
+  await page.evaluate(() => localStorage.setItem('rtlcockpit.projectRoot', 'sample-rtl'))
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+  await page.waitForTimeout(2200)
+  let openState = await page.evaluate(openInstanceDetail, 'u_cdc_sync')
+  if (openState === 'expanded') { await page.waitForTimeout(800); openState = await page.evaluate(openInstanceDetail, 'u_cdc_sync') }
+  await page.waitForTimeout(600)
+  const detailMod = await page.textContent('.detail-header b').catch(() => '')
+  if (openState === 'opened' && detailMod === 'cdc_sync') {
+    ok('已打开 cdc_sync 模块详情（流向图里存在可切换信号）')
+    const chipOk = await page.evaluate(() => {
+      const c = Array.from(document.querySelectorAll('.signal-list .signal-chip'))
+        .find(e => e.textContent.trim() === 'din')
+      if (!c) return false
+      c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      return true
+    })
+    await page.waitForTimeout(450)
+    const before = chipOk ? await page.evaluate(readFlowPopup) : null
+    if (!before) {
+      bad('打不开信号 din 的双窗', 'RT-N10 依赖信号清单里的 din')
+    } else {
+      before.pickNodes.includes('sync1')
+        ? ok(`来源/去向里的"另一个信号"可点（din → ${before.pickNodes.join('/')}）`)
+        : bad(`din 的去向里没有可点节点（可点=${JSON.stringify(before.pickNodes)} 全部=${JSON.stringify(before.staticNodes.concat(before.pickNodes))}）`,
+            '流向图节点变为不可点，或 canPick 判定被改坏')
+      before.arrows === before.pickNodes.length && before.arrows > 0
+        ? ok(`可点节点都有常驻箭头标记（${before.arrows} 个，静态下也看得出来）`)
+        : bad(`可点标记数量对不上（箭头 ${before.arrows} / 可点 ${before.pickNodes.length}）`)
+      before.staticWithRole === 0
+        ? ok('不可点的节点（常量/实例端口）没有 role=button，不假装能点')
+        : bad(`有 ${before.staticWithRole} 个不可点节点带了 role=button`)
+      before.pickRows.includes('sync1')
+        ? ok('明细清单里同一条也能点（与圆角矩形等价）')
+        : bad(`明细清单没有可点行（可点行=${JSON.stringify(before.pickRows)}）`)
+
+      // 点流向图里的 sync1 节点 → 两窗应整体切到 sync1
+      await page.evaluate(() => {
+        const g = Array.from(document.querySelectorAll('.signal-popup-mask .fl-node-pick'))
+          .find(x => x.querySelector('.fl-label')?.textContent === 'sync1')
+        g?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(450)
+      const after = await page.evaluate(readFlowPopup)
+      after && after.name === 'sync1' && after.flowTitle === 'sync1'
+        ? ok('点节点后两窗整体切到 sync1（标题/流向都以新信号为基准）')
+        : bad(`点击后没切到 sync1（左窗=${after?.name} 右窗=${after?.flowTitle}）`)
+      after && JSON.stringify(after.snippetLines) !== JSON.stringify(before.snippetLines)
+        ? ok(`左窗语句确实换了一茬（${before.snippetLines.join(',')} → ${after.snippetLines.join(',')}）`)
+        : bad(`左窗语句没变（${before.snippetLines.join(',')} → ${after?.snippetLines.join(',')}）`)
+      after && after.pickNodes.includes('din')
+        ? ok(`新信号的流向里能再点回 din（可点=${after.pickNodes.join('/')}，支持链路往返）`)
+        : bad(`切到 sync1 后找不回来路（可点=${JSON.stringify(after?.pickNodes)}）`)
+      // 往返：点回 din
+      await page.evaluate(() => {
+        const g = Array.from(document.querySelectorAll('.signal-popup-mask .fl-node-pick'))
+          .find(x => x.querySelector('.fl-label')?.textContent === 'din')
+        g?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(400)
+      const back = await page.evaluate(readFlowPopup)
+      back && back.name === 'din'
+        ? ok('可以点回上一个信号（往返切换正常）')
+        : bad(`往返切换失败（当前=${back?.name}）`)
+      const scrolled = await page.evaluate(() => {
+        const b = document.querySelector('.signal-popup-mask .signal-popup-code .signal-popup-body')
+        return b ? Math.round(b.scrollTop) : -1
+      })
+      scrolled === 0 ? ok('切信号后左窗回到顶部（不继承上一个信号的滚动位置）') : bad(`切信号后左窗滚动位置=${scrolled}`)
+      await page.screenshot({ path: path.join(outDir, 'pick-signal.png') })
+    }
+    await page.keyboard.press('Escape')
+    await page.waitForTimeout(250)
+  } else {
+    bad(`打不开 cdc_sync 详情（${openState} / 详情面板=${detailMod}）`, 'RT-N10 依赖示例工程的 cdc_sync 模块')
+  }
+
   console.log('\n== 控制台错误 ==')
+  // 注意：这一项必须排在 RT-N12 **之前** —— 那一段会故意制造一次写盘失败，
+  // 浏览器必然打出 "Failed to load resource: 400"，那是被测行为的预期产物，不该算作噪声。
   consoleErrors.length === 0 ? ok('无 console 报错 / 未捕获异常') : bad(`有 ${consoleErrors.length} 条错误`, consoleErrors.slice(0, 3).join(' | '))
+
+  console.log('\n== RT-N12 显式保存：按钮 / 未保存标记 / 失败不炸应用（2026-10-01 新增） ==')
+  // 真实落盘必须在**临时工程**上验证：往用户的真实工程里写文件是不可接受的
+  // （门禁跑一次就改坏别人的代码）。可写/只读/写失败三种情形都在这里覆盖。
+  const tmpProj = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-save-'))
+  const tmpFile = path.join(tmpProj, 't.v')
+  fs.writeFileSync(tmpFile, 'module t (input wire a, output wire b);\n  assign b = a;\nendmodule\n')
+  const loadProject = async (root, waitMs) => {
+    await page.evaluate(r => localStorage.setItem('rtlcockpit.projectRoot', r), root)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.editor-host', { timeout: 30000 })
+    await page.waitForTimeout(waitMs)
+  }
+  const typeMarker = async (marker) => {
+    await page.click('.editor-host')
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type(marker)
+    await page.waitForTimeout(400)
+  }
+  try {
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await loadProject(tmpProj, 2500)
+    const s0 = await page.evaluate(readSaveUi)
+    s0.hasBtn ? ok('编辑器有「💾 保存」按钮') : bad('编辑器没有保存按钮')
+    s0.disabled === true && s0.dots === 0
+      ? ok('没有改动时保存按钮禁用、页签无未保存标记')
+      : bad(`初始保存态不对（禁用=${s0.disabled} 未保存标记=${s0.dots}）`)
+
+    await typeMarker('\n// RT-N12 保存验证')
+    const s1 = await page.evaluate(readSaveUi)
+    s1.disabled === false && (s1.status || '').includes('未保存') && s1.dots === 1
+      ? ok(`改动后立即标记未保存（状态「${s1.status}」+ 页签 ●）`)
+      : bad(`改动后未标记未保存（禁用=${s1.disabled} 状态=${s1.status} 标记=${s1.dots}）`)
+
+    await page.click('.save-btn')
+    await page.waitForTimeout(1000)
+    const s2 = await page.evaluate(readSaveUi)
+    s2.disabled === true && (s2.status || '').includes('已保存') && s2.dots === 0
+      ? ok(`点保存后状态变「${s2.status}」、未保存标记清除`)
+      : bad(`保存后状态不对（禁用=${s2.disabled} 状态=${s2.status} 标记=${s2.dots}）`)
+    fs.readFileSync(tmpFile, 'utf-8').includes('RT-N12 保存验证')
+      ? ok('内容真的落盘（磁盘文件已更新）')
+      : bad('磁盘文件没有更新 —— 保存按钮只是改了内存状态')
+
+    // 只读的内置示例工程：按钮禁用 + 写明原因（旧实现是静默不保存）
+    await loadProject('sample-rtl', 2300)
+    const s3 = await page.evaluate(readSaveUi)
+    s3.hasBtn && s3.disabled === true && (s3.status || '').includes('只读')
+      ? ok(`示例工程只读：按钮禁用且写明原因（「${s3.status}」）`)
+      : bad(`只读工程表现不对（禁用=${s3.disabled} 状态=${s3.status}）`)
+
+    // 写盘失败：只报内联错误，**不能**把整个应用换成启动失败页（旧实现走 setLoadError）
+    fs.chmodSync(tmpFile, 0o444)
+    await loadProject(tmpProj, 2500)
+    await typeMarker('\n// 这次应该保存失败')
+    await page.click('.save-btn')
+    await page.waitForTimeout(1200)
+    const s4 = await page.evaluate(readSaveUi)
+    // 行首的 ';' 不能省：上一行以 ')' 结尾、这一行以 '(' 开头时，JS 不会自动插分号，
+    // 会被解析成 `page.evaluate(readSaveUi)(s4.status…)` → 在 s4 初始化前访问它（TDZ）。
+    ;(s4.status || '').includes('保存失败') && !s4.bootError && s4.editorAlive
+      ? ok(`写盘失败只报内联错误、应用仍在（「${String(s4.status).slice(0, 40)}…」）`)
+      : bad(`写盘失败处理不对（状态=${s4.status} 启动失败页=${s4.bootError} 编辑器在=${s4.editorAlive}）`)
+    s4.dots === 1 && s4.disabled === false
+      ? ok('失败后仍标记未保存、按钮可重试')
+      : bad(`失败后未保留可重试状态（标记=${s4.dots} 禁用=${s4.disabled}）`)
+    fs.readFileSync(tmpFile, 'utf-8').includes('应该保存失败')
+      ? bad('只读文件竟然被写入了')
+      : ok('只读文件确实没被写入')
+  } catch (e) {
+    bad(`RT-N12 执行异常：${e.message}`, '检查编辑器/保存区的 DOM 是否改名')
+  } finally {
+    try { fs.chmodSync(tmpFile, 0o644) } catch { /* 忽略 */ }
+    fs.rmSync(tmpProj, { recursive: true, force: true })
+  }
+
+  console.log('\n== RT-N13 文件页签：可关闭 / 不再是"全部文件" / 最近可找回（2026-10-01 新增） ==')
+  // 用户报："页签太多，像快速点到最近点开的代码，找不到"。
+  // 根因是页签直接列了 `Object.keys(files)`＝工程里**已加载的全部文件**（真实工程 66 个）。
+  // 这里用临时工程（8 个文件）验证：只开你点过的、每个能关、关掉不丢改动、最近能找回。
+  const tmpTabs = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-tabs-'))
+  const tabFiles = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(n => `${n}.v`)
+  for (const f of tabFiles) {
+    fs.writeFileSync(path.join(tmpTabs, f),
+      `module ${f.replace('.v', '')} (input wire i, output wire o);\n  assign o = i;\nendmodule\n`)
+  }
+  const openTreeFile = async (idx) => {
+    await page.evaluate(i => {
+      const rows = document.querySelectorAll('.explorer-row.file')
+      rows[i]?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    }, idx)
+    await page.waitForTimeout(400)
+  }
+  const closeTabs = async (max) => {
+    for (let i = 0; i < max; i++) {
+      const more = await page.evaluate(() => {
+        const b = document.querySelector('.file-tab-close')
+        if (!b) return false
+        b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return true
+      })
+      if (!more) break
+      await page.waitForTimeout(200)
+    }
+  }
+  try {
+    await loadProject(tmpTabs, 2500)
+    const t0 = await page.evaluate(readTabsUi)
+    t0.tabs.length === 1
+      ? ok(`载入后只打开 1 个页签（不是工程全部 ${tabFiles.length} 个文件）`)
+      : bad(`载入后页签数=${t0.tabs.length}（期望 1）—— 页签很可能又变回"全部已加载文件"了`,
+          JSON.stringify(t0.tabs))
+
+    // 依次打开 8 个文件 → 页签变多、当前页签必须仍在可视区内
+    for (let i = 0; i < tabFiles.length; i++) await openTreeFile(i)
+    const t1 = await page.evaluate(readTabsUi)
+    const allHaveClose = t1.closes === t1.tabs.length && t1.closes > 0
+    allHaveClose
+      ? ok(`每个页签都有 ✕ 关闭按钮（${t1.closes}/${t1.tabs.length}）`)
+      : bad(`关闭按钮数量与页签数不符（${t1.closes}/${t1.tabs.length}）`)
+    t1.tabs.length === tabFiles.length && t1.activeVisible
+      ? ok(`打开 ${t1.tabs.length} 个文件后，当前页签自动滚入可视区`)
+      : bad(`页签数=${t1.tabs.length}（期望 ${tabFiles.length}）或当前页签在滚动区外（可见=${t1.activeVisible}）`)
+
+    // 编辑当前文件 → 页签出现未保存标记
+    await page.click('.editor-host')
+    await page.keyboard.press('Control+End')
+    await page.keyboard.type('\n// RT-N13 未保存痕迹')
+    await page.waitForTimeout(400)
+    const t2 = await page.evaluate(readTabsUi)
+    t2.dots === 1 ? ok('编辑后当前页签出现未保存标记 ●') : bad(`未保存标记数=${t2.dots}（期望 1）`)
+
+    // 关掉这个"有未保存改动"的页签 → 改动不能悄悄丢：必须出现全局提示，且能找回
+    const closingTab = t2.active
+    await page.evaluate(() => {
+      document.querySelector('.file-tab-wrap.active .file-tab-close')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(500)
+    const t3 = await page.evaluate(readTabsUi)
+    t3.tabs.length === t2.tabs.length - 1 && (t3.hiddenDirty || '').includes('另有')
+      ? ok(`关掉有未保存改动的页签：页签 −1，并给出全局提示「${t3.hiddenDirty}」`)
+      : bad(`关脏页签后表现不对（页签 ${t2.tabs.length}→${t3.tabs.length} 提示=${t3.hiddenDirty}）`)
+
+    // 从「🕘 最近」把它找回来：内容与未保存标记都还在
+    await page.click('.recent-menu button')
+    await page.waitForTimeout(250)
+    await page.evaluate(() => {
+      // 刚关掉的那个是最近打开的第一个
+      document.querySelector('.recent-item')?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(700)
+    const t4 = await page.evaluate(readTabsUi)
+    t4.tabs.length === t2.tabs.length && t4.dots === 1 && t4.hasTrace
+      ? ok(`从「🕘 最近」找回：页签回来了、未保存标记与内容都还在（${closingTab}）`)
+      : bad(`从最近找回失败（页签=${t4.tabs.length} 标记=${t4.dots} 内容还在=${t4.hasTrace}）`)
+    ;(t4.hiddenDirty === null)
+      ? ok('找回后"另有未保存"提示消失（那个文件已重新打开）')
+      : bad(`找回后仍提示「${t4.hiddenDirty}」`)
+
+    // 全部关掉 → 空状态，但「🕘 最近」必须还在（正是要找代码的时候）
+    await closeTabs(tabFiles.length + 4)
+    const t5 = await page.evaluate(readTabsUi)
+    t5.tabs.length === 0 && t5.empty && t5.recentBtn
+      ? ok('全部关闭后显示空状态，且「🕘 最近」仍可用')
+      : bad(`全关后表现不对（页签=${t5.tabs.length} 空状态=${t5.empty} 最近按钮=${t5.recentBtn}）`)
+  } catch (e) {
+    bad(`RT-N13 执行异常：${e.message}`, '检查页签/最近下拉的 DOM 是否改名')
+  } finally {
+    fs.rmSync(tmpTabs, { recursive: true, force: true })
+  }
+
+  console.log('\n== RT-N14 Vibe 对话等待指示 + 失败不再留空气泡（2026-10-01 新增） ==')
+  // 用户报："发出一句话，AI 侧没有动画指示，不太清楚是死了还是正在回复。"
+  // 用 page.route **拦掉模型流**（延迟 1.8s 再返回固定帧）——既不消耗 token，也不受模型快慢影响。
+  const streamPattern = '**/api/rtlcockpit/vibe/chat/stream'
+  let vibeMode = 'normal'
+  await page.route(streamPattern, async route => {
+    if (vibeMode === 'error') {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'error', message: '模拟的链路错误' }, { type: 'done' }]),
+      })
+      return
+    }
+    if (vibeMode === 'empty') {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'done' }]),
+      })
+      return
+    }
+    if (vibeMode === 'abort') { await route.abort('failed'); return }
+    await new Promise(r => setTimeout(r, 1800))
+    await route.fulfill({
+      status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+      body: ndjsonFrames([{ type: 'delta', text: '收到，正在处理。' }, { type: 'done' }]),
+    })
+  })
+  const askVibe = async (text, waitMs) => {
+    await page.fill('.vibe-input textarea', text)
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(waitMs)
+    return page.evaluate(readVibeUi)
+  }
+  try {
+    await loadProject('sample-rtl', 2500)
+    const backend = (await page.evaluate(readVibeUi)).backend
+    if (!backend.includes('🟢')) {
+      bad(`Vibe 后端不是 live（当前「${backend}」）`,
+          'RT-N14 需要真实后端（宿主 health 正常）；离线演示下等待极短，测不出等待指示')
+    } else {
+      // ① 等待中：必须有可见且会动的指示
+      const w = await askVibe('RT-N14 等待指示', 600)
+      w.thinking && w.role === 'status' && w.dots === 3
+        ? ok(`等待中显示三点脉冲指示（role=status，${w.dots} 个点）`)
+        : bad(`等待中没有可动指示（thinking=${w.thinking} role=${w.role} dots=${w.dots}）`)
+      ;(w.badge || '').includes('等待') && (w.sendBtn || '').includes('生成中') && w.sendDisabled === true
+        ? ok(`等待中同时给出计时徽标「${w.badge}」并把发送按钮置为「${w.sendBtn}」`)
+        : bad(`等待中的辅助指示不完整（徽标=${w.badge} 按钮=${w.sendBtn} 禁用=${w.sendDisabled}）`)
+
+      // ② 收到回复：指示消失、正文上屏、按钮回到「发送」
+      //    注意不能用"按钮是否禁用"判断回合结束——发送后输入框被清空，按钮本就该禁用
+      await page.waitForTimeout(1900)
+      const done = await page.evaluate(readVibeUi)
+      !done.thinking && (done.lastAssistant || '').includes('收到，正在处理') && done.sendBtn === '发送'
+        ? ok('回复到达后等待指示消失、正文上屏、按钮恢复「发送」')
+        : bad(`回复到达后状态不对（指示=${done.thinking} 正文=${String(done.lastAssistant).slice(0, 24)} 按钮=${done.sendBtn}）`)
+
+      // ③ 错误帧 / 请求失败 / 空回复：都不允许留一个没有解释的空气泡
+      vibeMode = 'error'
+      const e1 = await askVibe('RT-N14 错误帧', 900)
+      ;(e1.lastAssistant || '').includes('模拟的链路错误')
+        ? ok('错误帧写进气泡（不再静默）')
+        : bad(`错误帧没有呈现（气泡=${String(e1.lastAssistant).slice(0, 30)}）`)
+
+      // route.abort 的失败会经 provider 的 error 帧报出来（浏览器侧文案是 Failed to fetch），
+      // 所以这里只要求"气泡里有明确告警"，不绑定具体措辞
+      vibeMode = 'abort'
+      const e2 = await askVibe('RT-N14 请求失败', 1200)
+      ;(e2.lastAssistant || '').startsWith('⚠️')
+        ? ok(`请求失败时给出明确告警（「${String(e2.lastAssistant).slice(0, 28)}…」）`)
+        : bad(`请求失败没有说明（气泡=${String(e2.lastAssistant).slice(0, 30)}）`)
+
+      vibeMode = 'empty'
+      const e3 = await askVibe('RT-N14 空回复', 1200)
+      ;(e3.lastAssistant || '').includes('模型没有返回内容')
+        ? ok('空回复也有解释（不留空气泡）')
+        : bad(`空回复没有解释（气泡=${String(e3.lastAssistant).slice(0, 30)}）`)
+    }
+  } catch (e) {
+    bad(`RT-N14 执行异常：${e.message}`, '检查 Vibe 对话区/等待指示的 DOM 是否改名')
+  } finally {
+    await page.unroute(streamPattern)
+  }
+
+
+  console.log('\n== RT-N15 默认针对当前打开的文件、用户不必报文件名（2026-10-01 新增） ==')
+  // 用户报："最好是默认针对当前打开的文件提问，不用专门告诉它看哪个文件了。"
+  // 做法：既让界面写明"默认针对：<file>（哪几行）"，又让**请求体**自带文件上下文。
+  // 这里直接抓请求体来证明——提问内容里**不出现文件名**，请求里也必须带着它。
+  const scopePattern = '**/api/rtlcockpit/vibe/chat/stream'
+  let scopeBody = null
+  await page.route(scopePattern, async route => {
+    try { scopeBody = route.request().postDataJSON() } catch { scopeBody = null }
+    await route.fulfill({
+      status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+      body: ndjsonFrames([{ type: 'delta', text: '好的' }, { type: 'done' }]),
+    })
+  })
+  try {
+    await loadProject('sample-rtl', 2500)
+    const scope = await page.evaluate(readScopeUi)
+    const file = scope.activeTab
+    scope.present && file && (scope.text || '').includes(file)
+      ? ok(`界面常驻提示写明默认针对哪个文件（「${(scope.text || '').slice(0, 40)}…」）`)
+      : bad(`没有"默认针对"提示或没写文件名（提示=${scope.text} 当前页签=${file}）`)
+    ;(scope.text || '').includes('不用说明是哪个文件')
+      ? ok('提示里明确告诉用户"不用说明是哪个文件"')
+      : bad(`提示没有说明可以省略文件名（${scope.text}）`)
+    ;(scope.placeholder || '').includes(file || '\u0000')
+      ? ok(`输入框占位符带上当前文件名（「${scope.placeholder}」）`)
+      : bad(`占位符没有体现当前文件（${scope.placeholder}）`)
+
+    // 提问里**故意不提文件名**
+    await page.fill('.vibe-input textarea', '这个模块有哪些时钟？')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(1500)
+    const msgs = scopeBody && Array.isArray(scopeBody.messages) ? scopeBody.messages : []
+    const lastUser = msgs.filter(m => m.role === 'user').pop()
+    const text = typeof lastUser?.content === 'string' ? lastUser.content : ''
+    text.includes(file || '\u0000') && text.includes('【本轮默认上下文】')
+      ? ok(`提问里没写文件名，请求体仍自带当前文件并标成默认上下文（${file}）`)
+      : bad(`请求体缺少文件上下文（抓到的 user 文本=${JSON.stringify(text.slice(0, 120))}）`)
+    // 行首不能直接放正则字面量：上一行以 ')' 结尾时会被解析成除法（ASI 陷阱）
+    const hasRange = /已附带第 \d+–\d+ 行|内容已按上下文预算裁剪/.test(text)
+    hasRange
+      ? ok('请求体写清了附带的行区间/裁剪情况（模型知道看到的是哪一段）')
+      : bad(`请求体没写行区间（${JSON.stringify(text.slice(-120))}）`)
+    ;(typeof scopeBody?.system === 'string' && scopeBody.system.includes('不要反问'))
+      ? ok('system 里带"不要反问是哪个文件"的规则')
+      : bad('system 缺少"默认针对当前文件"的规则')
+  } catch (e) {
+    bad(`RT-N15 执行异常：${e.message}`, '检查 vibe-scope 提示或请求体形状')
+  } finally {
+    await page.unroute(scopePattern)
+  }
+
+
+  console.log('\n== RT-N16 默认整文件 + 需要时全工程检索（2026-10-01 新增） ==')
+  // 用户报："默认指向打开的文件后，搜索范围特别窄，只有当前文件的某些行"；
+  // 本意是"不指定文件时针对当前文件问；需要全工程搜索时就搜整个工程"。
+  // 这条**抓真实请求体**：默认必须是整文件；提问里出现"当前文件没有的标识符"时，
+  // 请求体里必须出现【全工程检索】块并带 文件:行号。
+  const searchPattern = '**/api/rtlcockpit/vibe/chat/stream'
+  let searchBody = null
+  await page.route(searchPattern, async route => {
+    try { searchBody = route.request().postDataJSON() } catch { searchBody = null }
+    await route.fulfill({
+      status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+      body: ndjsonFrames([{ type: 'delta', text: '好的' }, { type: 'done' }]),
+    })
+  })
+  try {
+    const tmpSearch = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-search-'))
+    fs.writeFileSync(path.join(tmpSearch, 'cur.v'),
+      'module cur (input wire clk, output wire y);\n  wire here_only = clk;\n  assign y = here_only;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpSearch, 'other.v'),
+      'module other (input wire clk);\n  wire elsewhere_sig = clk;\nendmodule\n')
+    await loadProject(tmpSearch, 2500)
+    const ui0 = await page.evaluate(readSearchUi)
+    const curLines = fs.readFileSync(path.join(tmpSearch, 'cur.v'), 'utf-8').split('\n').length
+    ;(ui0.scope || '').includes(`附带第 1–${curLines} 行`)
+      ? ok(`默认附带**整文件**（提示写明全文 1–${curLines} 行，不再是光标窗口）`)
+      : bad(`默认不是整文件（提示=${ui0.scope}，期望 1–${curLines} 行）`)
+
+    // 问当前文件里没有的标识符 → 应自动全工程检索
+    await page.fill('.vibe-input textarea', 'elsewhere_sig 在哪儿定义？')
+    await page.waitForTimeout(400)
+    const ui1 = await page.evaluate(readSearchUi)
+    ;(ui1.scope || '').includes('将全工程检索')
+      ? ok(`输入时预览会提示将做全工程检索（「${(ui1.scope || '').slice(-28)}」）`)
+      : bad(`输入时没有检索预览（${ui1.scope}）`)
+
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(1500)
+    const msgs = searchBody && Array.isArray(searchBody.messages) ? searchBody.messages : []
+    const lastUser = msgs.filter(m => m.role === 'user').pop()
+    const text = typeof lastUser?.content === 'string' ? lastUser.content : ''
+    text.includes('【全工程检索】') && text.includes('other.v') && /L2\b/.test(text)
+      ? ok('请求体里带上全工程检索结果（文件 + 行号）')
+      : bad(`请求体缺少全工程检索块（${JSON.stringify(text.slice(-140))}）`)
+    text.includes('elsewhere_sig')
+      ? ok('检索词来自用户的提问（模型知道在找什么）')
+      : bad('检索块里没有检索词')
+    const ui2 = await page.evaluate(readSearchUi)
+    ;(ui2.search || '').includes('命中')
+      ? ok(`界面如实显示上一轮检索结果（「${ui2.search}」）`)
+      : bad(`界面没有显示检索结果（${ui2.search}）`)
+
+    // 只问当前文件里有的东西 → 不该触发全工程检索（省 token）
+    searchBody = null
+    await page.fill('.vibe-input textarea', 'here_only 是怎么用的？')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(1500)
+    const msgs2 = searchBody && Array.isArray(searchBody.messages) ? searchBody.messages : []
+    const t2 = msgs2.filter(m => m.role === 'user').pop()
+    const text2 = typeof t2?.content === 'string' ? t2.content : ''
+    !text2.includes('【全工程检索】')
+      ? ok('问当前文件里已有的标识符时**不触发**全工程检索（不浪费预算）')
+      : bad('不该检索却检索了（请求体里出现了全工程检索块）')
+    fs.rmSync(tmpSearch, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N16 执行异常：${e.message}`, '检查 vibe-scope-search 提示或请求体形状')
+  } finally {
+    await page.unroute(searchPattern)
+  }
+
+
+  console.log('\n== RT-N17 `include 跟随 + 头文件解析（2026-10-01 新增） ==')
+  // 用户报："include 的文件的信号关系，代码框架和信号流向都体现不出来。"
+  // 用一个"include 在工程根之外"的临时工程复现真实工程形态（rtl/ 与 include/ 是兄弟目录）：
+  //   ① 被 include 的文件必须被跟随载入（并在界面上看得见、点得开）；
+  //   ② 头文件里的模块必须进工程模型 → 框图节点**不得标"黑盒"**。
+  const tmpInc = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-inc-'))
+  try {
+    fs.mkdirSync(path.join(tmpInc, 'rtl'), { recursive: true })
+    fs.mkdirSync(path.join(tmpInc, 'include'), { recursive: true })
+    fs.writeFileSync(path.join(tmpInc, 'rtl', 'top.v'), [
+      '`include "child.svh"',
+      'module top (input wire clk, input wire [7:0] din, output wire [7:0] dout);',
+      '  wire [7:0] mid;',
+      // 参数覆盖里带宏：宏行若被整行吞掉，这个实例会被静默丢弃（R18）→ 链断在这里
+      '  child #(.W(`WIDTH)) u_child (.in(din), .rev(mid));',
+      '  assign dout = mid;',
+      'endmodule',
+      '',
+    ].join('\n'))
+    // 头文件：缩进 + 条件编译块内的模块（真实 .svh 常见形态）
+    // 一个子目录里的文件：用于断言"目录默认展开"（折叠时它的行不可见）
+    fs.mkdirSync(path.join(tmpInc, 'rtl', 'sub'), { recursive: true })
+    fs.writeFileSync(path.join(tmpInc, 'rtl', 'sub', 'leaf.v'),
+      'module leaf (input wire a, output wire b);\n  assign b = a;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpInc, 'include', 'child.svh'), [
+      '`ifndef CHILD_INCLUDED',
+      '`define CHILD_INCLUDED',
+      '  module child (input wire [7:0] in, output wire [7:0] rev);',
+      '    assign rev = in;',
+      '  endmodule',
+      '`endif',
+      '',
+    ].join('\n'))
+    await loadProject(path.join(tmpInc, 'rtl'), 3000)
+    const ui = await page.evaluate(readIncludeUi)
+    ;(ui.notice || '').includes('已载入 1')
+      ? ok(`界面报出 include 跟随结果（「${ui.notice}」）`)
+      : bad(`没有 include 跟随提示（${ui.notice}）`)
+    ui.followed.some(f => f.includes('child.svh'))
+      ? ok(`被 include 的工程外文件列在树上（${ui.followed.join(' / ')}）`)
+      : bad(`跟随列表里没有 child.svh（${ui.followed.join(',')}）`)
+
+    // 点一下跟随文件：应能打开（说明内容真的加载进来了）
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('.explorer-include-file'))
+        .find(b => b.textContent.includes('child.svh'))
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(600)
+    const opened = await page.evaluate(readIncludeUi)
+    opened.tabs.some(t => t.includes('child.svh'))
+      ? ok('点击跟随文件能打开（内容确已载入 files）')
+      : bad(`点击后页签没有它（${opened.tabs.join(',')}）`)
+
+    // 关键：头文件里定义的模块要进工程模型 → 框图节点不带"黑盒"
+    // （展开 top 的子节点）
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g'))
+        .find(x => Array.from(x.children).some(c => c.tagName.toLowerCase() === 'text' && c.textContent.trim() === 'top'))
+      const pg = g && Array.from(g.children).find(c => c.tagName.toLowerCase() === 'g'
+        && Array.from(c.children).some(t => t.textContent.trim() === '+'))
+      const pl = pg && Array.from(pg.children).find(t => t.textContent.trim() === '+')
+      pl?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1200)
+    const nodes = await page.evaluate(readDiagramNodes)
+    const childNode = nodes.find(t => t.includes('child'))
+    childNode !== undefined && !nodes.some(t => t.includes('child') && t.includes('黑盒'))
+      ? ok(`include 里定义的子模块出现在框图且**不是黑盒**（「${childNode}」）`)
+      : bad(`框图里 child 节点缺失或仍标黑盒（节点: ${nodes.join(' | ')}）`)
+    // 该实例的参数覆盖里带宏：宏行被整行吞掉时实例会被丢弃 → 父节点下就没有 child
+    nodes.some(t => t.includes('u_child'))
+      ? ok('参数覆盖里带宏时实例仍挂在父节点下（层级链不断，R18）')
+      : bad(`父节点下没有 u_child（节点: ${nodes.join(' | ')}）`)
+
+    // 顺手守住"首次默认展开全部目录"（真实工程 13 个目录曾经全折叠，
+    // 根因是挂载时树还是空的 → loadExpanded 返回空集合 → "默认展开"永不生效）。
+    // 判据：子目录里的文件行必须可见（折叠时只剩根目录那 1 行）。
+    ui.visibleFiles >= 2
+      ? ok(`首次加载默认展开目录（子目录里的文件可见：${ui.visibleFiles} 行）`)
+      : bad(`目录默认折叠，子目录文件看不见（可见 ${ui.visibleFiles} 行，期望 ≥ 2）`)
+  } catch (e) {
+    bad(`RT-N17 执行异常：${e.message}`, '检查 explorer-include 提示或框图节点渲染')
+  } finally {
+    fs.rmSync(tmpInc, { recursive: true, force: true })
+  }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()

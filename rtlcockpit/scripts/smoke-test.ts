@@ -10,15 +10,23 @@ import { IcarusBackend, VerilatorBackend, QuestaBackend, parseSimOutput, parsedT
 import { simProgress } from '../src/core/reports'
 import {
   extractCodeBlocks, toSegments, buildWireMessages, OfflineChatProvider,
+  VIBE_SYSTEM_PROMPT,
   type ChatTurnRequest,
 } from '../src/core/chat'
 import { buildFileTree, filterTreePaths, isRtlFile, walkTree } from '../src/core/fileTree'
+import {
+  scanIncludes, candidatePaths, absOf, loadIncludeClosure,
+} from '../src/core/includeResolver'
+import { detectLanguage } from '../src/core/types'
 import { analyzeModuleLogic } from '../src/core/logicAnalyzer'
 import {
   applyStatementEdits, buildSignalIndex, locateStatement, splitBySignal,
   sliceStatements, moduleBody, blankComments,
 } from '../src/core/signalIndex'
 import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlowGraph } from '../src/core/signalFlow'
+import {
+  buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
+} from '../src/core/projectSearch'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -509,6 +517,16 @@ function configMigrationChecks() {
   store.delete('rtlcockpit.config')
   check('无存档时返回默认配置（3 行）', loadConfig().commentary.tickerLines === 3)
 
+  // ---- 1.7.0（2026-10-01）：附带粒度默认 cursor → full（用户报"只看得到光标附近几十行"） ----
+  check('默认配置附带粒度为整文件（1.7.0+）', defaultConfig().vibeChat.includeFileMode === 'full')
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.6.1', vibeChat: { includeFileMode: 'cursor' } }))
+  check('1.6.x 的旧默认 cursor → 迁移为 full', loadConfig().vibeChat.includeFileMode === 'full')
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.6.1', vibeChat: { includeFileMode: 'off' } }))
+  check('用户手改过的 off 不被迁移（尊重显式选择）', loadConfig().vibeChat.includeFileMode === 'off')
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.0', vibeChat: { includeFileMode: 'cursor' } }))
+  check('当前版本自选 cursor 不再被迁移', loadConfig().vibeChat.includeFileMode === 'cursor')
+  check('默认开启全工程检索', defaultConfig().vibeChat.projectSearch === true)
+
   // ---- 1.6.0：tokenStats 默认 false → true（评审 4.3），只迁移“沿用旧默认”的存档 ----
   check('默认配置 tokenStats 已开启（1.6.0+）', defaultConfig().enhancements.tokenStats.enabled === true)
 
@@ -677,6 +695,88 @@ function moduleScopeChecks() {
   const spanA = locateStatement(src, a, hitsA[0].line, hitsA[0].text)
   check('locateStatement 在 mod_a 内定位成功且不含 mod_b 内容',
     !!spanA && !src.slice(spanA.start, spanA.end + 1).includes('only_b'))
+}
+
+/**
+ * 端口的多维维度（RT-B13）。
+ *
+ * 缺陷来源（2026-10-01 用户报「模块详情的信号清单里没有二维数组」）：ANSI 端口正则写成
+ * `(\[[^\]]*\])?` —— **只认一个方括号组**，遇到 `output wire [NUM_TC_QUAD-1:0][6:0] o_xx`
+ * 整条匹配失败，代码 `continue` **静默丢掉该端口**：端口表、模块详情信号清单、时钟域/复杂度
+ * 一起看不到它。实测真实工程 `top_ctrl` 53 个端口只解析出 41 个，丢的 10 个**全是二维端口**。
+ * 同一类缺陷还有三处：体内端口声明（非 ANSI）、非 ANSI 头部取名字、体内声明的类型文本只显示第一维。
+ *
+ * 下面的声明原文**抄自真实工程**（top_ctrl.sv / tc_core.sv / ep_ye_asm.sv / init_data_gen.sv）。
+ */
+function portDimensionChecks() {
+  console.log('== 端口/声明的多维维度（二维数组不能丢） ==')
+  const src = [
+    'module m (',
+    '    input  wire                          i_clk,',
+    '    input  wire [7:0]                    i_data,',
+    '    output wire [NUM_TC_QUAD-1:0][3:0]   o_phase,',
+    '    output wire [NUM_TC_QUAD-1:0][6:0]   o_layer,',
+    '    input  wire [NUM_TC_QUAD-1:0][2:0]   i_token,',
+    '    input  wire [7:0]                    i_bank [0:3],',
+    '    input  signed [7:0]                  i_sgn,',
+    '    output logic [1:0][2:0]              o_pack,',
+    '    input  wire [NUM_TC_QUAD-1:0][1:0]   i_two, i_three,',
+    '    output wire                          o_done',
+    ');',
+    '    wire [7:0] mem1d [0:3];',
+    '    reg  [7:0] xbuf [0:1][0:7];',
+    '    logic [NUM_QUAD-1:0][2:0] asm_token;',
+    'endmodule',
+  ].join('\n')
+  const mod = parseVerilog(src, 'm.sv', 'systemverilog')[0]!
+  const byName = new Map(mod.ports.map(p => [p.name, p]))
+  const idx = buildSignalIndex(mod, src)
+  const inList = new Set(idx.signals.map(s => s.name))
+  const dims = (n: string): string => byName.get(n)?.width ?? ''
+
+  check('二维 packed 端口进入端口表（旧实现整条静默丢弃）',
+    byName.has('o_phase') && byName.has('o_layer') && byName.has('i_token'),
+    `端口: ${mod.ports.map(p => p.name).join(',')}`)
+  check('二维端口的位宽记录两维，不是只留第一维',
+    dims('o_layer') === '[NUM_TC_QUAD-1:0][6:0]' && dims('o_phase') === '[NUM_TC_QUAD-1:0][3:0]',
+    `o_layer=${dims('o_layer')} o_phase=${dims('o_phase')}`)
+  check('packed + unpacked 端口（i_bank [0:3]）名字与维度都对',
+    dims('i_bank') === '[7:0][0:3]', `i_bank=${dims('i_bank')}`)
+  check('「先 signed 后位宽」（input signed [7:0] i_sgn）不再被丢',
+    dims('i_sgn') === '[7:0]', `i_sgn=${dims('i_sgn')}`)
+  check('逗号继承两维：i_two / i_three 都有 [NUM_TC_QUAD-1:0][1:0]',
+    dims('i_two') === '[NUM_TC_QUAD-1:0][1:0]' && dims('i_three') === '[NUM_TC_QUAD-1:0][1:0]',
+    `i_two=${dims('i_two')} i_three=${dims('i_three')}`)
+  check('一维/无位宽端口行为不变（回归保护）',
+    dims('i_data') === '[7:0]' && dims('i_clk') === '' && byName.has('o_done'),
+    `i_data=${dims('i_data')} i_clk=${dims('i_clk')}`)
+  check('端口总数 = 11（不多不少，防止误吞相邻端口）',
+    mod.ports.length === 11, `实际 ${mod.ports.length}：${mod.ports.map(p => p.name).join(',')}`)
+  check('二维端口进入模块详情信号清单',
+    ['o_phase', 'o_layer', 'i_token', 'i_bank', 'i_sgn', 'o_pack'].every(n => inList.has(n)),
+    `清单: ${idx.signals.map(s => s.name).join(',')}`)
+  check('体内二维数组仍在清单里（1D unpacked / 2D unpacked / 2D packed）',
+    ['mem1d', 'xbuf', 'asm_token'].every(n => inList.has(n)))
+  check('二维声明的类型文本显示两维（清单里看得出是二维）',
+    idx.signals.find(s => s.name === 'xbuf')?.typeText === '[7:0]'
+      && idx.signals.find(s => s.name === 'asm_token')?.typeText === '[NUM_QUAD-1:0][2:0]',
+    `xbuf=${idx.signals.find(s => s.name === 'xbuf')?.typeText} asm_token=${idx.signals.find(s => s.name === 'asm_token')?.typeText}`)
+
+  // 非 ANSI 旧式写法：头部只列名字，方向/位宽在体内声明
+  const old = [
+    'module n (a, b, c);',
+    '    input [NUM_TC_QUAD-1:0][1:0] a;',
+    '    input wire b;',
+    '    output [1:0][2:0] c;',
+    'endmodule',
+  ].join('\n')
+  const nMod = parseVerilog(old, 'n.v', 'verilog')[0]!
+  const nb = new Map(nMod.ports.map(p => [p.name, p]))
+  check('非 ANSI：头部名字后面的维度不混进端口名，方向与两维位宽都能补上',
+    [...nb.keys()].join(',') === 'a,b,c'
+      && nb.get('a')?.dir === 'input' && nb.get('a')?.width === '[NUM_TC_QUAD-1:0][1:0]'
+      && nb.get('c')?.dir === 'output' && nb.get('c')?.width === '[1:0][2:0]',
+    `名字=${[...nb.keys()].join(',')} a=${nb.get('a')?.dir}/${nb.get('a')?.width} c=${nb.get('c')?.dir}/${nb.get('c')?.width}`)
 }
 
 function portOnlySignalChecks() {
@@ -850,12 +950,30 @@ async function vibeRequestChecks() {
   check('文件上下文附在最后一条 user 消息上（不动历史）',
     withFile.messages[2].content.includes('module m;') &&
     JSON.stringify(withFile.messages.slice(0, 2)) === JSON.stringify(before.messages.slice(0, 2)))
-  check('截断时请求里显式标注', buildVibeRequest({
-    history: [], userText: 'x',
-    fileContext: { file: 'a.sv', text: 'part', truncated: true },
-  }).messages[0].content.includes('已按上下文预算截断'))
+  // 2026-10-01（R13）：文案统一后，截断标注改成了「内容已按上下文预算裁剪，未展示全文」。
+  // 这条断言的**意图没变**（截断必须在请求里显式说明），只是跟着新文案校正。
+  check('截断时请求里显式标注',
+    buildVibeRequest({
+      history: [], userText: 'x',
+      fileContext: { file: 'a.sv', text: 'part', truncated: true },
+    }).messages[0].content.includes('未展示全文'))
   check('行区间写进上下文（便于模型与用户对齐）',
     renderFileContext({ file: 'a.sv', text: 't', lineRange: [10, 20] }).includes('第 10–20 行'))
+
+  // ---- R13：默认就是"针对当前打开的文件"，不用用户报文件名 ----
+  // 注意两个入口的字段名不同（历史原因）：wire 用 content、进程内请求用 text
+  const wireCtx = { file: 'ep_fpga_top.sv', content: 'module m;', cursorLine: 42, lineRange: [1, 30] as [number, number] }
+  const vibeCtx = { file: 'ep_fpga_top.sv', text: 'module m;', cursorLine: 42, lineRange: [1, 30] as [number, number] }
+  const plainWire = buildWireMessages({ history: [], message: '这个模块的时钟域是什么？', fileContext: wireCtx })
+  const inproc = buildVibeRequest({ history: [], userText: '这个模块的时钟域是什么？', fileContext: vibeCtx })
+  check('文件上下文标成「本轮默认上下文」并带上文件名',
+    plainWire[1].content.includes('【本轮默认上下文】') && plainWire[1].content.includes('ep_fpga_top.sv'),
+    plainWire[1].content.slice(-160))
+  check('两条链路（token 估算 / 真实进程内）的文件上下文**逐字一致**',
+    plainWire[1].content === inproc.messages[0].content,
+    `wire=${plainWire[1].content.slice(-60)} || inproc=${inproc.messages[0].content.slice(-60)}`)
+  check('system 明确要求"默认针对当前文件、不要反问是哪个文件"',
+    VIBE_SYSTEM_PROMPT.includes('默认针对') && VIBE_SYSTEM_PROMPT.includes('不要反问'))
 
   console.log('== P1a-1 流式协议（NDJSON 增量解析） ==')
   const buf = encodeVibeFrame({ type: 'delta', text: '你' }) +
@@ -1600,6 +1718,65 @@ function signalFlowChecks() {
     `来源: ${fdout.sources.map(s => s.label).join(',')}`)
   check('fifo.dout 去向为输出端口', fdout.sinks.some(s => s.kind === 'output-port'))
 
+  // ---- 声明即赋值：wire/reg/logic x = expr;（2026-10-01 修 R14） ----
+  // 缺陷：赋值目标被解析成**类型词** `wire`，真正的信号名落进 indexIds（当成下标读取），
+  // 于是"来源全丢 + 多出一个名叫 wire 的假节点"。真实工程 3274 个信号里，
+  // 无来源信号 638→428、关键字假节点 510→0。
+  const declSrc = [
+    'module d (input wire a, input wire b, input wire c, output wire z);',
+    '    wire w1 = a & b;',
+    '    wire [7:0] w2 = {a, b};',
+    '    wire signed [7:0] w3 = a;',
+    '    logic w4 = a ? b : c;',
+    '    wire m1 = a & b, m2 = a | c;',
+    '    assign z = w1;',
+    'endmodule',
+  ].join('\n')
+  const dp = buildProject({ 'd.sv': declSrc })
+  const dMod = dp.allModules.find(m => m.moduleName === 'd')!
+  const dLookup = (n: string) => dp.moduleIndex.get(n)?.[0]
+  const flowOf = (sig: string) => analyzeSignalFlow(dMod, declSrc, sig, dLookup)!
+  const KEYWORD_LABELS = ['wire', 'reg', 'logic', 'bit', 'end', 'assign', 'always', 'signed']
+
+  const fw1 = flowOf('w1')
+  check('声明即赋值：wire w1 = a & b 能取到来源 a / b',
+    fw1.sources.some(x => x.label === 'a') && fw1.sources.some(x => x.label === 'b'),
+    `来源: ${fw1.sources.map(x => x.label).join(',') || '(空)'}`)
+  check('声明即赋值：不再产生名为 wire/logic 的假节点',
+    ![...fw1.sources, ...fw1.sinks].some(n => KEYWORD_LABELS.includes(n.label)),
+    `节点: ${[...fw1.sources, ...fw1.sinks].map(n => n.label).join(',')}`)
+  check('带位宽的声明即赋值：wire [7:0] w2 = {a,b} 来源正确',
+    flowOf('w2').sources.some(x => x.label === 'a') && flowOf('w2').sources.some(x => x.label === 'b'),
+    `来源: ${flowOf('w2').sources.map(x => x.label).join(',') || '(空)'}`)
+  check('signed 限定词 + 位宽：wire signed [7:0] w3 = a 来源正确',
+    flowOf('w3').sources.some(x => x.label === 'a'),
+    `来源: ${flowOf('w3').sources.map(x => x.label).join(',') || '(空)'}`)
+  check('logic + 三元表达式：logic w4 = a ? b : c 三个来源都在',
+    ['a', 'b', 'c'].every(n => flowOf('w4').sources.some(x => x.label === n)),
+    `来源: ${flowOf('w4').sources.map(x => x.label).join(',') || '(空)'}`)
+  check('一条里多个声明符：m1 只认自己的表达式（不把 m2/c 当来源）',
+    flowOf('m1').sources.some(x => x.label === 'a') && flowOf('m1').sources.some(x => x.label === 'b')
+      && !flowOf('m1').sources.some(x => x.label === 'm2' || x.label === 'c'),
+    `来源: ${flowOf('m1').sources.map(x => x.label).join(',')}`)
+  // 参数出现在驱动表达式里时应记为 const（不是 logic）——参数是 elaboration 时常量，不是信号
+  const paramSrc = [
+    'module p2 #(parameter SEL = 1) (input wire a, output wire y);',
+    '    wire t = a + SEL;',
+    '    assign y = t;',
+    'endmodule',
+  ].join('\n')
+  const pp2 = buildProject({ 'p2.sv': paramSrc })
+  const pm2 = pp2.allModules.find(m => m.moduleName === 'p2')!
+  const fParams = analyzeSignalFlow(pm2, paramSrc, 't', (n) => pp2.moduleIndex.get(n)?.[0])!
+  check('驱动表达式里的模块参数标成常量（不是"内部逻辑"，界面上也不可点）',
+    fParams.sources.some(x => x.kind === 'const' && x.label === 'SEL')
+      && !fParams.sources.some(x => x.kind === 'logic' && x.label === 'SEL'),
+    `来源: ${fParams.sources.map(x => `${x.kind}:${x.label}`).join(',')}`)
+
+  check('普通 assign 未被影响（回归保护）',
+    flowOf('z').sources.some(x => x.label === 'w1'),
+    `来源: ${flowOf('z').sources.map(x => x.label).join(',') || '(空)'}`)
+
   // 位宽切片连接也能识别（.a(sum[3:0]) 形式）
   const sliceSrc = [
     'module sub (input wire [3:0] a); endmodule',
@@ -1613,6 +1790,395 @@ function signalFlowChecks() {
   check('位宽切片连接被识别为实例输入去向',
     busFlow.sinks.some(s => s.kind === 'instance-in' && s.label === 'u_s.a'),
     `去向: ${busFlow.sinks.map(s => s.label).join(',')}`)
+}
+
+/**
+ * 语句切片回归（2026-10-01 修 R8）。
+ *
+ * 缺陷：`sliceStatements()` 只认「depth==0 处的分号」，而 `always/initial … begin…end`
+ * 块尾**没有分号**，扫描于是越过块尾 `end`，把后面的 `assign` 吞进同一条语句：
+ *   · `assign` 的左值被解析成 `end` → 流向图出现名为 `end` 的假节点；
+ *   · 真正的驱动信号只出现在右侧 → 被记成"读取"而非"驱动" → **信号来源整个丢失**；
+ *   · 左窗"相关语句"把两块粘成一条，行号全部落在块首。
+ * 修好后还要保证两个例外不被切坏：`end else …` 与命名块 `end : name`。
+ */
+function statementSliceChecks() {
+  console.log('== 语句切片：begin…end 块尾无分号（含 end else / 命名块） ==')
+
+  // ① 靶子：always 块后紧跟两条 assign
+  const src = [
+    'module m (input wire clk, input wire rst_n, input wire din, output reg [7:0] q, output wire [7:0] y);',
+    '    reg [7:0] d;',
+    '    always @(posedge clk or negedge rst_n) begin',
+    '        if (!rst_n) begin',
+    "            q <= 8'd0;",
+    '        end else begin',
+    '            q <= d;',
+    '        end',
+    '    end',
+    '    assign d = din;',
+    '    assign y = d;',
+    'endmodule',
+  ].join('\n')
+  const p = buildProject({ 'm.v': src })
+  const mod = p.allModules.find(m => m.moduleName === 'm')!
+  const lookup = (n: string) => p.moduleIndex.get(n)?.[0]
+  const units = sliceStatements(moduleBody(blankComments(src), mod).text)
+  const texts = units.map(u => u.text)
+
+  check('always…end 自成一条语句（不与后面的 assign 合并）',
+    texts.some(t => /^always\b/.test(t) && /q <= d/.test(t) && !/assign/.test(t)),
+    texts.map(t => t.slice(0, 42)).join(' || '))
+  check("end else 不被劈开（两个分支在同一 unit 内）",
+    texts.some(t => /^always\b/.test(t) && /q <= 8'd0/.test(t) && /q <= d/.test(t)))
+  check('块尾之后的 assign 各自成一条语句',
+    texts.filter(t => /^assign\b/.test(t)).length === 2,
+    texts.filter(t => /^assign\b/.test(t)).map(t => t.slice(0, 20)).join(' || '))
+
+  // ② 流向：来源不再丢失，且没有 end 假节点
+  const dFlow = analyzeSignalFlow(mod, src, 'd', lookup)
+  check('always 块后的 assign 仍能取到来源（d ← din）',
+    dFlow.sources.some(s => s.kind === 'input-port' && s.label === 'din'),
+    `来源: ${dFlow.sources.map(s => `${s.kind}:${s.label}@L${s.line}`).join(',')}`)
+  check('流向里不再出现名为 end 的假节点',
+    ![...dFlow.sources, ...dFlow.sinks].some(n => n.label === 'end'),
+    `节点: ${[...dFlow.sources, ...dFlow.sinks].map(n => n.label).join(',')}`)
+  check('驱动节点的行号 = assign 实际所在行（L10，不是 always 块的 L3）',
+    dFlow.sources.length > 0 && dFlow.sources.every(s => s.line === 10),
+    `行号: ${dFlow.sources.map(s => s.line).join(',')}`)
+
+  // ③ 块内逐条语句的行号（不再一律取块首行）
+  const qFlow = analyzeSignalFlow(mod, src, 'q', lookup)
+  check('块内语句行号逐条精确（q ← d 在 L7）',
+    qFlow.sources.some(s => s.label === 'd' && s.line === 7)
+      && qFlow.sources.some(s => s.label === "8'd0" && s.line === 5),
+    `来源: ${qFlow.sources.map(s => `${s.label}@L${s.line}`).join(',')}`)
+
+  // ④ 命名块 `end : name`
+  const named = [
+    'module n (input wire clk, input wire a, output reg b);',
+    '    always @(posedge clk) begin : gen_blk',
+    '        b <= a;',
+    '    end : gen_blk',
+    '    wire c;',
+    'endmodule',
+  ].join('\n')
+  const np = buildProject({ 'n.v': named })
+  const nMod = np.allModules.find(m => m.moduleName === 'n')!
+  const nUnits = sliceStatements(moduleBody(blankComments(named), nMod).text)
+  check('命名块的 end : name 完整保留（不被切开）',
+    nUnits.some(u => /^always\b/.test(u.text) && /end\s*:\s*gen_blk/.test(u.text)),
+    nUnits.map(u => u.text.slice(0, 36)).join(' || '))
+  check('命名块之后的语句不被吞掉',
+    nUnits.some(u => /^wire\b/.test(u.text)),
+    nUnits.map(u => u.text.slice(0, 24)).join(' || '))
+
+  // ⑤ 无 begin 的 always（单语句体）仍按分号收尾
+  const simple = [
+    'module s (input wire clk, input wire a, output reg b, output wire c);',
+    '    always @(posedge clk) b <= a;',
+    '    assign c = a;',
+    'endmodule',
+  ].join('\n')
+  const sp2 = buildProject({ 's.v': simple })
+  const sMod = sp2.allModules.find(m => m.moduleName === 's')!
+  const sUnits = sliceStatements(moduleBody(blankComments(simple), sMod).text)
+  check('无 begin 的 always 体仍以分号收尾，且不吞下一条语句',
+    sUnits.some(u => /^always\b/.test(u.text) && /b <= a;/.test(u.text) && !/assign/.test(u.text))
+      && sUnits.some(u => /^assign\b/.test(u.text)),
+    sUnits.map(u => u.text.slice(0, 30)).join(' || '))
+}
+
+/**
+ * 全工程检索（2026-10-01，R15）。
+ *
+ * 需求：默认针对**当前打开的文件**提问；但当问题涉及当前文件之外的东西时，
+ * 要能在**整个工程**里找。方案 A 的链路零工具面（不注册工具），
+ * 所以检索放在上下文装配阶段：挑出"当前文件里没有的标识符"→ 全工程整词搜索 → 附命中位置。
+ */
+/**
+ * `include 跟随 + 头文件解析（2026-10-01，R16）。
+ *
+ * 用户报："include 的文件的信号关系，代码框架和信号流向都体现不出来。"
+ * 实测两处根因：
+ *   ① 44 处 `include 指向**工程根之外**（rtl/ 的兄弟目录 include/*.svh），只扫根目录 → 文件从未载入；
+ *   ② `detectLanguage` **不认 .svh/.vh**，而文件树侧认 → 头文件被载入却**从不解析**，
+ *      里面定义的模块永不进工程模型，实例化它的文件就成了黑盒。
+ */
+/**
+ * 宏行的处理（2026-10-01，R18）。
+ *
+ * 用户报："结构展示还是有问题 eth_board_link_channel 没有继续展开。"
+ * 根因：`stripComments` 把**任何含反引号的行整行吞掉**（当编译指令处理）。
+ * 而 `.TX_RX_MODE (`ACX_ETH_MODE_100G),` 这种是**宏使用**：整行吞掉会连带吃掉
+ * 同行后面的 `),`，在 `#(...)` 里留下**永不闭合的括号** → `matchParen` 一路匹配到
+ * 文件尾返回 -1 → **整个实例被静默丢弃**：
+ *   · `ebl/ebl_ep_link.sv` 对 `eth_board_link_channel` 的例化消失 → 层级链在这里**断掉**；
+ *   · 同时 `eth_board_link_channel` 变成"没人例化"的顶层孤点（结构展示里看着就是"展不开"）。
+ * 副作用同理：`logic [`W-1:0] x;` 这类**用宏的声明**整行被吞 → 信号直接消失。
+ */
+function macroLineChecks() {
+  console.log('== 宏行：指令吞整行 / 宏使用保留结构（R18） ==')
+  const wrap = (body: string): string => `module m;\n${body}\nendmodule\n`
+  const parse = (body: string) => parseVerilog(wrap(body), 'x.sv', 'systemverilog')[0]
+
+  // ① 实例的参数覆盖里含宏使用 → 实例必须仍被识别
+  const withMacro = parse([
+    '  sub #(',
+    '    .A (256),',
+    '    .B (`SOME_MACRO),',
+    '    .C (1)',
+    '  ) u_x (',
+    '    .a (b)',
+    '  );',
+  ].join('\n'))
+  check('参数覆盖里的宏使用不会让实例被丢弃（`MAC 不吞整行）',
+    withMacro?.instances.length === 1 && withMacro.instances[0].instanceName === 'u_x',
+    `实例数=${withMacro?.instances.length}`)
+
+  // ② 负向对照：把宏换成普通常量时行为应一致（说明差异只由宏引起）
+  const noMacro = parse([
+    '  sub #(',
+    '    .A (256),',
+    '    .B (2),',
+    '    .C (1)',
+    '  ) u_x (',
+    '    .a (b)',
+    '  );',
+  ].join('\n'))
+  check('（对照）同样的实例、参数不含宏时也识别',
+    noMacro?.instances.length === 1, `实例数=${noMacro?.instances.length}`)
+
+  // ③ 用宏的声明不能被吞行（否则信号直接消失）
+  // 用宏做位宽的**端口**：声明行被吞掉时该端口会直接从端口表消失
+  const macroPort = parseVerilog(
+    'module mp (input wire [`W-1:0] a, input wire [`W-1:0] b, output wire y);\n  assign y = a[0] ^ b[0];\nendmodule\n',
+    'mp.sv', 'systemverilog')[0]
+  check('用宏做位宽的端口不被吞行（端口表里两个都在）',
+    macroPort?.ports.some(p => p.name === 'a') && macroPort?.ports.some(p => p.name === 'b'),
+    `端口=${macroPort?.ports.map(p => p.name).join(',')}`)
+
+  // ④ 反向保护：行首的**编译指令**仍要吞掉整行（否则 `include/`define 会被当成代码）
+  const withDirective = parse('`include "a.svh"\n`define W 8\n  wire x;\n')
+  check('行首编译指令仍整行忽略（不产生伪实例/伪端口）',
+    withDirective?.instances.length === 0 && withDirective.ports.length === 0,
+    `实例=${withDirective?.instances.length} 端口=${withDirective?.ports.length}`)
+
+  // ⑤ 端到端：父模块的实例在，子模块才会挂在父下面（层级链不断）
+  const chainSrc: Record<string, string> = {
+    'parent.v': 'module parent; child #(.W(`WIDTH)) u_c (.a(b)); endmodule\n',
+    'child.v': 'module child #(parameter W = 8) (input wire a, output wire b);\n  assign b = a;\nendmodule\n',
+  }
+  const chain = buildProject(chainSrc)
+  const parent = chain.allModules.find(m => m.moduleName === 'parent')!
+  check('父模块能看到子实例（层级链不会在此断掉）',
+    parent.instances.length === 1 && parent.instances[0].moduleName === 'child',
+    parent.instances.map(i => i.moduleName).join(',') || '(无实例)')
+}
+
+function includeResolverChecks() {
+  console.log('== `include 跟随 + 头文件扩展名解析 ==')
+  const files: Record<string, string> = {
+    'top.v': '`include "defs.svh"\n`include <common/util.svh>\nmodule top; endmodule\n',
+    'defs.svh': '`define W 8\n`include "nested.svh"\n',
+    'nested.svh': '`define D 1\n',
+    'sub/util.svh': '`define U 1\n',
+  }
+
+  // ① 扫描：双引号与尖括号两种写法都要认，且保留"谁 include 的"
+  const refs = scanIncludes(files)
+  check('扫描 `include：双引号与尖括号都识别，并记录发出文件',
+    refs.length === 3 && refs.some(r => r.target === 'defs.svh' && r.from === 'top.v')
+      && refs.some(r => r.target === 'common/util.svh' && r.from === 'top.v')
+      && refs.some(r => r.target === 'nested.svh' && r.from === 'defs.svh'),
+    JSON.stringify(refs))
+
+  // ② 候选顺序：发出文件所在目录 → 工程根 → 上一级 → 上一级/include → 根/include
+  const cands = candidatePaths('a/b.svh', 'src/x.v', '/proj/rtl', ['a/b.svh'])
+  check('候选路径优先级：发出文件目录 → 工程根 → 上一级 → 上一级/include → 根/include',
+    cands[0].key === 'src/a/b.svh' && cands[1].key === 'a/b.svh'
+      && cands[2].key === '../a/b.svh' && cands[3].key === '../include/a/b.svh'
+      && cands[4].key === 'include/a/b.svh',
+    cands.map(c => c.key).join(' > '))
+  check('工程根的上一级能按词法拼成绝对路径（../include/x.svh）',
+    absOf('/proj/rtl', '../include/x.svh') === '/proj/include/x.svh',
+    absOf('/proj/rtl', '../include/x.svh'))
+
+  // ③ 闭包：跟随到"工程外兄弟目录"的文件，并递归跟随它自己的 include。
+  //    注意 fs 是"列目录 + 读文件"两件事：实现**从不试读不存在的路径**（否则控制台刷 400）。
+  const disk: Record<string, string> = {
+    '/proj/include/defs.svh': '`define W 8\n`include "nested.svh"\n',
+    '/proj/include/nested.svh': '`define D 1\n',
+  }
+  let listCalls = 0
+  let readCalls = 0
+  const memFs = {
+    list: async (dir: string) => {
+      listCalls++
+      const names = Object.keys(disk).filter(p => p.startsWith(`${dir}/`))
+        .map(p => p.slice(dir.length + 1)).filter(n => !n.includes('/'))
+      const dirs = Array.from(new Set(Object.keys(disk).filter(p => p.startsWith(`${dir}/`))
+        .map(p => p.slice(dir.length + 1)).filter(n => n.includes('/')).map(n => n.split('/')[0])))
+      if (names.length === 0 && dirs.length === 0) {
+        // 真实 fs 对不存在的目录返回 null；这里模拟之（调用方不该对未知目录调用）
+        return dir === '/proj' || dir === '/proj/rtl' || dir === '/proj/include' ? { dirs, files: names } : null
+      }
+      return { dirs, files: names }
+    },
+    read: async (abs: string) => { readCalls++; return disk[abs] ?? null },
+  }
+  return loadIncludeClosure({
+    files: { 'top.v': files['top.v'] }, root: '/proj/rtl', fs: memFs,
+    knownRootPaths: ['top.v'],
+  })
+    .then(c => {
+      check('闭包跟随到工程外兄弟目录（../include/）并递归跟随它的 include',
+        c.added['../include/defs.svh'] !== undefined && c.added['../include/nested.svh'] !== undefined,
+        Object.keys(c.added).join(','))
+      check('读不到的目标如实进 unresolved（不假装它存在）',
+        c.unresolved.length === 1 && c.unresolved[0].target === 'common/util.svh',
+        JSON.stringify(c.unresolved))
+      check('只对已确认存在的文件调用 read（不做"试读"→ 控制台不会刷 400）',
+        readCalls === Object.keys(c.added).length,
+        `read 调用 ${readCalls} 次 / 成功载入 ${Object.keys(c.added).length} 个`)
+      check('列目录次数很少（远少于候选路径数，避免请求风暴）',
+        listCalls <= 8, `list 调用 ${listCalls} 次`)
+      return loadIncludeClosure({ files: { 'top.v': files['top.v'] }, root: '', fs: memFs })
+    })
+    .then(noRoot => {
+      check('root 为空时闭包是空操作（示例工程不发起任何读取）',
+        Object.keys(noRoot.added).length === 0 && noRoot.unresolved.length === 0,
+        JSON.stringify(noRoot))
+
+      // ④ 头文件扩展名必须被解析（detectLanguage 与 RTL_EXTENSIONS 口径对齐）
+      check('detectLanguage 认头文件：.svh→systemverilog、.vh→verilog',
+        detectLanguage('a/b.svh') === 'systemverilog' && detectLanguage('a/b.vh') === 'verilog',
+        `${detectLanguage('a/b.svh')}/${detectLanguage('a/b.vh')}`)
+      check('detectLanguage 不认的头文件之外扩展名仍为 null（.vho 是网表，不解析）',
+        detectLanguage('a.vho') === null)
+
+      // ⑤ 端到端：头文件里（缩进 + 条件编译块内）的模块要进工程模型
+      const svh = [
+        '`ifndef CHILD_INCLUDED',
+        '`define CHILD_INCLUDED',
+        '  module child (input wire [7:0] in, output wire [7:0] rev);',
+        '    assign rev = in;',
+        '  endmodule',
+        '`endif',
+      ].join('\n')
+      const proj = buildProject({
+        'top.v': 'module top; child u (.in(), .rev()); endmodule\n',
+        '../include/child.svh': svh,
+      })
+      const names = proj.allModules.map(m => m.moduleName)
+      check('头文件里的模块（缩进 + `ifndef 块内）进入工程模型',
+        names.includes('child'), names.join(','))
+      check('实例化该模块的文件不再是无定义模块（黑盒判据：moduleIndex 查得到）',
+        proj.moduleIndex.get('child')?.[0] !== undefined)
+
+      // ⑥ 端到端（信号流向侧）：跟随 include 后，实例端口方向必须被解析。
+      //    这正是用户报的"信号流向体现不出来"——方向未解析时节点是 instance-unknown。
+      const flowSrc = [
+        'module top (input wire [7:0] din, output wire [7:0] dout);',
+        '  wire [7:0] mid;',
+        '  child u_child (.in(din), .rev(mid));',
+        '  assign dout = mid;',
+        'endmodule',
+      ].join('\n')
+      const childSvh = [
+        'module child (input wire [7:0] in, output wire [7:0] rev);',
+        '  assign rev = in;',
+        'endmodule',
+      ].join('\n')
+      // 注意：方向未知时实例节点会被归到**去向**（不知是不是驱动源），
+      // 方向已知（output）才进**来源**。所以两侧都要找。
+      const flowOfMid = (map: Record<string, string>): { kind: string; inSources: boolean } => {
+        const pr = buildProject(map)
+        const mod = pr.allModules.find(m => m.moduleName === 'top')!
+        const f = analyzeSignalFlow(mod, flowSrc, 'mid', (n) => pr.moduleIndex.get(n)?.[0])
+        const inSources = (f?.sources ?? []).find(n => n.label.includes('u_child'))
+        const node = inSources ?? (f?.sinks ?? []).find(n => n.label.includes('u_child'))
+        return { kind: node ? node.kind : '(无实例节点)', inSources: !!inSources }
+      }
+      const withInc = flowOfMid({ 'top.v': flowSrc, '../include/child.svh': childSvh })
+      const withoutInc = flowOfMid({ 'top.v': flowSrc })
+      check('跟随 include 后实例端口方向被解析（信号流向给出 instance-out 且算作来源）',
+        withInc.kind === 'instance-out' && withInc.inSources,
+        JSON.stringify(withInc))
+      check('（负向对照）不跟随 include 时同一实例是"方向未解析"——证明上一条断言抓得住',
+        withoutInc.kind === 'instance-unknown',
+        JSON.stringify(withoutInc))
+    })
+}
+
+function projectSearchChecks() {
+  console.log('== 全工程检索（默认当前文件 / 需要时搜全工程） ==')
+  const files: Record<string, string> = {
+    'top.v': [
+      'module top (input wire clk, output wire y);',
+      '  wire rtn_now_local = clk;',
+      '  assign y = rtn_now_local;',
+      'endmodule',
+    ].join('\n'),
+    'sub/feeder.sv': [
+      'module feeder (input wire clk);',
+      '  wire rtn_now = clk;',
+      '  assign other = rtn_now;',
+      'endmodule',
+    ].join('\n'),
+    'sub/pure.v': [
+      'module pure ();',
+      '  wire nothing_here = 1;',
+      'endmodule',
+    ].join('\n'),
+  }
+  const cur = files['top.v']
+
+  // ① 检索词：当前文件里有的不搜（省 token），没有的才搜；关键字过滤掉
+  const terms = extractSearchTerms('rtn_now 和 rtn_now_local 分别在哪儿？还有 wire 呢', cur)
+  check('检索词只取"当前文件里没有的"标识符（rtn_now_local 在本文里，不搜）',
+    terms.includes('rtn_now') && !terms.includes('rtn_now_local'), terms.join(','))
+  check('关键字/噪声词不作为检索词', !terms.includes('wire'), terms.join(','))
+
+  // ② 全工程整词搜索：跳过当前文件、带文件与行号
+  const r = searchProject(files, ['rtn_now'], 'top.v')
+  check('全工程检索命中其它文件并带行号（声明与使用都算，跳过当前文件）',
+    r.hits.length === 2 && r.hits.every(h => h.file === 'sub/feeder.sv')
+      && r.hits[0].line === 2 && r.hits[1].line === 3,
+    JSON.stringify(r.hits))
+  check('整词匹配：rtn_now 不会命中 rtn_now_local（避免张冠李戴）',
+    !searchProject(files, ['rtn_now'], 'top.v').hits.some(h => h.text.includes('rtn_now_local')),
+    JSON.stringify(r.hits.map(h => h.text)))
+
+  // ③ 无命中要**明说**，否则模型容易臆造
+  const none = searchProject(files, ['not_exist_anywhere'], 'top.v')
+  check('工程内无命中时明确写"没有任何命中"（防臆造）',
+    none.hits.length === 0 && none.text.includes('没有任何命中'), none.text)
+
+  // ④ 命中渲染成可直接拼进请求的文本（含文件名与行号）
+  check('检索结果渲染含文件名与行号',
+    r.text.includes('sub/feeder.sv') && /L2\s/.test(r.text), r.text.slice(0, 120))
+
+  // ⑤ 提问里点名工程内文件 → 附该文件内容（有行数上限）
+  const named = buildProjectSearchContext('看看 sub/pure.v 这个文件', files, 'top.v', cur)
+  check('点名文件时附上该文件内容',
+    named.text.includes('【点名文件】sub/pure.v') && named.text.includes('nothing_here'),
+    named.text.slice(0, 120))
+
+  // ⑥ 上限：命中过多要截断并标记
+  const many: Record<string, string> = {}
+  for (let i = 0; i < 12; i++) many[`f${i}.v`] = `module m${i};\n  wire hit_me = 1;\nendmodule\n`
+  const capped = searchProject(many, ['hit_me'], undefined)
+  check('命中过多时按上限截断并标记（每文件/总数/文件数都有上限）',
+    capped.truncated && capped.hits.length <= SEARCH_LIMITS.maxHits
+      && capped.files.length <= SEARCH_LIMITS.maxFiles, JSON.stringify({ hits: capped.hits.length, files: capped.files.length }))
+
+  // ⑦ 两条链路带检索结果后仍逐字一致（进程内链路漏传过一次）
+  const sc = '\n\n【全工程检索】命中 1 处'
+  const w = buildWireMessages({ history: [], message: '看这里', searchContext: sc })
+  const i2 = buildVibeRequest({ history: [], userText: '看这里', searchContext: sc })
+  check('带全工程检索结果时，两条链路文本仍逐字一致',
+    w[1].content === i2.messages[0].content, `wire=${w[1].content} || inproc=${i2.messages[0].content}`)
 }
 
 function pluginRouteChecks() {
@@ -1681,10 +2247,15 @@ async function main() {
   moduleInsightChecks()
   signalIndexChecks()
   signalFlowChecks()
+  statementSliceChecks()
   statementEditChecks()
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  macroLineChecks()
+  includeResolverChecks()
+  projectSearchChecks()
+  portDimensionChecks()
   portOnlySignalChecks()
   modelInfoChecks()
   tokenAndCacheChecks()
