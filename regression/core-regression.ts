@@ -103,10 +103,10 @@ for (const mod of project.allModules) {
           outOfRangeSamples.push(`${mod.file}::${mod.moduleName} ${s.name} L${sn.line}（模块 L${mod.lineRange[0]}-${mod.lineRange[1]}）`)
         }
       }
-      // 端口兜底摘选（kind='port'，位于模块头端口表）**设计上不可写回**：
-      // locateStatement 只认模块体，保存时会走"未定位已跳过"的提示路径。
-      // 因此写回定位率只对"可写回摘选"（模块体内语句）做 100% 要求。
-      if (sn.kind === 'port') { portSnippets++; continue }
+      // 端口声明摘选（kind='port'，位于模块头端口表）：2026-10-01（R19）起
+      // locateStatement **也支持模块头整行定位**，所以它们同样必须可写回 ——
+      // 不再从定位率里跳过，只单独计数（便于看端口声明覆盖率）。
+      if (sn.kind === 'port') portSnippets++
       if (!locateStatement(src, mod, sn.line, sn.text)) {
         locateMiss++
         if (locateMissSamples.length < 8) locateMissSamples.push(`${mod.file}::${mod.moduleName} ${s.name} L${sn.line}`)
@@ -160,8 +160,7 @@ if (dualEmpty === 0) ok('「左右窗皆空」的信号数 = 0（R1 防线）')
 else bad(`有 ${dualEmpty} 个信号点开两窗皆空`, dualEmptySamples.join(' | '))
 
 {
-  const writable = snippetTotal - portSnippets
-  if (locateMiss === 0) ok(`可写回摘选定位率 100%（${writable}/${writable}，红线 10；另有 ${portSnippets} 条端口兜底摘选按设计不可写回）`)
+  if (locateMiss === 0) ok(`可写回摘选定位率 100%（${snippetTotal}/${snippetTotal}，红线 10；其中端口声明摘选 ${portSnippets} 条也全部可写回）`)
   else bad(`有 ${locateMiss} 条可写回摘选无法定位 → 编辑保存会被跳过`, locateMissSamples.join(' | '))
 }
 

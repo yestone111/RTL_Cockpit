@@ -98,6 +98,22 @@ const readSaveUi = () => {
   }
 }
 
+/** 读取"本轮实际连带哪几行"的提示（RT-N18 用） */
+const readAttachUi = () => {
+  const scope = document.querySelector('.vibe-scope')
+  const notice = document.querySelector('.vibe-ctx-notice')
+  return {
+    scope: scope ? scope.textContent.trim() : null,
+    notice: notice ? notice.textContent.trim() : null,
+    // 提示里写的区间（"连带第 A–B 行"）
+    range: (() => {
+      const m = /连带第 (\d+)–(\d+) 行/.exec(scope ? scope.textContent : '')
+      return m ? [Number(m[1]), Number(m[2])] : null
+    })(),
+    dropped: /不带\*{0,2}文件内容/.test(scope ? scope.textContent : ''),
+  }
+}
+
 /** 读取 `include 跟随相关的界面状态（RT-N17 用） */
 const readIncludeUi = () => {
   const inc = document.querySelector('.explorer-include')
@@ -842,7 +858,7 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     await loadProject(tmpSearch, 2500)
     const ui0 = await page.evaluate(readSearchUi)
     const curLines = fs.readFileSync(path.join(tmpSearch, 'cur.v'), 'utf-8').split('\n').length
-    ;(ui0.scope || '').includes(`附带第 1–${curLines} 行`)
+    ;(ui0.scope || '').includes(`连带第 1–${curLines} 行`)
       ? ok(`默认附带**整文件**（提示写明全文 1–${curLines} 行，不再是光标窗口）`)
       : bad(`默认不是整文件（提示=${ui0.scope}，期望 1–${curLines} 行）`)
 
@@ -974,6 +990,188 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     bad(`RT-N17 执行异常：${e.message}`, '检查 explorer-include 提示或框图节点渲染')
   } finally {
     fs.rmSync(tmpInc, { recursive: true, force: true })
+  }
+
+
+  console.log('\n== RT-N18 附带范围提示必须与实际发出的一致（2026-10-01 新增） ==')
+  // 用户报："vibe coding 界面，无法看到代码"；模型回复"第 1–41 行到了我这里，42 行以后一个字节都没到"。
+  // 根因：1217 行的文件超预算被裁成 41 行，而界面提示仍写着"附带第 1–1217 行"（提示在撒谎），
+  // 且裁剪说明只出现在"没有消息"的空状态里，对话一开始就看不见。
+  const tmpBig = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-attach-'))
+  const bigLines = 1500
+  try {
+    // 每行约 40 字符 → 全文件 ≈ 13k tokens，6000 预算必然放不下，必须收缩
+    fs.writeFileSync(path.join(tmpBig, 'big.v'),
+      'module big (\n  input wire clk,\n  output wire q\n);\n' +
+      Array.from({ length: bigLines }, (_, i) => `  assign w${i} = clk;  // 这是第 ${i + 5} 行的填充注释`).join('\n') +
+      '\n  assign q = clk;\nendmodule\n')
+    // 新工程必须是**空对话**：VibeChat 的历史 key 用的是工程根，
+    // 之前传的是配置里的存档值（cfg.paths.projectRoot）→ 切换工程后读到**上一个工程的历史**
+    // （实测：临时工程继承了 sample-rtl 的 10 条历史，把上下文预算吃光 → 文件被整段丢掉）。
+    const priorMsgs = await page.evaluate(() => document.querySelectorAll('.vibe-msg').length)
+    priorMsgs === 0
+      ? ok('切换工程后对话历史不串台（新工程从空对话开始）')
+      : bad(`新工程里出现了 ${priorMsgs} 条历史消息（历史 key 用错了工程根）`)
+    let body = null
+    const attachPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(attachPattern, async route => {
+      try { body = route.request().postDataJSON() } catch { body = null }
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '好的' }, { type: 'done' }]),
+      })
+    })
+    // 预算必须在**页面加载前**写进 localStorage（配置只在启动时读一次）
+    await page.evaluate(() => {
+      const cfg = JSON.parse(localStorage.getItem('rtlcockpit.config') || '{}')
+      cfg.version = '1.7.1'
+      cfg.vibeChat = { ...(cfg.vibeChat || {}), maxContextTokens: 6000 }
+      localStorage.setItem('rtlcockpit.config', JSON.stringify(cfg))
+    })
+    await loadProject(tmpBig, 3000)
+    // 光标放到文件中部（约 500 行）
+    await page.click('.editor-host')
+    await page.keyboard.press('Control+Home')
+    for (let i = 0; i < 500; i++) await page.keyboard.press('ArrowDown')
+    await page.waitForTimeout(900)
+    const ui1 = await page.evaluate(readAttachUi)
+    const cursorLine = await page.evaluate(() => {
+      const m = /光标第 (\d+) 行/.exec(document.querySelector('.vibe-scope')?.textContent || '')
+      return m ? Number(m[1]) : null
+    })
+    ui1.range && ui1.range[0] > 1 && cursorLine && ui1.range[0] <= cursorLine && ui1.range[1] >= cursorLine
+      ? ok(`预算不够时提示写明**围绕光标**的实际区间（第 ${ui1.range[0]}–${ui1.range[1]} 行，光标 ${cursorLine}）`)
+      : bad(`超预算时提示区间不对（${JSON.stringify(ui1.range)}，光标 ${cursorLine}）`)
+    ;(ui1.notice || '').includes('预算')
+      ? ok(`裁剪说明**常驻可见**（「${(ui1.notice || '').slice(0, 40)}…」）`)
+      : bad(`裁剪说明没有常驻显示（${ui1.notice}）`)
+
+    await page.fill('.vibe-input textarea', '这个模块做什么？')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(1500)
+    const msgs = body && Array.isArray(body.messages) ? body.messages : []
+    const userText = (msgs.filter(m => m.role === 'user').pop() || {}).content
+    const sent = typeof userText === 'string' ? userText : ''
+    const m = /已附带第 (\d+)–(\d+) 行/.exec(sent)
+    const sentRange = m ? [Number(m[1]), Number(m[2])] : null
+    const codeLines = (sent.split('```')[1] || '').split('\n').length
+    sentRange && ui1.range && sentRange[0] === ui1.range[0] && sentRange[1] === ui1.range[1]
+      ? ok(`提示与**实际发出**的区间一致（都是 ${sentRange[0]}–${sentRange[1]}）`)
+      : bad(`提示与实发不一致：提示=${JSON.stringify(ui1.range)} 实发=${JSON.stringify(sentRange)}`)
+    // 注意：切片文本两端会加"省略"标记行，所以代码块行数会比区间跨度多 1–2 行
+    const span = sentRange ? sentRange[1] - sentRange[0] + 1 : 0
+    sentRange && Math.abs(span - codeLines) <= 4
+      ? ok(`请求体里真的带了这么多行（实发 ${codeLines} 行 ≈ 声明的 ${span} 行 + 省略标记）`)
+      : bad(`请求体行数与声明的区间不符（声明 ${span} 行，实发 ${codeLines} 行）`)
+    sentRange && sentRange[0] > 1 && sent.includes('省略前')
+      ? ok('被裁掉的部分有**显式缺口标记**（模型知道这不是全文，不会假装看完了）')
+      : bad(`被裁剪但没有显式缺口标记（sentRange=${JSON.stringify(sentRange)}）`)
+
+    // 预算够大（默认 64000）时：整份文件、且**不该**出现裁剪提示
+    await page.evaluate(() => {
+      const cfg = JSON.parse(localStorage.getItem('rtlcockpit.config') || '{}')
+      cfg.vibeChat = { ...(cfg.vibeChat || {}), maxContextTokens: 64000 }
+      localStorage.setItem('rtlcockpit.config', JSON.stringify(cfg))
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.editor-host', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+    const ui2 = await page.evaluate(readAttachUi)
+    const total = bigLines + 7
+    ui2.range && ui2.range[0] === 1 && ui2.range[1] === total && !ui2.notice
+      ? ok(`预算足够时提示写明**整份文件**（第 1–${total} 行）且无裁剪提示`)
+      : bad(`预算足够时提示不对（${JSON.stringify(ui2.range)} 共 ${total} 行，提示=${ui2.notice}）`)
+    await page.unroute(attachPattern)
+    fs.rmSync(tmpBig, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N18 执行异常：${e.message}`, '检查 vibe-scope 提示或请求体形状')
+  }
+
+
+  console.log('\n== RT-N19 原生工具 + agent 循环（2026-10-01 新增） ==')
+  // 用户要求："像正常 ai agent 那样工作……应该有权限创建文本，搜索工具之类的"。
+  // 这条用**桩流**验证客户端驱动的循环（不消耗 token、不依赖宿主重启）：
+  //   第 1 次请求 → 模型只要工具（tool-call 帧）→ 客户端**本地执行** read_file
+  //   → 把结果以原生 tool-role 消息**再问一次** → 第 2 次请求里必须带上工具结果 → 模型给出最终回答。
+  const tmpTool = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-tool-'))
+  try {
+    fs.writeFileSync(path.join(tmpTool, 'a.v'), 'module a (input wire clk, output wire q);\n  assign q = clk;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpTool, 'b.v'), 'module b (input wire x, output wire y);\n  assign y = x;  // B_MARKER\nendmodule\n')
+    const bodies = []
+    const toolPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(toolPattern, async route => {
+      let body = null
+      try { body = route.request().postDataJSON() } catch { body = null }
+      bodies.push(body)
+      const n = bodies.length
+      const frames = n === 1
+        ? [
+          { type: 'delta', text: '我先读一下 b.v。' },
+          { type: 'tool-call', id: 'c1', name: 'read_file', arguments: JSON.stringify({ path: 'b.v' }) },
+          { type: 'done' },
+        ]
+        : [{ type: 'delta', text: 'b.v 里 y 由 x 直接驱动。' }, { type: 'done' }]
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames(frames),
+      })
+    })
+    await loadProject(tmpTool, 2500)
+    await page.fill('.vibe-input textarea', 'b.v 里 y 是怎么来的？')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(2500)
+
+    const b1 = bodies[0] ?? {}
+    Array.isArray(b1.tools) && b1.tools.length >= 5 && b1.tools.some(t => t.name === 'read_file')
+      ? ok(`第 1 次请求带上工具声明（${(b1.tools || []).length} 个，含 read_file）`)
+      : bad(`第 1 次请求没有带工具声明（${JSON.stringify((b1.tools || []).map(t => t && t.name))}）`)
+    const msgs2 = (bodies[1] ?? {}).messages ?? []
+    const toolMsg = msgs2.find(m => m && m.role === 'tool')
+    toolMsg && String(toolMsg.toolCallId) === 'c1'
+      ? ok('第 2 次请求带回了**原生 tool-role 结果**（toolCallId 与调用对上）')
+      : bad(`第 2 次请求缺少工具结果（role=tool 的消息：${JSON.stringify(toolMsg)}）`)
+    const toolText = JSON.stringify(toolMsg && toolMsg.content)
+    toolText.includes('B_MARKER')
+      ? ok('工具结果里是**真实的文件内容**（客户端本地读取，模型据此作答）')
+      : bad(`工具结果里没有文件内容：${toolText.slice(0, 120)}`)
+    // 注意边界：客户端→宿主这一段用的是 `toolCalls` 字段（成对的 toolCallId 才能对上）；
+    // 转成 dsh 原生 `tool-call` 内容块是宿主的事，那条由冒烟断言覆盖。
+    const asst2 = msgs2.find(m => m && m.role === 'assistant'
+      && Array.isArray(m.toolCalls) && m.toolCalls.some(c => c && c.id === 'c1'))
+    asst2
+      ? ok('第 2 次请求带回了 assistant 的工具调用（toolCalls 里是对得上的 c1）')
+      : bad(`第 2 次请求缺少 assistant 的工具调用（${JSON.stringify(msgs2.map(m => ({ r: m && m.role, tc: m && m.toolCalls })))}）`)
+    const rows = await page.evaluate(() => Array.from(document.querySelectorAll('.vibe-tool-row')).map(r => r.textContent.trim()))
+    rows.some(r => r.includes('read_file'))
+      ? ok(`界面上看得到工具活动（「${(rows[0] || '').slice(0, 48)}…」）`)
+      : bad(`界面没有显示工具活动（rows=${JSON.stringify(rows)}）`)
+    const finalText = await page.evaluate(() => Array.from(document.querySelectorAll('.vibe-msg.assistant .vibe-content')).pop()?.textContent ?? '')
+    finalText.includes('y 由 x 直接驱动')
+      ? ok('循环结束后把模型的最终回答显示出来')
+      : bad(`最终回答缺失（${finalText.slice(0, 80)}）`)
+    // 关掉开关 → 不该再下发工具（退化为旧行为）
+    await page.evaluate(() => {
+      const cfg = JSON.parse(localStorage.getItem('rtlcockpit.config') || '{}')
+      cfg.version = '1.7.1'
+      cfg.vibeChat = { ...(cfg.vibeChat || {}), agentTools: false }
+      localStorage.setItem('rtlcockpit.config', JSON.stringify(cfg))
+    })
+    bodies.length = 0
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.editor-host', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+    await page.fill('.vibe-input textarea', '再看一次')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(1500)
+    const off = bodies[0] ?? {}
+    !('tools' in off)
+      ? ok('配置里关掉「原生工具」后不再下发工具声明（可退化为旧行为）')
+      : bad('关掉开关后仍然下发了工具声明')
+    await page.unroute(toolPattern)
+    fs.rmSync(tmpTool, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N19 执行异常：${e.message}`, '检查工具帧形状或客户端循环')
+    try { fs.rmSync(tmpTool, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })

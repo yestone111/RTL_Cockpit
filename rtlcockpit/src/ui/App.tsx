@@ -109,6 +109,8 @@ export default function App() {
   const ws = useMemo(() => createWorkspace(projectRoot), [projectRoot])
 
   const [treePaths, setTreePaths] = useState<{ paths: string[]; live: boolean }>({ paths: [], live: false })
+  /** 助手新建的文件（2026-10-01 原生工具）：要立刻出现在文件树里 */
+  const [createdPaths, setCreatedPaths] = useState<string[]>([])
   /** `include 跟随结果（2026-10-01）：让"某个 include 没载入"这件事看得见，而不是静默黑盒 */
   const [includeReport, setIncludeReport] = useState<{
     loaded: string[]; unresolved: { from: string; target: string }[]
@@ -388,6 +390,20 @@ export default function App() {
     setSaveStatus({ kind: 'idle' })
   }, [ws])
 
+  /**
+   * 助手新建文件（`create_file` 工具）。
+   *
+   * 边界（用户拍板）：**仅工程根内、仅新建、不覆盖**。
+   * 这里再兜一道：已存在就抛（工具实现里也判过，双保险），只读工程直接抛。
+   */
+  const onCreateFile = useCallback(async (path: string, content: string) => {
+    if (!ws.writeFile) throw new Error('当前工程是只读的（内置示例工程），不能新建文件')
+    if (files[path] !== undefined) throw new Error(`${path} 已存在，助手新建工具不覆盖已有文件`)
+    await ws.writeFile(path, content)
+    setFiles(prev => ({ ...prev, [path]: content }))
+    setCreatedPaths(prev => (prev.includes(path) ? prev : [...prev, path]))
+  }, [ws, files])
+
   const onToggleExpand = useCallback((pathId: string) => {
     setExpanded(prev => {
       const next = new Set(prev)
@@ -645,10 +661,16 @@ export default function App() {
             <VibeChat
               cfg={cfg.vibeChat}
               fullCfg={cfg}
-              projectRoot={cfg.paths.projectRoot}
+              // 必须用**当前工程根**（state），不是配置里的存档值：
+              // VibeChat 用它做对话历史的 localStorage key，用错就会"切换工程后历史串台"
+              // （2026-10-01 实测：临时工程读到了 sample-rtl 的 10 条历史，把上下文预算吃光 → 文件被整段丢掉）
+              projectRoot={projectRoot}
               activeFile={activeFile}
               fileContent={files[activeFile] ?? ''}
               projectFiles={files}
+              project={project}
+              onCreateFile={onCreateFile}
+              writable={ws.writable}
               cursorLine={cursor?.file === activeFile ? cursor.line : undefined}
               collapsed={ui.vibeCollapsed}
               onToggleCollapsed={() => setUi(prev => ({ ...prev, vibeCollapsed: !prev.vibeCollapsed }))}

@@ -77,10 +77,24 @@ export interface ChatTurnRequest {
    * 由 UI 侧先在全工程检索，把命中位置附在这里 —— 两条链路都追加同一段文本。
    */
   searchContext?: string
+  /** 原生工具声明（按调用下发；缺省 = 零工具面） */
+  tools?: readonly { name: string; description: string; parameters: Record<string, unknown> }[]
+  /**
+   * 本轮已产生的工具轮（assistant 的 toolCalls + tool 结果）。
+   * 两条链路（估算/离线的 wire 与进程内真实请求）都要带上，估算才准。
+   */
+  extraMessages?: {
+    role: 'assistant' | 'tool'
+    content: string
+    toolCalls?: { id: string; name: string; arguments: string }[]
+    toolCallId?: string
+  }[]
 }
 
 export type ChatStreamChunk =
   | { type: 'delta'; text: string }
+  /** 模型请求调用工具（2026-10-01 原生工具）：一条调用一帧，arguments 是完整 JSON 串 */
+  | { type: 'tool-call'; id: string; name: string; arguments: string }
   /** 真实用量（进程内链路才有；收到后应替换本地粗估） */
   | { type: 'usage'; usage: ChatUsage }
   /** 结束：带上本轮 assistant 消息要保存的 meta（replayState 往返用） */
@@ -193,6 +207,12 @@ export function buildWireMessages(req: ChatTurnRequest): WireMessage[] {
   if (req.fileContext) userText += renderFileContext(req.fileContext)
   if (req.searchContext) userText += req.searchContext
   out.push({ role: 'user', content: userText })
+  // 工具轮：assistant 的调用与 tool 的结果都要进 wire（估算与离线路径同样）
+  for (const m of req.extraMessages ?? []) {
+    const calls = (m.toolCalls ?? []).map(c => `[工具调用 ${c.name} ${c.arguments}]`).join(' ')
+    out.push({ role: m.role === 'tool' ? 'user' : 'assistant',
+      content: m.role === 'tool' ? `[工具结果] ${m.content}` : `${m.content}${calls ? ` ${calls}` : ''}`.trim() })
+  }
   return out
 }
 

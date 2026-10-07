@@ -46,7 +46,7 @@ for f in $CHANGED; do
     rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx)
                                        need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16" ;;
     rtlcockpit/src/core/project.ts)    need "RT-C01…C05（pathId 全树唯一）、RT-F01" ;;
-    rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、RT-N02 双窗可见性" ;;
+    rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、**RT-B16（端口声明摘选/可写回）**、RT-N02 双窗可见性" ;;
     rtlcockpit/src/core/signalFlow.ts) need "RT-H01…H04、**RT-B12（切片/行号）**、**RT-H08（声明即赋值的来源）**、RT-N10（流向节点可点）" ;;
     rtlcockpit/src/core/signalChain.ts) need "RT-H05…H07" ;;
     rtlcockpit/src/core/clock.ts)      need "RT-D01…D05" ;;
@@ -65,8 +65,8 @@ for f in $CHANGED; do
     rtlcockpit/src/core/includeResolver.ts|rtlcockpit/src/core/types.ts)
                                        need "**RT-B14（include 跟随/头文件解析）**、RT-N17、摘要哈希（P0-5 会比对）" ;;
     rtlcockpit/src/core/projectSearch.ts|rtlcockpit/src/core/contextBudget.ts)
-                                       need "**RT-N16（整文件默认 + 全工程检索）**、RT-K12 上下文预算" ;;
-    rtlcockpit/src/core/vibeRequest.ts) need "**RT-M14 消息形状**、RT-M08 零工具面、RT-K11/K12、P0-8；改模型调用路径还要跑 **RT-M13 真机**" ;;
+                                       need "**RT-N16（整文件默认 + 全工程检索）**、**RT-K13（附带范围/预算/提示不许撒谎）**、RT-K12" ;;
+    rtlcockpit/src/core/vibeRequest.ts|rtlcockpit/src/core/agentTools.ts) need "**RT-M14 消息形状**、**RT-M15 工具按调用下发**、**RT-N19 工具循环**、RT-M08 零工具面、RT-K11/K12、P0-8；改模型调用路径还要跑 **RT-M13 真机**" ;;
     rtlcockpit/src/core/pluginRoutes.ts) need "**RT-M12 路由表覆盖**、P0-8、RT-M09（线上是否已上线）" ;;
     rtlcockpit/scripts/smoke-test.ts)  need "断言数只增不减（**IN-06** 会拦）" ;;
     rtlcockpit/scripts/*|rtlcockpit/package.json|rtlcockpit/vite.config.ts)

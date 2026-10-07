@@ -24,6 +24,12 @@ export interface FileWindow {
   truncated: boolean
 }
 
+/**
+ * "并上模块头"的最大跨度（行）：端口表离窗口超过这么多行就不再拖回第 1 行。
+ * 见 sliceFileForContext 里的说明（R20：无条件拖回会让窗口翻倍，收缩阶梯失效）。
+ */
+const HEADER_MERGE_MAX_GAP = 120
+
 /** 光标模式默认窗口：前后各多少行 */
 export const DEFAULT_CURSOR_WINDOW = 80
 
@@ -75,7 +81,11 @@ export function sliceFileForContext(
   let to = end
   const headerEnd = findModuleHeaderEndLine(text)
   if (headerEnd !== null) {
-    if (headerEnd < from) from = 1
+    // 2026-10-01（R20）：只有**离窗口不远**时才"拖回第 1 行"把端口表一起带上。
+    // 此前无条件 `from = 1`：光标在 600 行、窗口 200–1000 时会被拖成 **1–1000**，
+    // 行数与 token 直接翻倍 —— 收缩阶梯（400/200/120/80/40）怎么收都超预算，
+    // 最后"整段文件被省略"，用户看到的就是"AI 一个字节都没拿到"。
+    if (headerEnd < from && from - headerEnd <= HEADER_MERGE_MAX_GAP) from = 1
     else if (headerEnd > to && headerEnd - to <= 40) to = headerEnd
   }
 
@@ -107,6 +117,12 @@ export interface BudgetInput<H extends Pick<ChatMessage, 'role' | 'content'> = C
   /** 本轮提问（**永不裁剪**） */
   userText: string
   file: FileWindow | null
+  /**
+   * 光标行（2026-10-01）：文件超预算需要收缩时，**围绕真实光标**收缩。
+   * 此前这里写死 `cursorGuess = 1`，于是 1217 行的文件被裁成"第 1–41 行"——
+   * 用户看到的正是这个区间，误以为"AI 没拿到文件"（实测报告："第 1–41 行到了，42 行以后一个字节都没到"）。
+   */
+  cursorLine?: number
   /**
    * 全工程检索结果（已渲染文本，见 core/projectSearch.ts）。
    * 2026-10-01：这是"用户在问当前文件之外的东西"时唯一的线索，**最后**才裁它。
@@ -185,12 +201,26 @@ export function applyContextBudget<H extends Pick<ChatMessage, 'role' | 'content
     // 注意：这里必须用**原始**行数作为比较基准，收缩后再与当前行数比 ——
     // 原先拿同一个数组的 length 和自己比，导致「已收缩」说明永远不触发（P1a-3 自测发现）。
     const originalLines = (file.text || '').split('\n').length
-    const cursorGuess = 1
-    for (const w of [40, 20, 10]) {
+    // 阶梯从大到小：先保住一大段（±400 行）、实在超预算再往下收，最后退回 ±40/±20/±10。
+    // 旧阶梯是 [40,20,10]，第一次收缩就把上下文砍到 41 行 —— 对"让 AI 看懂代码"太狠。
+    // ⚠ 两处细节都踩过坑：
+    //   · 某一档对当前文件"并不更小"时必须 **continue 而不是 break** ——
+    //     否则第一档 ±400 对 400 行的文件是空操作，直接跳出循环 → 文件被整段丢掉（既有断言 ⑥ 抓到）；
+    //   · 必须拿**收缩前**的文本与"相对本窗口的光标"去切，并把结果行号还原成**原文件行号**，
+    //     否则对"本来就是一个窗口"的文件会切错区域、行号也会错。
+    const baseFrom = file.lineRange[0]
+    const baseText = file.text
+    const relCursor = Math.min(
+      Math.max((input.cursorLine ?? 1) - (baseFrom - 1), 1),
+      Math.max(1, baseText.split('\n').length),
+    )
+    for (const w of [400, 200, 120, 80, 40, 20, 10]) {
       if (size() <= max) break
-      const smaller = sliceFileForContext(file.text, cursorGuess, 'cursor', w)
-      if (!smaller || smaller.text.length >= file.text.length) break
-      file = smaller
+      const smaller = sliceFileForContext(baseText, relCursor, 'cursor', w)
+      if (!smaller || smaller.text.length >= file.text.length) continue
+      file = baseFrom === 1
+        ? smaller
+        : { ...smaller, lineRange: [smaller.lineRange[0] + baseFrom - 1, smaller.lineRange[1] + baseFrom - 1] }
     }
     // ③ 还超就把文件整段去掉
     if (size() > max) {

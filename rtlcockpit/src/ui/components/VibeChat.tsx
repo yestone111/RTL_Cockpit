@@ -18,6 +18,21 @@ import {
   buildProjectSearchContext, extractSearchTerms, searchProject,
   type ProjectSearchResult,
 } from '../../core/projectSearch'
+import { AGENT_TOOL_SCHEMAS, runAgentTool, type AgentToolResult } from '../../core/agentTools'
+import type { Project } from '../../core/project'
+import type { VibeToolCall } from '../../core/vibeRequest'
+
+/**
+ * 工具轮（本轮提问内"模型要工具 → 本地执行 → 再问"产生的消息）。
+ * 形状与 `ChatTurnRequest.extraMessages` 对齐（chat.ts 不依赖 vibeRequest，故在此就地声明）。
+ */
+type ToolRound = {
+  role: 'assistant' | 'tool'
+  content: string
+  toolCalls?: VibeToolCall[]
+  toolCallId?: string
+  isError?: boolean
+}
 import StatusBar from './StatusBar'
 
 const QUICK_PROMPTS = [
@@ -35,6 +50,12 @@ interface Props {
   fileContent: string
   /** 整个工程的文件（相对路径 → 内容），全工程检索用 */
   projectFiles: Record<string, string>
+  /** 已解析工程（module_summary 工具用；未就绪时传 null） */
+  project?: Project | null
+  /** 助手新建文件（create_file 工具）；失败要抛，工具会把原因回给模型 */
+  onCreateFile: (path: string, content: string) => Promise<void>
+  /** 当前工程是否可写（内置示例工程只读 → create_file 直接拒绝） */
+  writable: boolean
   cursorLine?: number
   collapsed: boolean
   onToggleCollapsed: () => void
@@ -110,6 +131,14 @@ export default function VibeChat(p: Props) {
   const [sending, setSending] = useState(false)
   /** 本轮已等待秒数（等待指示必须能看出"还在动"，否则用户分不清卡死还是在回复） */
   const [elapsed, setElapsed] = useState(0)
+  /**
+   * 工具活动日志（2026-10-01 原生工具）：每一步"模型要什么工具、拿回什么"都要看得见 ——
+   * 否则用户只看到 AI 停顿几秒，不知道它在自己翻文件。
+   */
+  const toolLogRef = useRef<{ step: number; name: string; args: string; preview: string; isError?: boolean; running?: boolean }[]>([])
+  const [toolLog, setToolLog] = useState<
+    { step: number; name: string; args: string; preview: string; isError?: boolean; running?: boolean }[]
+  >([])
   /** 上一轮全工程检索的结果摘要（让"搜了整个工程"这件事看得见） */
   const [lastSearch, setLastSearch] = useState<
     { terms: string[]; total: number; files: number; truncated: boolean; dropped: boolean } | null
@@ -176,6 +205,7 @@ export default function VibeChat(p: Props) {
       history,
       userText: text,
       file: fileWindow,
+      cursorLine: p.cursorLine,
       search: search.text,
       maxContextTokens: vc.maxContextTokens,
       historyKeepRounds: vc.historyKeepRounds,
@@ -218,25 +248,85 @@ export default function VibeChat(p: Props) {
       setCtxBrief(`${filePart} · 历史 ${req.history.length} 条${searchPart} · 预估 ${formatTokens(inputTokens)} tokens`)
     }
 
+    /**
+     * 原生工具 + agent 循环（2026-10-01）。
+     *
+     * 每一"步"= 一次模型调用：模型要么直接回答（没有工具调用 → 退出循环），
+     * 要么请求若干工具 → 我们**在本地执行**（工程文件在内存里，写操作走既有围栏）
+     * → 把 assistant(带 toolCalls) 与 tool(结果) 追加进 `extra` 后再问一次。
+     * 步数上限由配置决定（默认 6），达到上限就在气泡里如实说明。
+     */
+    const useTools = vc.agentTools === true
+    const maxSteps = Math.max(1, Math.min(20, vc.agentMaxSteps ?? 6))
+    const extra: ToolRound[] = []
+    toolLogRef.current = []
+    setToolLog([])
     try {
-      for await (const chunk of provider.stream(req)) {
-        if (chunk.type === 'delta') {
-          setMessages(prev => prev.map(m =>
-            m.id === assistantId ? { ...m, content: m.content + chunk.text } : m))
-        } else if (chunk.type === 'usage') {
-          // 真实用量（含缓存命中）—— 覆盖此前的本地粗估
-          const u = chunk.usage
-          setMessages(prev => prev.map(m => m.id === assistantId
-            ? { ...m, tokens: { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, estimated: false } }
-            : m))
-        } else if (chunk.type === 'done') {
-          // replayState 必须存下来并在下一轮原样回传（见 P1 设计稿 §5.6）
-          if (chunk.meta) {
-            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, meta: chunk.meta } : m))
+      for (let step = 1; step <= maxSteps; step++) {
+        const roundReq = {
+          ...req,
+          tools: useTools ? AGENT_TOOL_SCHEMAS : undefined,
+          extraMessages: extra.length > 0 ? extra : undefined,
+        }
+        const calls: VibeToolCall[] = []
+        let roundText = ''
+        for await (const chunk of provider.stream(roundReq)) {
+          if (chunk.type === 'delta') {
+            roundText += chunk.text
+            setMessages(prev => prev.map(m =>
+              m.id === assistantId ? { ...m, content: m.content + chunk.text } : m))
+          } else if (chunk.type === 'usage') {
+            // 真实用量（含缓存命中）—— 覆盖此前的本地粗估
+            const u = chunk.usage
+            setMessages(prev => prev.map(m => m.id === assistantId
+              ? { ...m, tokens: { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, estimated: false } }
+              : m))
+          } else if (chunk.type === 'tool-call') {
+            calls.push({ id: chunk.id, name: chunk.name, arguments: chunk.arguments })
+          } else if (chunk.type === 'done') {
+            // replayState 必须存下来并在下一轮原样回传（见 P1 设计稿 §5.6）
+            if (chunk.meta) {
+              setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, meta: chunk.meta } : m))
+            }
+          } else if (chunk.type === 'error') {
+            setMessages(prev => prev.map(m =>
+              m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
           }
-        } else if (chunk.type === 'error') {
-          setMessages(prev => prev.map(m =>
-            m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
+        }
+        // 没有工具调用 → 模型直接给了答案，循环结束
+        if (calls.length === 0) break
+        if (!useTools) break
+        // 记下这一轮的 assistant（含工具调用），下一轮必须原样带回（模型要对上 call id）
+        extra.push({ role: 'assistant', content: roundText, toolCalls: calls })
+        for (const c of calls) {
+          const logIdx = toolLogRef.current.length
+          toolLogRef.current = [...toolLogRef.current, {
+            step, name: c.name, args: c.arguments, preview: '', running: true,
+          }]
+          setToolLog(toolLogRef.current)
+          let result: AgentToolResult
+          try {
+            result = await runAgentTool(c.name, c.arguments, {
+              files: p.projectFiles,
+              project: p.project ?? undefined,
+              activeFile: p.activeFile || undefined,
+              root: p.projectRoot,
+              writable: p.writable,
+              createFile: p.onCreateFile,
+            })
+          } catch (e) {
+            result = { text: `工具执行异常：${e instanceof Error ? e.message : String(e)}`, isError: true }
+          }
+          extra.push({ role: 'tool', content: result.text, toolCallId: c.id, isError: result.isError })
+          const preview = result.text.replace(/\s+/g, ' ').slice(0, 160)
+          toolLogRef.current = toolLogRef.current.map((t, i) =>
+            i === logIdx ? { ...t, preview, isError: result.isError, running: false } : t)
+          setToolLog(toolLogRef.current)
+        }
+        if (step === maxSteps) {
+          setMessages(prev => prev.map(m => m.id === assistantId
+            ? { ...m, content: m.content + `\n\n⚠️ 已达工具步数上限（${maxSteps} 步），如需继续请再问一句。` }
+            : m))
         }
       }
     } catch (e) {
@@ -264,10 +354,40 @@ export default function VibeChat(p: Props) {
     }
   }
 
+  /** 最后一条 assistant 消息的 id（工具活动挂在它下面） */
+  const lastAssistantId = useMemo(
+    () => [...messages].reverse().find(m => m.role === 'assistant')?.id ?? null,
+    [messages])
+
   /** 输入过程中预览：这一问会不会触发"全工程检索"（只看当前文件里没有的标识符） */
   const previewTerms = useMemo(
     () => (p.fullCfg.vibeChat.projectSearch ? extractSearchTerms(input, p.fileContent) : []),
     [input, p.fileContent, p.fullCfg.vibeChat.projectSearch])
+
+  /**
+   * 本轮**真正会发出去**的文件区间（2026-10-01，R20）。
+   *
+   * 以前这一行提示用的是"预算之前"的切片，于是文件被预算裁成第 1–41 行时，
+   * 提示仍然写着"附带第 1–1217 行"——**提示在撒谎**，用户因此以为文件发出去了。
+   * 现在预览也走 `applyContextBudget`（与发送时同一函数），提示与实际一致。
+   * 依赖里不含输入框内容：文件区间基本由"文件 + 光标 + 历史 + 预算"决定。
+   */
+  const attachActual = useMemo(() => {
+    const vc = p.fullCfg.vibeChat
+    const mode: IncludeFileMode = (!includeFile || vc.includeFileMode === 'off') ? 'off' : vc.includeFileMode
+    const win = p.activeFile ? sliceFileForContext(p.fileContent, p.cursorLine, mode) : null
+    if (!win) return null
+    const b = applyContextBudget({
+      systemTokens: estimateTokens(VIBE_SYSTEM_PROMPT),
+      history: messages.slice(-p.cfg.historyLimit),
+      userText: '',
+      file: win,
+      cursorLine: p.cursorLine,
+      maxContextTokens: vc.maxContextTokens,
+      historyKeepRounds: vc.historyKeepRounds,
+    })
+    return { range: b.file?.lineRange ?? null, dropped: !b.file, notices: b.notices }
+  }, [includeFile, p.fullCfg.vibeChat, p.activeFile, p.fileContent, p.cursorLine, messages.length, p.cfg.historyLimit])
 
   /**
    * 本轮实际会附带什么（2026-10-01，R13）。
@@ -345,11 +465,6 @@ export default function VibeChat(p: Props) {
                 <div className="vibe-context-note">
                   {p.activeFile ? `当前文件：${p.activeFile}` : '暂无打开文件'}
                   {ctxBrief && <div className="vibe-ctx-brief">上轮上下文：{ctxBrief}</div>}
-                  {ctxNotices.length > 0 && (
-                    <div className="vibe-ctx-notice" title="上下文预算裁剪结果（P1：避免整文件 + 全量历史导致成本线性上涨）">
-                      ⚠ 已裁剪：{ctxNotices.join('；')}
-                    </div>
-                  )}
                 </div>
               </div>
             )}
@@ -377,6 +492,22 @@ export default function VibeChat(p: Props) {
                   </span>
                 )}
                 <div className="vibe-content">
+                  {/* 工具活动（2026-10-01 原生工具）：让"AI 在自己翻文件"这件事看得见。
+                      挂在最后一条 assistant 气泡里，按发生顺序列出：工具名 + 参数 + 结果摘要。 */}
+                  {m.role === 'assistant' && toolLog.length > 0 && m.id === lastAssistantId && (
+                    <div className="vibe-tool-log" data-testid="tool-log">
+                      {toolLog.map((t, i) => (
+                        <div key={i} className={`vibe-tool-row${t.isError ? ' err' : ''}`}>
+                          <span className="vibe-tool-step">第{t.step}步</span>
+                          <span className="vibe-tool-name">
+                            {t.running ? '⏳' : t.isError ? '⚠️' : '🔧'} {t.name}
+                          </span>
+                          <span className="vibe-tool-args" title={t.args}>{t.args.slice(0, 100)}</span>
+                          {!t.running && <span className="vibe-tool-preview" title={t.preview}>{t.preview.slice(0, 110)}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {/* 还没有任何正文时的等待指示：三点脉冲 + 计时 + 一句状态。
                       以前这里是**空气泡**——用户完全看不出模型是死了还是在回复。 */}
                   {m.role === 'assistant' && m.pending && m.content === '' && (
@@ -436,8 +567,12 @@ export default function VibeChat(p: Props) {
                   <>
                     🎯 默认针对：<b>{p.activeFile}</b>
                     {p.cursorLine ? `（光标第 ${p.cursorLine} 行）` : ''}
-                    {attach.range ? ` · 附带第 ${attach.range[0]}–${attach.range[1]} 行` : ''}
-                    {attach.truncated ? ' · 已裁剪' : ''}
+                    {attachActual?.dropped
+                      ? ' · ⚠ 文件过大，本轮**不带**文件内容'
+                      : attachActual?.range
+                        ? ` · 连带第 ${attachActual.range[0]}–${attachActual.range[1]} 行`
+                        : attach.range ? ` · 连带第 ${attach.range[0]}–${attach.range[1]} 行` : ''}
+                    {attachActual?.notices.length ? ' · 已裁剪' : ''}
                   </>
                 )
                 : attach.noFile
@@ -449,6 +584,14 @@ export default function VibeChat(p: Props) {
                   : '直接问就行，不用说明是哪个文件；问别处的名字会自动搜整个工程'}
               </span>
             </div>
+            {attachActual && attachActual.notices.length > 0 && (
+              <div className="vibe-ctx-notice" data-testid="attach-notice"
+                   title="上下文预算裁剪结果：这一行就是模型实际收到的内容范围">
+                ⚠ {attachActual.notices.join('；')}
+                {attachActual.range ? `（本轮实际只带了第 ${attachActual.range[0]}–${attachActual.range[1]} 行）` : ''}
+                —— 可在配置页调高「上下文预算」
+              </div>
+            )}
             {lastSearch && (
               <div className="vibe-scope-search" title="上一轮实际执行的全工程检索（命中的文件与行号已附给模型）">
                 🔍 {lastSearch.terms.length > 0 ? `已搜 ${lastSearch.terms.join('、')}` : '已附你点名的文件'}
