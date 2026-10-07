@@ -256,6 +256,16 @@ export default function ConfigPage(p: Props) {
                options={[['full', '整文件（默认）'], ['cursor', '光标附近'], ['off', '不带']]}
                onChange={v => set('vibeChat', { ...c.vibeChat, includeFileMode: v })} />
         </Row>
+        <Row label="原生工具（agent）" hidden={!matches('工具')}
+             tip="让助手自己 read_file / search_project / list_files / module_summary / create_file：模型要工具 → 本地执行 → 再问，最多跑下面那个步数。新建文件仅限工程根内且不覆盖已有文件">
+          <Bool value={c.vibeChat.agentTools}
+                onChange={v => set('vibeChat', { ...c.vibeChat, agentTools: v })} />
+        </Row>
+        <Row label="工具最大步数" hidden={!matches('步数')}
+             tip="一轮提问内最多几次工具调用；超过就停在当前结果上（防止无限循环烧 token）">
+          <Num value={c.vibeChat.agentMaxSteps} step={1} min={1}
+               onChange={v => set('vibeChat', { ...c.vibeChat, agentMaxSteps: Math.max(1, Math.min(20, v)) })} />
+        </Row>
         <Row label="全工程检索" hidden={!matches('工程检索')}
              tip="提问里出现当前文件没有的标识符时，自动在整个工程内整词搜索，把命中位置（文件:行）附给模型。关掉后助手只能看到当前文件">
           <Bool value={c.vibeChat.projectSearch}

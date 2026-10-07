@@ -24,11 +24,29 @@ export type VibeUsage = ChatUsage
 /** provider 归属信息：回传 assistant 消息时必须带（`RequestUserInput` 明确 `source?: never`） */
 export type VibeModelMeta = ChatModelMeta
 
+/** 一次工具调用（原生 tool-call 块） */
+export interface VibeToolCall {
+  id: string
+  name: string
+  /** 原始 JSON 字符串（模型产出） */
+  arguments: string
+}
+
 export interface VibeRequestMessage {
-  role: 'user' | 'assistant'
+  /**
+   * `assistant`：模型回复（可带 toolCalls）；
+   * `tool`：某个工具调用的结果（原生 tool-role 消息）。
+   */
+  role: 'user' | 'assistant' | 'tool'
   content: string
   /** 仅 assistant 可带；user 一律不带（契约要求） */
   source?: VibeModelMeta
+  /** 仅 assistant：本轮请求的工具调用 */
+  toolCalls?: VibeToolCall[]
+  /** 仅 tool：回答哪一次调用 */
+  toolCallId?: string
+  /** 仅 tool：该调用是否失败 */
+  isError?: boolean
 }
 
 export interface VibeRequest {
@@ -56,6 +74,12 @@ export interface BuildVibeRequestInput {
   fileContext?: VibeFileContext
   /** 全工程检索结果（已渲染文本）——与 chat.ts 的 searchContext 追加次序必须一致 */
   searchContext?: string
+  /**
+   * 本轮已产生的**工具轮**（assistant 的 toolCalls + tool 结果），按时间顺序追加在本轮提问之后。
+   * 2026-10-01（原生工具）：一次提问可能有多个"模型要工具 → 我们执行 → 再问"的回合，
+   * 这些回合必须原样带回去，模型才能对上 tool-call id。
+   */
+  extraMessages?: VibeRequestMessage[]
   /**
    * 历史里的 assistant 消息若缺 `meta`（旧数据 / 离线演示产物），
    * 用当前模型信息补齐 —— 契约要求 assistant 消息必须带 `source`。
@@ -102,6 +126,7 @@ export function buildVibeRequest(input: BuildVibeRequestInput): VibeRequest {
     + (input.fileContext ? renderFileContext(input.fileContext) : '')
     + (input.searchContext ?? '')
   messages.push({ role: 'user', content: text })
+  for (const m of input.extraMessages ?? []) messages.push(m)
 
   return { system: VIBE_SYSTEM_PROMPT, messages }
 }
@@ -125,6 +150,14 @@ export type VibeFrame =
   | { type: 'delta'; text: string }
   | { type: 'usage'; usage: VibeUsage }
   | { type: 'error'; message: string; code?: string }
+  /**
+   * 模型请求调用工具（2026-10-01，原生工具）。
+   * 由宿主从 `block-end`（完整 tool-call 块）翻译而来 —— 一条调用只发一帧完整参数，
+   * 客户端不必自己拼增量片段。
+   */
+  | { type: 'tool-call'; id: string; name: string; arguments: string }
+  /** 本轮工具调用的收尾（客户端可以据此判断"这一轮要不要继续跑"） */
+  | { type: 'tool-round'; calls: number }
   | { type: 'done'; finishReason?: string; meta?: VibeModelMeta }
 
 export function encodeVibeFrame(f: VibeFrame): string {
@@ -183,10 +216,27 @@ export function framesFromChunk(chunk: unknown, provider: string, model: string)
     type?: string; text?: string; usage?: VibeUsage
     reason?: { kind?: string; failure?: { message?: string; code?: string; status?: number } }
     replayState?: unknown
+    block?: { type?: string; id?: string; name?: string; arguments?: string }
   }
   switch (c?.type) {
     case 'text-delta':
       return c.text ? [{ type: 'delta', text: c.text }] : []
+    /**
+     * 工具调用：**只在 `block-end`（块完整）时下发**，一条调用一帧、参数是完整的 JSON 串。
+     * 理由：`tool-call-delta` 是增量片段（`argumentsDelta`），让客户端自己拼容易出错；
+     * `block-end` 的 `block` 已经是 `{type:'tool-call', id, name, arguments}` 的完整形状。
+     * 注意 `block-end` 对文本块也会触发 → 只有 tool-call 块才翻译成帧。
+     */
+    case 'block-end': {
+      const block = (chunk as { block?: { type?: string; id?: string; name?: string; arguments?: string } }).block
+      if (block?.type !== 'tool-call') return []
+      return [{
+        type: 'tool-call',
+        id: String(block.id ?? ''),
+        name: String(block.name ?? ''),
+        arguments: String(block.arguments ?? ''),
+      }]
+    }
     case 'usage':
       return c.usage ? [{ type: 'usage', usage: c.usage }] : []
     case 'finish': {
@@ -247,13 +297,26 @@ export interface DshModelSource {
   replayState?: unknown
 }
 
+export interface DshToolCallBlock {
+  type: 'tool-call'
+  id: string
+  name: string
+  /** 原始 JSON 字符串（模型产出，原样回传） */
+  arguments: string
+}
+export interface DshToolMessageSource { kind: 'tool'; callId: string }
+
 export interface DshRequestMessage {
-  role: 'user' | 'assistant'
-  content: DshTextBlock[]
-  /** 仅 assistant：稳定身份（跨轮必须**逐字一致**，否则打掉前缀缓存） */
+  role: 'user' | 'assistant' | 'tool'
+  content: (DshTextBlock | DshToolCallBlock)[]
+  /** user 不带；assistant/tool 必带（宿主契约） */
   id?: string
-  /** 仅 assistant：provider 归属 + replayState（下一轮原样回传） */
-  source?: DshModelSource
+  /** assistant：provider 归属 + replayState；tool：{kind:'tool', callId} */
+  source?: DshModelSource | DshToolMessageSource
+  /** 仅 tool：回答哪一次调用 */
+  toolCallId?: string
+  /** 仅 tool：该调用是否失败 */
+  isError?: boolean
 }
 
 /** 稳定且唯一的消息 id：同一 (角色, 内容, 续跑状态) 永远得到同一个 id（前缀稳定性） */
@@ -280,6 +343,18 @@ export function toRequestMessages(
   const out: DshRequestMessage[] = []
   for (const m of messages) {
     const text = m.content ?? ''
+    // ---- 工具结果（原生 tool-role）----
+    if (m.role === 'tool') {
+      out.push({
+        role: 'tool',
+        id: messageIdOf('tool', `${m.toolCallId ?? ''}\u0000${text}`, undefined),
+        source: { kind: 'tool', callId: m.toolCallId ?? '' },
+        toolCallId: m.toolCallId ?? '',
+        content: [{ type: 'text', text }],
+        ...(m.isError ? { isError: true } : {}),
+      })
+      continue
+    }
     if (m.role === 'user') {
       // 契约：user 输入不得带 id / source
       out.push({ role: 'user', content: [{ type: 'text', text }] })
@@ -289,10 +364,16 @@ export function toRequestMessages(
     const provider = meta?.provider ?? ''
     const model = meta?.model ?? ''
     const replayState = meta?.replayState
+    // assistant：正文 + 本轮的工具调用块（原样回传，模型据此对上 id）
+    const content: (DshTextBlock | DshToolCallBlock)[] = []
+    if (text) content.push({ type: 'text', text })
+    for (const tc of m.toolCalls ?? []) {
+      content.push({ type: 'tool-call', id: tc.id, name: tc.name, arguments: tc.arguments })
+    }
     const msg: DshRequestMessage = {
       role: 'assistant',
-      id: messageIdOf('assistant', text, replayState),
-      content: [{ type: 'text', text }],
+      id: messageIdOf('assistant', `${text}\u0000${JSON.stringify(m.toolCalls ?? [])}`, replayState),
+      content,
     }
     if (provider && model) {
       msg.source = replayState === undefined
@@ -327,6 +408,11 @@ export interface InProcessOptionsInput {
   messages: readonly unknown[]
   /** 固定系统提示词（走独立字段，不拼进 messages —— 前缀稳定性第一要件） */
   system?: string
+  /**
+   * 原生工具声明（`GenerateOptions.tools`）。**默认不传**（保持"零工具面"）；
+   * 只有调用方显式给出工具集时才下发 —— 见下面的注释与冒烟断言 RT-M08。
+   */
+  tools?: readonly { name: string; description: string; parameters: Record<string, unknown> }[]
   signal?: unknown
 }
 
@@ -335,15 +421,20 @@ export interface InProcessOptionsInput {
  *
  * 之所以做成**纯函数**：三条硬约束必须能被断言锁住，而不是靠人记得 ——
  *   1. **以 `prepared.config` 为基**（否则 `callConfigEquals` 拒绝派发，见上）；
- *   2. **绝不传 `tools`** ⇒ 模型零工具面。这是方案 A 相对"spawn 一个完整 agent"
- *      的安全前提（spawn 出来的 dsh 是完整 agent，工具面/权限都不受插件约束）；
+ *   2. **默认不传 `tools`** ⇒ 默认零工具面。这是方案 A 相对"spawn 一个完整 agent"
+ *      的安全前提（spawn 出来的 dsh 是完整 agent，工具面/权限都不受插件约束）。
+ *      **2026-10-01 变更（用户明确要求"像正常 agent 那样工作"）**：允许调用方显式传入
+ *      工具集 → 按调用下发（`GenerateOptions.tools`，**不注册全局工具面**，因此不会改变
+ *      其它 agent 看到的工具集）。默认仍为空，RT-M08 断言改为锁"**不传就一个都没有**"；
  *   3. **绝不传 `purpose`** ⇒ 契约只允许 `compaction` / `session-title` 两个取值，
  *      旁路对话不属于任何会话能力。
- * 谁将来想加 `tools`，会先撞到冒烟断言（RT-M08），从而必须显式改设计而不是悄悄放开。
  */
 export function buildInProcessOptions(i: InProcessOptionsInput): Record<string, unknown> {
   const o: Record<string, unknown> = { ...i.callConfig, messages: i.messages }
   if (i.system) o.system = i.system
+  // 原生工具（2026-10-01）：**按调用**下发（GenerateOptions.tools），
+  // 不注册到宿主全局工具面 —— 因此不会改变其它 agent 看到的工具集（设计稿 D3 的顾虑就此绕开）。
+  if (i.tools && i.tools.length > 0) o.tools = i.tools
   if (i.signal !== undefined) o.signal = i.signal
   return o
 }

@@ -325,15 +325,42 @@ function probeCapabilities(ctx: any, config: any): {
  *   · 不再每轮起进程（省 3–4s 冷启动）；
  *   · 真实 `usage`（含 cacheReadTokens）随帧下发 —— 成本第一次可度量；
  *   · 客户端断开即 `abort()` 模型调用，替代 180s 硬超时 + SIGKILL；
- *   · **不传 `tools`** ⇒ 模型零工具面（方案 A 的安全前提，见设计稿 §0/§5.2）；
+ *   · **默认不传 `tools`** ⇒ 默认零工具面（方案 A 的安全前提，见设计稿 §0/§5.2）。
+ *     2026-10-01：客户端可显式带 `tools`（**按调用**下发，不注册全局工具面），
+ *     用于 Vibe Coding 的"原生工具 + agent 循环"；形状与数量在 `sanitizeTools` 里校验；
  *   · **不传 `purpose`**（契约只允许 compaction/session-title）。
  *
  * provider/model 一律由宿主从 `agentDefaultModel` 取，**不接受客户端传入**
  * （否则前端就能把请求路由到任意 provider）。
  */
+/**
+ * 校验客户端传来的工具声明（2026-10-01，原生工具）。
+ *
+ * 为什么在这里校验：工具声明会被原样送进 `GenerateOptions.tools`，
+ * 形状不对会让派发直接失败；同时它也是客户端可控的输入，
+ * 必须有**数量与长度上限**（防止一次塞进上百个工具或超长描述把请求撑爆）。
+ */
+const TOOL_LIMITS = { maxTools: 16, maxName: 64, maxDesc: 2000 }
+
+function sanitizeTools(raw: unknown): { name: string; description: string; parameters: Record<string, unknown> }[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: { name: string; description: string; parameters: Record<string, unknown> }[] = []
+  for (const t of raw.slice(0, TOOL_LIMITS.maxTools)) {
+    const o = t as { name?: unknown; description?: unknown; parameters?: unknown }
+    const name = typeof o?.name === 'string' ? o.name.trim().slice(0, TOOL_LIMITS.maxName) : ''
+    if (!name) continue
+    const description = typeof o?.description === 'string' ? o.description.slice(0, TOOL_LIMITS.maxDesc) : ''
+    const parameters = (o?.parameters && typeof o.parameters === 'object' && !Array.isArray(o.parameters))
+      ? o.parameters as Record<string, unknown>
+      : { type: 'object', properties: {} }
+    out.push({ name, description, parameters })
+  }
+  return out.length > 0 ? out : undefined
+}
+
 async function streamInProcess(
   ctx: any, req: any, res: any,
-  body: { system?: string; messages?: VibeRequestMessage[] },
+  body: { system?: string; messages?: VibeRequestMessage[]; tools?: unknown },
 ): Promise<boolean> {
   const llm = ctx?.get?.('llm')
   if (typeof llm?.stream !== 'function') return false
@@ -381,6 +408,9 @@ async function streamInProcess(
       callConfig: prepared.config as Record<string, unknown>,
       messages: toRequestMessages(body.messages, { provider: sel.provider, model: sel.model }),
       system: body.system,
+      // 原生工具（2026-10-01）：**按调用**下发，不注册全局工具面。
+      // 客户端没给就不下发 → 默认仍是零工具面（RT-M08 锁住这个默认）。
+      tools: sanitizeTools(body.tools),
       signal: ac.signal,
     })
 
@@ -471,7 +501,7 @@ async function handleVibe(ctx: any, config: any, req: any, res: any, pathname: s
   }
   if (req.method === 'POST' && pathname === '/api/rtlcockpit/vibe/chat/stream') {
     const parsed = JSON.parse((await readBody(req)) || '{}') as {
-      task?: string; system?: string; messages?: VibeRequestMessage[]
+      task?: string; system?: string; messages?: VibeRequestMessage[]; tools?: unknown
     }
     // 优先进程内；关闭或不可用时回落 spawn（同一协议，前端无感）
     if (config?.useInProcessLlm !== false) {

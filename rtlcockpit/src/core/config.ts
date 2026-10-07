@@ -77,6 +77,15 @@ export interface CockpitConfig {
      * 关掉后助手只能看到当前文件（省 token）。
      */
     projectSearch: boolean
+    /**
+     * 原生工具（2026-10-01）：把 read_file / search_project / list_files /
+     * module_summary / create_file 作为**按调用下发**的工具给模型，并跑"模型要工具 → 本地执行 → 再问"
+     * 的循环。默认开（用户明确要求"像正常 agent 那样工作"）。
+     * 关掉后助手只能看到当前文件 + 全工程检索结果（旧的单轮行为）。
+     */
+    agentTools: boolean
+    /** 一轮提问内最多几轮工具调用（防止无限循环烧 token） */
+    agentMaxSteps: number
     /** 单轮上下文预算（本地粗估口径）；超限按 历史→文件区间→丢文件 的顺序裁剪 */
     maxContextTokens: number
     /** 至少保留最近几轮历史（超出才裁最旧的） */
@@ -145,6 +154,8 @@ export function defaultConfig(): CockpitConfig {
       // 只带光标附近 + 模块头，避免"每轮整文件"导致成本线性上涨（评审 4.3）。
       includeFileMode: 'full' as const,
       projectSearch: true,
+      agentTools: true,
+      agentMaxSteps: 6,
       maxContextTokens: 64000,
       historyKeepRounds: 4,
       defaultHeightRatio: 0.36, historyLimit: 200,

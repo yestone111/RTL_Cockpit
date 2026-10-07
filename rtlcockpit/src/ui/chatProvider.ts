@@ -50,7 +50,9 @@ async function checkVibeApi(): Promise<VibeHealth | null> {
  * 注意这里**不**把角色拍平 —— 拍平会丢角色语义，且让 provider 侧前缀缓存更易失效。
  * 同时带上 headless 兜底所需的扁平 task 文本（宿主按能力选择用哪个）。
  */
-function buildStreamBody(req: ChatTurnRequest): { system: string; messages: unknown[]; task: string } {
+function buildStreamBody(
+  req: ChatTurnRequest,
+): { system: string; messages: unknown[]; task: string; tools?: ChatTurnRequest['tools'] } {
   const files = req.fileContext
     ? {
       file: req.fileContext.file,
@@ -66,8 +68,11 @@ function buildStreamBody(req: ChatTurnRequest): { system: string; messages: unkn
   const built = buildVibeRequest({
     history: req.history, userText: req.message, fileContext: files,
     searchContext: req.searchContext,
+    extraMessages: req.extraMessages,
   })
-  return { system: built.system, messages: built.messages, task: buildTaskText(req) }
+  // 工具声明按调用下发（缺省不下发 = 零工具面）
+  const tools = req.tools && req.tools.length > 0 ? req.tools : undefined
+  return { system: built.system, messages: built.messages, task: buildTaskText(req), tools }
 }
 
 /** 构造发给模型的任务文本：系统提示 + 历史 + 可选当前文件（复用 core 的消息组装） */
@@ -128,6 +133,9 @@ function createVibeApiProvider(health: VibeHealth): ChatProvider {
         }
         for await (const frame of framesFromStream(chunks())) {
           if (frame.type === 'delta') yield { type: 'delta', text: frame.text }
+          else if (frame.type === 'tool-call') {
+            yield { type: 'tool-call', id: frame.id, name: frame.name, arguments: frame.arguments }
+          }
           else if (frame.type === 'usage') yield { type: 'usage', usage: frame.usage }
           else if (frame.type === 'error') yield { type: 'error', message: frame.message, code: frame.code }
           else if (frame.type === 'done') yield { type: 'done', finishReason: frame.finishReason, meta: frame.meta }

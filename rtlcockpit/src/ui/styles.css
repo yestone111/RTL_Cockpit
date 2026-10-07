@@ -501,6 +501,22 @@ body {
 }
 .vibe-scope.off { background: #f6f6f8; border-color: #e6e6ec; color: #8a8a96; }
 .vibe-scope b { color: #1f3d75; font-family: ui-monospace, Menlo, monospace; }
+/* 工具活动（2026-10-01 原生工具）：模型自己翻文件时，过程要看得见 */
+.vibe-tool-log {
+  margin: 4px 0 2px; padding: 4px 6px; border-radius: 4px;
+  background: #f6f8fc; border: 1px dashed #d3ddec;
+}
+.vibe-tool-row {
+  display: flex; gap: 6px; align-items: baseline;
+  font-size: 10.5px; line-height: 1.6; color: #4a5262;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.vibe-tool-row.err { color: #a05a00; }
+.vibe-tool-step { color: #8a93a3; flex: 0 0 auto; }
+.vibe-tool-name { color: #3f6ea8; font-weight: 600; flex: 0 0 auto; }
+.vibe-tool-args { color: #7a8290; font-family: ui-monospace, Menlo, monospace; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; }
+.vibe-tool-preview { color: #6a7280; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; }
+
 .vibe-scope-search {
   margin-top: 3px; font-size: 10.5px; color: #3f6ea8;
   background: #f4f8ff; border: 1px dashed #cfdffa; border-radius: 4px;
