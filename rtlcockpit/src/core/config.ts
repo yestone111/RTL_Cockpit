@@ -92,7 +92,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.7.0'
+export const CONFIG_VERSION = '1.7.1'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -145,7 +145,7 @@ export function defaultConfig(): CockpitConfig {
       // 只带光标附近 + 模块头，避免"每轮整文件"导致成本线性上涨（评审 4.3）。
       includeFileMode: 'full' as const,
       projectSearch: true,
-      maxContextTokens: 12000,
+      maxContextTokens: 64000,
       historyKeepRounds: 4,
       defaultHeightRatio: 0.36, historyLimit: 200,
     },
@@ -195,6 +195,14 @@ export function loadConfig(): CockpitConfig {
     // 沿用既有口径：只迁移「仍是旧默认值 cursor」的存档；用户手改过就尊重其选择。
     if (versionLt(stored, '1.7.0') && merged.vibeChat.includeFileMode === 'cursor') {
       merged.vibeChat = { ...merged.vibeChat, includeFileMode: 'full' }
+    }
+    // 1.7.1（2026-10-01）：上下文预算默认 12000 → 64000。
+    // 原因：用户报"vibe coding 看不到代码"，实测 1217 行的真实 RTL 文件 ≈ 15k tokens，
+    // 超预算后被裁成**第 1–41 行**送到模型那里 —— 看起来就是"AI 没拿到文件"。
+    // 12000 当初是 P1a-3 的成本守门值，对真实 RTL 文件明显偏小；64000 仍留有充分余量
+    // （当前模型上下文远大于此），且**用户手改过的值不动**。
+    if (versionLt(stored, '1.7.1') && merged.vibeChat.maxContextTokens === 12000) {
+      merged.vibeChat = { ...merged.vibeChat, maxContextTokens: 64000 }
     }
     return merged
   } catch {

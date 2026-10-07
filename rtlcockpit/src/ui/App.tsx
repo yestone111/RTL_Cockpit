@@ -645,7 +645,10 @@ export default function App() {
             <VibeChat
               cfg={cfg.vibeChat}
               fullCfg={cfg}
-              projectRoot={cfg.paths.projectRoot}
+              // 必须用**当前工程根**（state），不是配置里的存档值：
+              // VibeChat 用它做对话历史的 localStorage key，用错就会"切换工程后历史串台"
+              // （2026-10-01 实测：临时工程读到了 sample-rtl 的 10 条历史，把上下文预算吃光 → 文件被整段丢掉）
+              projectRoot={projectRoot}
               activeFile={activeFile}
               fileContent={files[activeFile] ?? ''}
               projectFiles={files}

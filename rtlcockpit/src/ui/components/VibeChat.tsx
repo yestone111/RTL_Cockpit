@@ -176,6 +176,7 @@ export default function VibeChat(p: Props) {
       history,
       userText: text,
       file: fileWindow,
+      cursorLine: p.cursorLine,
       search: search.text,
       maxContextTokens: vc.maxContextTokens,
       historyKeepRounds: vc.historyKeepRounds,
@@ -270,6 +271,31 @@ export default function VibeChat(p: Props) {
     [input, p.fileContent, p.fullCfg.vibeChat.projectSearch])
 
   /**
+   * 本轮**真正会发出去**的文件区间（2026-10-01，R20）。
+   *
+   * 以前这一行提示用的是"预算之前"的切片，于是文件被预算裁成第 1–41 行时，
+   * 提示仍然写着"附带第 1–1217 行"——**提示在撒谎**，用户因此以为文件发出去了。
+   * 现在预览也走 `applyContextBudget`（与发送时同一函数），提示与实际一致。
+   * 依赖里不含输入框内容：文件区间基本由"文件 + 光标 + 历史 + 预算"决定。
+   */
+  const attachActual = useMemo(() => {
+    const vc = p.fullCfg.vibeChat
+    const mode: IncludeFileMode = (!includeFile || vc.includeFileMode === 'off') ? 'off' : vc.includeFileMode
+    const win = p.activeFile ? sliceFileForContext(p.fileContent, p.cursorLine, mode) : null
+    if (!win) return null
+    const b = applyContextBudget({
+      systemTokens: estimateTokens(VIBE_SYSTEM_PROMPT),
+      history: messages.slice(-p.cfg.historyLimit),
+      userText: '',
+      file: win,
+      cursorLine: p.cursorLine,
+      maxContextTokens: vc.maxContextTokens,
+      historyKeepRounds: vc.historyKeepRounds,
+    })
+    return { range: b.file?.lineRange ?? null, dropped: !b.file, notices: b.notices }
+  }, [includeFile, p.fullCfg.vibeChat, p.activeFile, p.fileContent, p.cursorLine, messages.length, p.cfg.historyLimit])
+
+  /**
    * 本轮实际会附带什么（2026-10-01，R13）。
    * 与 send() 里用的是**同一个** `sliceFileForContext`，所以这条提示不会撒谎。
    * 目的：让"默认就是针对当前文件提问"这件事**看得见**，用户不必在问题里再报文件名。
@@ -345,11 +371,6 @@ export default function VibeChat(p: Props) {
                 <div className="vibe-context-note">
                   {p.activeFile ? `当前文件：${p.activeFile}` : '暂无打开文件'}
                   {ctxBrief && <div className="vibe-ctx-brief">上轮上下文：{ctxBrief}</div>}
-                  {ctxNotices.length > 0 && (
-                    <div className="vibe-ctx-notice" title="上下文预算裁剪结果（P1：避免整文件 + 全量历史导致成本线性上涨）">
-                      ⚠ 已裁剪：{ctxNotices.join('；')}
-                    </div>
-                  )}
                 </div>
               </div>
             )}
@@ -436,8 +457,12 @@ export default function VibeChat(p: Props) {
                   <>
                     🎯 默认针对：<b>{p.activeFile}</b>
                     {p.cursorLine ? `（光标第 ${p.cursorLine} 行）` : ''}
-                    {attach.range ? ` · 附带第 ${attach.range[0]}–${attach.range[1]} 行` : ''}
-                    {attach.truncated ? ' · 已裁剪' : ''}
+                    {attachActual?.dropped
+                      ? ' · ⚠ 文件过大，本轮**不带**文件内容'
+                      : attachActual?.range
+                        ? ` · 连带第 ${attachActual.range[0]}–${attachActual.range[1]} 行`
+                        : attach.range ? ` · 连带第 ${attach.range[0]}–${attach.range[1]} 行` : ''}
+                    {attachActual?.notices.length ? ' · 已裁剪' : ''}
                   </>
                 )
                 : attach.noFile
@@ -449,6 +474,14 @@ export default function VibeChat(p: Props) {
                   : '直接问就行，不用说明是哪个文件；问别处的名字会自动搜整个工程'}
               </span>
             </div>
+            {attachActual && attachActual.notices.length > 0 && (
+              <div className="vibe-ctx-notice" data-testid="attach-notice"
+                   title="上下文预算裁剪结果：这一行就是模型实际收到的内容范围">
+                ⚠ {attachActual.notices.join('；')}
+                {attachActual.range ? `（本轮实际只带了第 ${attachActual.range[0]}–${attachActual.range[1]} 行）` : ''}
+                —— 可在配置页调高「上下文预算」
+              </div>
+            )}
             {lastSearch && (
               <div className="vibe-scope-search" title="上一轮实际执行的全工程检索（命中的文件与行号已附给模型）">
                 🔍 {lastSearch.terms.length > 0 ? `已搜 ${lastSearch.terms.join('、')}` : '已附你点名的文件'}
