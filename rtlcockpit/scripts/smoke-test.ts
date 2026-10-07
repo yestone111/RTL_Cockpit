@@ -806,9 +806,16 @@ function portOnlySignalChecks() {
     JSON.stringify(unused[0]))
   check('该摘选文本就是端口声明行（含 i_unused）',
     !!unused[0]?.text.includes('i_unused'), unused[0]?.text)
-  check('模块体内真正用到的信号不会被端口兜底替换（o_y 无 port 摘选）',
-    (idx.snippets.get('o_y') ?? []).every(s => s.kind !== 'port'),
-    (idx.snippets.get('o_y') ?? []).map(s => s.kind).join(','))
+  // 2026-10-01（R19）需求变更：端口声明行**对所有端口都要列出**（用户报"点详情不含端口那一行"）。
+  // 这条断言原本写的是"体内用到就不该有 port 摘选"——那正是缺陷本身。
+  // 保留它真正要防的点：**体内语句不能被端口摘选替换掉**（两者都要在）。
+  const oy = idx.snippets.get('o_y') ?? []
+  check('体内用到的端口：端口声明行与体内语句**同时存在**（不是替换）',
+    oy.some(s => s.kind === 'port') && oy.some(s => s.kind !== 'port'),
+    oy.map(s => `L${s.line}:${s.kind}`).join(','))
+  check('端口声明行排在体内语句之前',
+    oy.length >= 2 && oy[0].kind === 'port' && oy[0].line < oy[1].line,
+    oy.map(s => `L${s.line}`).join(','))
 
   const ef = emptySignalFlow('i_unused', 'input')
   check('emptySignalFlow 返回可安全渲染的完整结构',
@@ -1917,6 +1924,62 @@ function statementSliceChecks() {
  *   · 同时 `eth_board_link_channel` 变成"没人例化"的顶层孤点（结构展示里看着就是"展不开"）。
  * 副作用同理：`logic [`W-1:0] x;` 这类**用宏的声明**整行被吞 → 信号直接消失。
  */
+/**
+ * 端口声明摘选（2026-10-01，R19）。
+ *
+ * 用户报："tc_quad.sv 中 i_tc_ffn_phase 信号，点击详情时候，列出来的代码行数，没有包含端口那一行。"
+ * 根因：端口兜底摘选写着"已有摘选就跳过"，于是信号只要在模块体里被用过一次，
+ * **端口声明行就消失了** —— 实测 tc_quad 的 54 个端口全部如此。
+ */
+function portSnippetChecks() {
+  console.log('== 端口声明摘选：所有端口都要带上端口那一行（R19） ==')
+  const src = [
+    'module p (',
+    '    input  wire [3:0] i_phase,',
+    '    input  wire       i_clk,',
+    '    output wire [3:0] o_phase',
+    ');',
+    '  reg [3:0] q;',
+    '  always @(posedge i_clk) q <= i_phase;',
+    '  assign o_phase = q;',
+    'endmodule',
+  ].join('\n')
+  const mod = parseVerilog(src, 'p.sv', 'systemverilog')[0]
+  const idx = buildSignalIndex(mod, src)
+  const snips = idx.snippets.get('i_phase') ?? []
+  check('被模块体用到的端口也带上端口声明行（放第一条，kind=port）',
+    snips.length >= 2 && snips[0].kind === 'port' && snips[0].line === 2,
+    snips.map(x => `L${x.line}:${x.kind}`).join(',') || '(空)')
+  check('顺序是"先声明、后用法"（端口行在前）',
+    snips.length >= 2 && snips[0].line < snips[1].line,
+    snips.map(x => `L${x.line}`).join(','))
+  check('端口行摘选文本与源码行一致（剥注释口径）',
+    snips[0]?.text === 'input  wire [3:0] i_phase,', JSON.stringify(snips[0]?.text))
+
+  // 端口行必须**可写回**：否则用户改了端口行会被告知"无法定位、未保存"
+  const span = snips[0] ? locateStatement(src, mod, snips[0].line, snips[0].text) : null
+  check('端口声明行能被 locateStatement 定位（写回安全）', !!span,
+    span ? `span=${span.start}-${span.end}` : '定位失败')
+  const edited = span ? applyStatementEdits(src, [{ span, text: 'input wire [7:0] i_phase,' }]) : ''
+  check('写回端口行：内容替换成功且缩进保留',
+    edited.includes('    input wire [7:0] i_phase,') && !edited.includes('[3:0] i_phase,'),
+    edited.split('\n')[1])
+
+  // 非 ANSI（端口名在模块头、声明在体内）不该多塞一行"头噪声"
+  const nonAnsi = ['module q (a, b);', '  input a;', '  output b;', '  assign b = a;', 'endmodule'].join('\n')
+  const m2 = parseVerilog(nonAnsi, 'q.v', 'verilog')[0]
+  const idx2 = buildSignalIndex(m2, nonAnsi)
+  const aSnips = idx2.snippets.get('a') ?? []
+  check('非 ANSI 端口不额外塞模块头那一行（只保留体内的声明行）',
+    !aSnips.some(x => x.kind === 'port') && aSnips.some(x => x.line === 2),
+    aSnips.map(x => `L${x.line}:${x.kind}`).join(',') || '(空)')
+
+  // 内部信号不受影响（本来就没有端口行）
+  check('内部信号不产生端口摘选',
+    !(idx.snippets.get('q') ?? []).some(x => x.kind === 'port'),
+    (idx.snippets.get('q') ?? []).map(x => `L${x.line}:${x.kind}`).join(','))
+}
+
 function macroLineChecks() {
   console.log('== 宏行：指令吞整行 / 宏使用保留结构（R18） ==')
   const wrap = (body: string): string => `module m;\n${body}\nendmodule\n`
@@ -2252,6 +2315,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  portSnippetChecks()
   macroLineChecks()
   includeResolverChecks()
   projectSearchChecks()

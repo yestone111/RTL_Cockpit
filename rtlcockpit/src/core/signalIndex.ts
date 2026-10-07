@@ -364,24 +364,34 @@ export function buildSignalIndex(mod: ModuleInfo, source: string): SignalLookup 
     snippets.set(sig.name, hits)
   }
 
-  // 端口兜底：只出现在模块头端口表里的信号（典型是模块内没被用到的 input，
-  // 如 fpga_rst_l）在模块体里一条语句都摘不到，左窗会显示“没有可摘选的语句”，
-  // 看起来就像“点了没反应”。这里补一条端口声明摘选，保证左窗一定有代码可看。
-  // 注意：端口行在模块头里，locateStatement 只认模块体，因此这类摘选不可写回
-  // （保存时会走“无法定位，已跳过”的提示路径，不会误改源码）。
+  // 端口声明摘选：**所有端口信号都要带上**（2026-10-01 修 R19）。
+  //
+  // 旧实现在这里写的是"只出现在端口表、模块体里一条都摘不到时才补一条"
+  // （`if ((snippets.get(sig.name) ?? []).length > 0) continue`），
+  // 后果：信号只要在模块体里被用过一次，**端口声明行就消失了**。
+  // 用户报："tc_quad.sv 的 i_tc_ffn_phase 点详情，列出的代码行没有端口那一行" ——
+  // 实测 tc_quad 的 54 个端口**全部**如此（`i_tc_ffn_phase` 只剩 L229/L249 两条 always）。
+  //
+  // 现在：端口（input/output/inout）把声明行放在**第一条**（读代码顺序：先看声明再看用法），
+  // 其余语句按行号跟在后面；文本取自剥注释后的 clean（与模块体摘选一致，才能被 locateStatement 定位）。
   const headerStart = offsetOfLine(clean, mod.lineRange[0])
   const headerEnd = Math.max(bodyStart, headerStart)
   if (mod.language !== 'vhdl' && headerEnd > headerStart) {
     const header = clean.slice(headerStart, headerEnd)
-    const srcLines = source.split('\n')
     for (const sig of signals) {
       if (sig.origin === 'internal') continue
-      if ((snippets.get(sig.name) ?? []).length > 0) continue
       const m = new RegExp(`\\b${escapeRegExp(sig.name)}\\b`).exec(header)
       if (!m) continue
       const line = lineOfOffset(headerStart + m.index, clean)
-      const text = (srcLines[line - 1] ?? sig.name).trim()
-      snippets.set(sig.name, [{ line, kind: 'port', text }])
+      const lineStart = offsetOfLine(clean, line)
+      const nl = clean.indexOf('\n', lineStart)
+      const text = clean.slice(lineStart, nl < 0 ? clean.length : nl).trim()
+      // 只认**带方向的端口声明行**（ANSI 头）。非 ANSI 的 `module m (a, b);` 行没有方向词，
+      // 那种写法真正的声明在模块体内，已被语句摘选覆盖 —— 不再多塞一行噪声。
+      if (!/\b(input|output|inout)\b/.test(text)) continue
+      const existing = snippets.get(sig.name) ?? []
+      if (existing.some(x => x.line === line)) continue
+      snippets.set(sig.name, [{ line, kind: 'port', text }, ...existing])
     }
   }
 
@@ -425,6 +435,22 @@ export function locateStatement(
       const uLine = lineOfOffset(bodyStart + u.start, clean)
       if (uLine === line && u.text.trim().startsWith(head)) {
         return { start: bodyStart + u.start, end: bodyStart + u.end, line }
+      }
+    }
+  }
+
+  // 端口声明行在**模块头**里（不在模块体语句序列中）→ 按"整行"定位。
+  // 2026-10-01 修 R19：端口声明摘选现在对所有端口都出现，必须能写回，
+  // 否则用户改了端口行会被告知"无法定位、未保存"。
+  // 注意 end 是**闭区间**的末字符下标（applyStatementEdits 用 slice(start, end + 1)）。
+  const headerStart = offsetOfLine(clean, mod.lineRange[0])
+  if (bodyStart > headerStart && line >= mod.lineRange[0] && line <= mod.lineRange[1]) {
+    const lineStart = offsetOfLine(clean, line)
+    if (lineStart >= headerStart && lineStart < bodyStart) {
+      const nl = clean.indexOf('\n', lineStart)
+      const lineEnd = nl < 0 ? clean.length : nl
+      if (lineEnd > lineStart && clean.slice(lineStart, lineEnd).trim() === want) {
+        return { start: lineStart, end: lineEnd - 1, line }
       }
     }
   }
