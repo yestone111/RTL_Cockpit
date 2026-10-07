@@ -525,6 +525,13 @@ function configMigrationChecks() {
   check('用户手改过的 off 不被迁移（尊重显式选择）', loadConfig().vibeChat.includeFileMode === 'off')
   store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.0', vibeChat: { includeFileMode: 'cursor' } }))
   check('当前版本自选 cursor 不再被迁移', loadConfig().vibeChat.includeFileMode === 'cursor')
+
+  // ---- 1.7.1（2026-10-01）：上下文预算默认 12000 → 64000（用户报"看不到代码"） ----
+  check('默认配置上下文预算为 64000（1.7.1+）', defaultConfig().vibeChat.maxContextTokens === 64000)
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.0', vibeChat: { maxContextTokens: 12000 } }))
+  check('1.7.0 的旧默认预算 12000 → 迁移为 64000', loadConfig().vibeChat.maxContextTokens === 64000)
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.0', vibeChat: { maxContextTokens: 30000 } }))
+  check('用户手改过的预算 30000 不被迁移', loadConfig().vibeChat.maxContextTokens === 30000)
   check('默认开启全工程检索', defaultConfig().vibeChat.projectSearch === true)
 
   // ---- 1.6.0：tokenStats 默认 false → true（评审 4.3），只迁移“沿用旧默认”的存档 ----
@@ -1931,6 +1938,71 @@ function statementSliceChecks() {
  * 根因：端口兜底摘选写着"已有摘选就跳过"，于是信号只要在模块体里被用过一次，
  * **端口声明行就消失了** —— 实测 tc_quad 的 54 个端口全部如此。
  */
+/**
+ * 附带范围与预算（2026-10-01，R20）。
+ *
+ * 用户报："vibe coding 界面，无法看到代码" —— 模型自己也说"第 1–41 行到了我这里，42 行以后一个字节都没到"。
+ * 实测：1217 行的真实 RTL 文件 ≈ 15k tokens，超过当时的默认预算 12000，被裁成**第 1–41 行**。
+ */
+function attachScopeChecks() {
+  console.log('== 附带范围：真给整文件 / 超预算时围绕光标收缩（R20） ==')
+  const big = ['module big (', '  input wire clk,', '  output wire q', ');']
+    .concat(Array.from({ length: 1200 }, (_, i) => `  assign x${i} = clk;  // 第 ${i + 5} 行`))
+    .concat(['endmodule']).join('\n')
+  const lines = big.split('\n').length
+  const sys = estimateTokens(VIBE_SYSTEM_PROMPT || '')
+  void sys
+
+  // ① 预算够 → 整文件（不裁剪、无提示）
+  const full = sliceFileForContext(big, 600, 'full')!
+  const b1 = applyContextBudget({
+    systemTokens: 100, history: [], userText: '这个模块做什么？', file: full,
+    cursorLine: 600, maxContextTokens: 64000, historyKeepRounds: 4,
+  })
+  check('预算足够时**整份文件**都带上（不裁剪、无裁剪提示）',
+    b1.file !== null && b1.file.lineRange[0] === 1 && b1.file.lineRange[1] === lines && b1.notices.length === 0,
+    `${b1.file ? b1.file.lineRange.join('-') : '(省略)'} / 提示=${b1.notices.join('；') || '无'} / 共 ${lines} 行`)
+
+  // ② 预算不足 → **围绕光标**收缩（不是永远第 1 行）
+  const b2 = applyContextBudget({
+    systemTokens: 100, history: [], userText: '这里在做什么？', file: full,
+    cursorLine: 600, maxContextTokens: 6000, historyKeepRounds: 4,
+  })
+  const r2 = b2.file?.lineRange
+  check('超预算时围绕**光标**收缩（区间覆盖光标行，而不是砍成第 1–41 行）',
+    !!r2 && r2[0] <= 600 && r2[1] >= 600 && r2[0] > 1,
+    `区间=${r2?.join('-')} 提示=${b2.notices.join('；')}`)
+
+  // ③ 阶梯从大往小：稍微超一点预算时应保住一大段（不是一上来就 40 行）
+  const b3 = applyContextBudget({
+    systemTokens: 100, history: [], userText: 'x', file: full,
+    cursorLine: 600, maxContextTokens: 20000, historyKeepRounds: 4,
+  })
+  const r3 = b3.file?.lineRange
+  check('轻微超预算时保住一大段（阶梯从 ±400 行起，而不是直接 ±40）',
+    !!r3 && (r3[1] - r3[0] + 1) > 200, `区间=${r3?.join('-')} (${r3 ? r3[1] - r3[0] + 1 : 0} 行)`)
+
+  // ④ "并上端口表"要有跨度上限：光标很远时不得把窗口拖回第 1 行（否则窗口翻倍、阶梯失效）
+  const far = sliceFileForContext(big, 600, 'cursor', 200)!
+  check('光标远离模块头时不再把窗口拖回第 1 行（并端口表有跨度上限）',
+    far.lineRange[0] > 1, `区间=${far.lineRange.join('-')}`)
+  const near = sliceFileForContext(big, 20, 'cursor', 200)!
+  check('光标靠近模块头时仍把端口表带上（原有行为保留）',
+    near.lineRange[0] === 1, `区间=${near.lineRange.join('-')}`)
+
+  // ⑤ 真丢掉文件时必须给出可操作的提示（用户要能知道"为什么看不到代码"）
+  // 极端：**单行**文件无法继续收缩，只能整段丢掉 —— 此时必须给出可操作提示
+  const oneLine = applyContextBudget({
+    systemTokens: 0, history: [], userText: 'x',
+    file: { text: 'f'.repeat(8000), lineRange: [1, 1], omittedFront: 0, omittedBack: 0, truncated: false },
+    cursorLine: 1, maxContextTokens: 1000, historyKeepRounds: 4,
+    measure: p2 => (p2.fileText ? 5000 : 0),
+  })
+  check('无法再收缩时丢掉文件，并给出可操作提示（调高预算 / 改附带粒度）',
+    oneLine.file === null && oneLine.notices.some(n => n.includes('预算')),
+    `文件=${oneLine.file ? '仍在' : '已省略'} 提示=${oneLine.notices.join('；')}`)
+}
+
 function portSnippetChecks() {
   console.log('== 端口声明摘选：所有端口都要带上端口那一行（R19） ==')
   const src = [
@@ -2315,6 +2387,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  attachScopeChecks()
   portSnippetChecks()
   macroLineChecks()
   includeResolverChecks()

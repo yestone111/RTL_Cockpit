@@ -65,7 +65,7 @@ for f in $CHANGED; do
     rtlcockpit/src/core/includeResolver.ts|rtlcockpit/src/core/types.ts)
                                        need "**RT-B14（include 跟随/头文件解析）**、RT-N17、摘要哈希（P0-5 会比对）" ;;
     rtlcockpit/src/core/projectSearch.ts|rtlcockpit/src/core/contextBudget.ts)
-                                       need "**RT-N16（整文件默认 + 全工程检索）**、RT-K12 上下文预算" ;;
+                                       need "**RT-N16（整文件默认 + 全工程检索）**、**RT-K13（附带范围/预算/提示不许撒谎）**、RT-K12" ;;
     rtlcockpit/src/core/vibeRequest.ts) need "**RT-M14 消息形状**、RT-M08 零工具面、RT-K11/K12、P0-8；改模型调用路径还要跑 **RT-M13 真机**" ;;
     rtlcockpit/src/core/pluginRoutes.ts) need "**RT-M12 路由表覆盖**、P0-8、RT-M09（线上是否已上线）" ;;
     rtlcockpit/scripts/smoke-test.ts)  need "断言数只增不减（**IN-06** 会拦）" ;;
