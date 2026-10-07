@@ -1087,6 +1087,93 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     bad(`RT-N18 执行异常：${e.message}`, '检查 vibe-scope 提示或请求体形状')
   }
 
+
+  console.log('\n== RT-N19 原生工具 + agent 循环（2026-10-01 新增） ==')
+  // 用户要求："像正常 ai agent 那样工作……应该有权限创建文本，搜索工具之类的"。
+  // 这条用**桩流**验证客户端驱动的循环（不消耗 token、不依赖宿主重启）：
+  //   第 1 次请求 → 模型只要工具（tool-call 帧）→ 客户端**本地执行** read_file
+  //   → 把结果以原生 tool-role 消息**再问一次** → 第 2 次请求里必须带上工具结果 → 模型给出最终回答。
+  const tmpTool = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-tool-'))
+  try {
+    fs.writeFileSync(path.join(tmpTool, 'a.v'), 'module a (input wire clk, output wire q);\n  assign q = clk;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpTool, 'b.v'), 'module b (input wire x, output wire y);\n  assign y = x;  // B_MARKER\nendmodule\n')
+    const bodies = []
+    const toolPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(toolPattern, async route => {
+      let body = null
+      try { body = route.request().postDataJSON() } catch { body = null }
+      bodies.push(body)
+      const n = bodies.length
+      const frames = n === 1
+        ? [
+          { type: 'delta', text: '我先读一下 b.v。' },
+          { type: 'tool-call', id: 'c1', name: 'read_file', arguments: JSON.stringify({ path: 'b.v' }) },
+          { type: 'done' },
+        ]
+        : [{ type: 'delta', text: 'b.v 里 y 由 x 直接驱动。' }, { type: 'done' }]
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames(frames),
+      })
+    })
+    await loadProject(tmpTool, 2500)
+    await page.fill('.vibe-input textarea', 'b.v 里 y 是怎么来的？')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(2500)
+
+    const b1 = bodies[0] ?? {}
+    Array.isArray(b1.tools) && b1.tools.length >= 5 && b1.tools.some(t => t.name === 'read_file')
+      ? ok(`第 1 次请求带上工具声明（${(b1.tools || []).length} 个，含 read_file）`)
+      : bad(`第 1 次请求没有带工具声明（${JSON.stringify((b1.tools || []).map(t => t && t.name))}）`)
+    const msgs2 = (bodies[1] ?? {}).messages ?? []
+    const toolMsg = msgs2.find(m => m && m.role === 'tool')
+    toolMsg && String(toolMsg.toolCallId) === 'c1'
+      ? ok('第 2 次请求带回了**原生 tool-role 结果**（toolCallId 与调用对上）')
+      : bad(`第 2 次请求缺少工具结果（role=tool 的消息：${JSON.stringify(toolMsg)}）`)
+    const toolText = JSON.stringify(toolMsg && toolMsg.content)
+    toolText.includes('B_MARKER')
+      ? ok('工具结果里是**真实的文件内容**（客户端本地读取，模型据此作答）')
+      : bad(`工具结果里没有文件内容：${toolText.slice(0, 120)}`)
+    // 注意边界：客户端→宿主这一段用的是 `toolCalls` 字段（成对的 toolCallId 才能对上）；
+    // 转成 dsh 原生 `tool-call` 内容块是宿主的事，那条由冒烟断言覆盖。
+    const asst2 = msgs2.find(m => m && m.role === 'assistant'
+      && Array.isArray(m.toolCalls) && m.toolCalls.some(c => c && c.id === 'c1'))
+    asst2
+      ? ok('第 2 次请求带回了 assistant 的工具调用（toolCalls 里是对得上的 c1）')
+      : bad(`第 2 次请求缺少 assistant 的工具调用（${JSON.stringify(msgs2.map(m => ({ r: m && m.role, tc: m && m.toolCalls })))}）`)
+    const rows = await page.evaluate(() => Array.from(document.querySelectorAll('.vibe-tool-row')).map(r => r.textContent.trim()))
+    rows.some(r => r.includes('read_file'))
+      ? ok(`界面上看得到工具活动（「${(rows[0] || '').slice(0, 48)}…」）`)
+      : bad(`界面没有显示工具活动（rows=${JSON.stringify(rows)}）`)
+    const finalText = await page.evaluate(() => Array.from(document.querySelectorAll('.vibe-msg.assistant .vibe-content')).pop()?.textContent ?? '')
+    finalText.includes('y 由 x 直接驱动')
+      ? ok('循环结束后把模型的最终回答显示出来')
+      : bad(`最终回答缺失（${finalText.slice(0, 80)}）`)
+    // 关掉开关 → 不该再下发工具（退化为旧行为）
+    await page.evaluate(() => {
+      const cfg = JSON.parse(localStorage.getItem('rtlcockpit.config') || '{}')
+      cfg.version = '1.7.1'
+      cfg.vibeChat = { ...(cfg.vibeChat || {}), agentTools: false }
+      localStorage.setItem('rtlcockpit.config', JSON.stringify(cfg))
+    })
+    bodies.length = 0
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.editor-host', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+    await page.fill('.vibe-input textarea', '再看一次')
+    await page.keyboard.press('Enter')
+    await page.waitForTimeout(1500)
+    const off = bodies[0] ?? {}
+    !('tools' in off)
+      ? ok('配置里关掉「原生工具」后不再下发工具声明（可退化为旧行为）')
+      : bad('关掉开关后仍然下发了工具声明')
+    await page.unroute(toolPattern)
+    fs.rmSync(tmpTool, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N19 执行异常：${e.message}`, '检查工具帧形状或客户端循环')
+    try { fs.rmSync(tmpTool, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

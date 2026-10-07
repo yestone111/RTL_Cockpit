@@ -27,6 +27,7 @@ import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlo
 import {
   buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
 } from '../src/core/projectSearch'
+import { AGENT_TOOL_SCHEMAS, runAgentTool } from '../src/core/agentTools'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -853,7 +854,16 @@ async function vibeRequestChecks() {
     messages: [{ role: 'user', content: 'hi' }],
     system: 'SYS', signal: { aborted: false },
   })
-  check('进程内选项不含 tools（模型零工具面 = 方案 A 的安全前提）', !('tools' in opts))
+  // 2026-10-01（用户要求"像正常 agent 那样工作"）：默认仍**不传** tools（零工具面），
+  // 但允许调用方显式给出工具集 → 按调用下发。这里锁"默认没有 / 显式才给"两件事。
+  check('进程内选项**默认**不含 tools（不显式给工具集时仍是零工具面）', !('tools' in opts))
+  const optsWithTools = buildInProcessOptions({
+    callConfig, messages: [], tools: [{ name: 't', description: 'd', parameters: { type: 'object' } }],
+  })
+  check('显式给出工具集时才下发（按调用，不动全局工具面）',
+    Array.isArray(optsWithTools.tools) && (optsWithTools.tools as unknown[]).length === 1)
+  check('空工具数组不下发（避免出现"有 tools 字段但是空的"这种歧义形状）',
+    !('tools' in buildInProcessOptions({ callConfig, messages: [], tools: [] })))
   check('进程内选项不含 purpose（契约只允许 compaction/session-title）', !('purpose' in opts))
   check('进程内选项**完整继承** prepared.config（含被补齐的 maxTokens/reasoningEffort）',
     opts.provider === 'p' && opts.model === 'm' &&
@@ -1944,6 +1954,110 @@ function statementSliceChecks() {
  * 用户报："vibe coding 界面，无法看到代码" —— 模型自己也说"第 1–41 行到了我这里，42 行以后一个字节都没到"。
  * 实测：1217 行的真实 RTL 文件 ≈ 15k tokens，超过当时的默认预算 12000，被裁成**第 1–41 行**。
  */
+/**
+ * 原生工具（agent）与工具轮协议（2026-10-01，R21）。
+ *
+ * 用户要求："我需要 vibe coding 能像正常 ai agent 那样工作。它应该有权限创建文本，搜索工具之类的。"
+ * 方案：`GenerateOptions.tools` **按调用**下发（不动宿主全局工具面），
+ * 工具**在客户端执行**（工程文件在内存里），写权限边界 = **仅新建、工程根内、不覆盖**。
+ */
+function agentToolChecks() {
+  console.log('== 原生工具（agent）：schema / 执行 / 边界 / 协议 ==')
+  const files: Record<string, string> = {
+    'top.v': 'module top (input wire clk);\n  wire a;\n  assign a = clk;\nendmodule\n',
+    'sub/child.sv': 'module child (input wire a, output wire b);\n  assign b = a;\nendmodule\n',
+  }
+  const project = buildProject(files)
+  const created: Record<string, string> = {}
+  const ctx = {
+    files, project, activeFile: 'top.v', root: '/proj', writable: true,
+    createFile: async (pth: string, content: string) => { created[pth] = content },
+  }
+  const run = (name: string, args: Record<string, unknown>) =>
+    runAgentTool(name, JSON.stringify(args), ctx)
+
+  // ① schema：形状与"说行为"的边界说明（同步断言，先跑）
+  const names = AGENT_TOOL_SCHEMAS.map(t => t.name)
+  check('工具清单齐全（读文件/搜索/列文件/模块摘要/新建文件）',
+    ['read_file', 'search_project', 'list_files', 'module_summary', 'create_file'].every(n => names.includes(n)),
+    names.join(','))
+  check('每个工具都有 name/description/parameters(object) 三件套',
+    AGENT_TOOL_SCHEMAS.every(t => t.name && t.description.length > 10
+      && (t.parameters as { type?: string }).type === 'object'), names.join(','))
+  check('create_file 的描述里写明"不会覆盖已有文件"（模型据此选行为）',
+    (AGENT_TOOL_SCHEMAS.find(t => t.name === 'create_file')?.description ?? '').includes('不会覆盖'))
+
+  // ② 协议（同步）：宿主把 tool-call 块翻成帧；工具轮消息形状正确
+  const frames = framesFromChunk(
+    { type: 'block-end', block: { type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{"path":"a"}' } },
+    'p', 'm',
+  )
+  check('block-end 的 tool-call 块被翻成完整 tool-call 帧（一条调用一帧，不用拼增量）',
+    frames.length === 1 && frames[0].type === 'tool-call' && frames[0].name === 'read_file', JSON.stringify(frames))
+  check('文本块的 block-end 不产生多余帧',
+    framesFromChunk({ type: 'block-end', block: { type: 'text', text: 'x' } }, 'p', 'm').length === 0)
+
+  const msgs = toRequestMessages([
+    { role: 'user', content: '看下 child' },
+    { role: 'assistant', content: '好的', toolCalls: [{ id: 'c1', name: 'read_file', arguments: '{}' }] },
+    { role: 'tool', content: '结果文本', toolCallId: 'c1' },
+  ], { provider: 'p', model: 'm' })
+  check('assistant 的 tool-call 块以原生形状进请求（模型据此对上 id）',
+    msgs[1].content.some(b => b.type === 'tool-call' && b.id === 'c1'), JSON.stringify(msgs[1].content))
+  check('工具结果以原生 tool-role 消息回到请求（带 toolCallId 与 kind=tool 来源）',
+    msgs[2].role === 'tool' && msgs[2].toolCallId === 'c1'
+      && (msgs[2].source as { kind?: string })?.kind === 'tool', JSON.stringify(msgs[2]))
+
+  // ③ 工具执行（异步 —— 用 promise 链，且**不做任何真实 I/O**，微任务即可跑完）
+  return (async () => {
+    const r1 = await run('read_file', { path: 'sub/child.sv' })
+    check('read_file 返回带行号的内容', r1.text.includes('module child') && /^\s*1\t/m.test(r1.text) && !r1.isError,
+      r1.text.slice(0, 60))
+    check('read_file 省略 path 时读当前打开的文件', (await run('read_file', {})).text.includes('module top'))
+    const miss = await run('read_file', { path: 'sub/chil.sv' })
+    check('read_file 文件不存在 → isError 且给相近建议', miss.isError && miss.text.includes('child'), miss.text)
+    check('read_file 拒绝绝对路径与 ..（路径围栏）',
+      (await run('read_file', { path: '/etc/passwd' })).isError
+        && (await run('read_file', { path: '../x.v' })).isError)
+    check('read_file 参数不是合法 JSON → isError 而不是抛异常',
+      (await runAgentTool('read_file', '{oops', ctx)).isError)
+    check('read_file 起始行超出文件 → isError 说明只有多少行',
+      (await run('read_file', { path: 'top.v', start: 99 })).isError)
+
+    const r2 = await run('search_project', { query: 'child' })
+    check('search_project 命中带 文件:行号', !r2.isError && r2.text.includes('sub/child.sv') && /L\d/.test(r2.text),
+      r2.text.slice(0, 80))
+    check('search_project 无命中时明说"没有任何命中"（防臆造）',
+      (await run('search_project', { query: 'zzz_nope_zzz' })).text.includes('没有任何命中'))
+    check('search_project 缺少 query → isError', (await run('search_project', {})).isError)
+
+    const r3 = await run('list_files', { filter: 'sub' })
+    check('list_files 支持过滤并列出行数', r3.text.includes('sub/child.sv') && r3.text.includes('行'), r3.text.slice(0, 60))
+
+    const r4 = await run('module_summary', { module: 'child' })
+    check('module_summary 给出模块位置/端口方向/子实例',
+      r4.text.includes('模块 child') && r4.text.includes('input') && r4.text.includes('端口'), r4.text.slice(0, 80))
+    check('module_summary 模块不存在 → isError', (await run('module_summary', { module: 'nope' })).isError)
+
+    // create_file：写权限边界（用户拍板：仅新建、工程根内、不覆盖）
+    const r5 = await run('create_file', { path: 'ffn/new_stage.sv', content: 'module new_stage; endmodule' })
+    check('create_file 新建成功并回报（写盘回调确实被调用）',
+      !r5.isError && created['ffn/new_stage.sv'] !== undefined && r5.text.includes('已新建'), r5.text)
+    const r6 = await run('create_file', { path: 'top.v', content: 'x' })
+    check('create_file 对已存在文件返回 isError 并解释"不会覆盖"',
+      r6.isError && r6.text.includes('不会覆盖'), r6.text)
+    const roCtx = { ...ctx, writable: false }
+    const r7 = await runAgentTool('create_file', JSON.stringify({ path: 'a.sv', content: 'x' }), roCtx)
+    check('只读工程（内置示例）拒绝新建', r7.isError && r7.text.includes('只读'), r7.text)
+    check('create_file 空内容不创建空文件',
+      (await run('create_file', { path: 'b.sv', content: '   ' })).isError)
+    check('create_file 同样受路径围栏约束（.. / 绝对路径）',
+      (await run('create_file', { path: '../x.sv', content: 'x' })).isError)
+    check('未知工具 → isError 并列出可用工具名',
+      (await runAgentTool('nope_tool', '{}', ctx)).text.includes('read_file'))
+  })()
+}
+
 function attachScopeChecks() {
   console.log('== 附带范围：真给整文件 / 超预算时围绕光标收缩（R20） ==')
   const big = ['module big (', '  input wire clk,', '  output wire q', ');']
@@ -2387,6 +2501,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  agentToolChecks()
   attachScopeChecks()
   portSnippetChecks()
   macroLineChecks()
