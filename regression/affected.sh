@@ -46,7 +46,7 @@ for f in $CHANGED; do
     rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx)
                                        need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16" ;;
     rtlcockpit/src/core/project.ts)    need "RT-C01…C05（pathId 全树唯一）、RT-F01" ;;
-    rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、RT-N02 双窗可见性" ;;
+    rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、**RT-B16（端口声明摘选/可写回）**、RT-N02 双窗可见性" ;;
     rtlcockpit/src/core/signalFlow.ts) need "RT-H01…H04、**RT-B12（切片/行号）**、**RT-H08（声明即赋值的来源）**、RT-N10（流向节点可点）" ;;
     rtlcockpit/src/core/signalChain.ts) need "RT-H05…H07" ;;
     rtlcockpit/src/core/clock.ts)      need "RT-D01…D05" ;;
