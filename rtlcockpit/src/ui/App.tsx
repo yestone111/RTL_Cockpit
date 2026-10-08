@@ -2,6 +2,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
+import {
+  buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
+  parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
+  type ModuleFunctionEntry, type ModuleFunctionMap,
+} from '../core/functionAnalysis'
+import { selectChatProvider } from './chatProvider'
 import { createWorkspace } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
 import { computeDomains } from '../core/clock'
@@ -404,6 +410,84 @@ export default function App() {
     setCreatedPaths(prev => (prev.includes(path) ? prev : [...prev, path]))
   }, [ws, files])
 
+  // ---- 模块功能分析（2026-10-01，R22）----
+  // 结果按 `file::module` 存 localStorage 并带源码指纹：模块源码变了就标记"过时"。
+  const [moduleFuncs, setModuleFuncs] = useState<ModuleFunctionMap>(
+    () => parseStoredFunctions(localStorage.getItem(funcStorageKey(projectRoot))),
+  )
+  const [funcProgress, setFuncProgress] = useState<
+    { done: number; total: number; running: boolean; error?: string } | null
+  >(null)
+  const funcCancelRef = useRef(false)
+
+  // 切换工程 → 载入该工程的分析结果
+  useEffect(() => {
+    setModuleFuncs(parseStoredFunctions(localStorage.getItem(funcStorageKey(projectRoot))))
+    setFuncProgress(null)
+  }, [projectRoot])
+
+  // 持久化（配额满等异常不能把界面打挂）
+  useEffect(() => {
+    try {
+      localStorage.setItem(funcStorageKey(projectRoot), JSON.stringify(moduleFuncs))
+    } catch { /* 忽略配额错误 */ }
+  }, [moduleFuncs, projectRoot])
+
+  /**
+   * 分析一组模块的功能（**批量**：一次请求分析一批，默认 8 个）。
+   * 全局按钮传 project.allModules；详情页按钮只传当前模块。可随时停止。
+   */
+  const analyzeModules = useCallback(async (targets: ModuleInfo[]) => {
+    if (targets.length === 0 || funcProgress?.running) return
+    funcCancelRef.current = false
+    setFuncProgress({ done: 0, total: targets.length, running: true })
+    try {
+      const provider = await selectChatProvider()
+      if (!provider.live) throw new Error('当前没有可用的模型（DSH 未连接）')
+      let done = 0
+      for (const batch of chunkModules(targets)) {
+        if (funcCancelRef.current) break
+        const items = batch.map(mod => {
+          const src = files[mod.file] ?? ''
+          const insight = moduleInsights.get(funcKey(mod.file, mod.moduleName))
+          return {
+            mod,
+            source: src,
+            roughSummary: insight?.description.summary,
+            logicHints: insight?.description.points.slice(0, 6),
+          }
+        })
+        const prompt = buildAnalysisPrompt(items)
+        let text = ''
+        for await (const chunk of provider.stream({ history: [], message: prompt.text })) {
+          if (chunk.type === 'delta') text += chunk.text
+          else if (chunk.type === 'error') throw new Error(chunk.message)
+        }
+        const parsed = parseAnalysisResponse(text, prompt.moduleNames)
+        const at = Date.now()
+        setModuleFuncs(prev => {
+          const next = { ...prev }
+          for (const it of items) {
+            const desc = parsed[it.mod.moduleName]
+            if (!desc) continue
+            next[funcKey(it.mod.file, it.mod.moduleName)] = {
+              text: desc, at, model: provider.label, digest: moduleDigest(it.source, it.mod),
+            }
+          }
+          return next
+        })
+        done += batch.length
+        setFuncProgress({ done, total: targets.length, running: true })
+      }
+      setFuncProgress(prev => prev ? { ...prev, running: false } : null)
+    } catch (e) {
+      setFuncProgress(prev => ({
+        done: prev?.done ?? 0, total: prev?.total ?? targets.length, running: false,
+        error: e instanceof Error ? e.message : String(e),
+      }))
+    }
+  }, [files, funcProgress?.running, moduleInsights])
+
   const onToggleExpand = useCallback((pathId: string) => {
     setExpanded(prev => {
       const next = new Set(prev)
@@ -705,12 +789,38 @@ export default function App() {
                       onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
+              <button className="mini-btn" data-testid="analyze-all"
+                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
+                      disabled={!project || funcProgress?.running}
+                      title={funcProgress?.error
+                        ? `上次分析失败：${funcProgress.error}`
+                        : '用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」'}>
+                {funcProgress?.running
+                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
+                  : '🧠 全局功能分析'}
+              </button>
+              {funcProgress?.running && (
+                <button className="mini-btn" data-testid="analyze-stop"
+                        onClick={() => { funcCancelRef.current = true }}>停止</button>
+              )}
             </div>
           )}
           {!speclensOn && (
             <div className="right-tabs">
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
+              <button className="mini-btn" data-testid="analyze-all"
+                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
+                      disabled={!project || funcProgress?.running}
+                      title="用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」">
+                {funcProgress?.running
+                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
+                  : '🧠 全局功能分析'}
+              </button>
+              {funcProgress?.running && (
+                <button className="mini-btn" data-testid="analyze-stop"
+                        onClick={() => { funcCancelRef.current = true }}>停止</button>
+              )}
             </div>
           )}
           {rightTab === 'diagram' && project && (
@@ -772,6 +882,11 @@ export default function App() {
                 }}
                 onClose={() => setDetailTarget(null)}
                 onViewInOverview={onViewInOverview}
+                funcEntry={moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)]}
+                funcStale={isStale(moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)],
+                  moduleDigest(insight.src, insight.mod))}
+                funcRunning={!!funcProgress?.running}
+                onAnalyzeModule={() => void analyzeModules([insight.mod])}
               />
             )
           })()}

@@ -631,6 +631,24 @@ body {
 .detail-body { flex: 1 1 auto; overflow-y: auto; padding: 4px 12px 12px; }
 .detail-section { padding: 8px 0; border-bottom: 1px dashed #ececf2; }
 .detail-section h4 { margin: 0 0 6px; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+/* 功能描述：AI 分析标记 / 过时标记 / 结构概览折叠 */
+.ai-mark {
+  font-size: 10px; color: #1f6f43; background: #e8f7ee; border: 1px solid #c9ecd8;
+  border-radius: 3px; padding: 0 4px; margin-left: 6px;
+}
+.stale-mark {
+  font-size: 10px; color: #a05a00; background: #fdf3e3; border: 1px solid #f2ddb8;
+  border-radius: 3px; padding: 0 4px; margin-left: 4px;
+}
+.detail-func-meta { font-size: 10.5px; color: #8a93a3; margin-top: 4px; }
+.detail-func-hint {
+  font-size: 10.5px; color: #8a93a3; margin-top: 6px;
+  border-left: 2px solid #e6e6ec; padding-left: 6px;
+}
+.detail-func-rough { margin-top: 8px; }
+.detail-func-rough > summary { font-size: 10.5px; color: #6a7280; cursor: pointer; }
+.detail-section h4 .spacer { flex: 1 1 auto; }
+.detail-section h4 { display: flex; align-items: center; gap: 4px; }
 .rough-mark {
   font-size: 10px; color: #a07a2c; background: #f7ecd0; border-radius: 3px; padding: 0 4px; font-weight: 400;
 }
