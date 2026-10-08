@@ -43,8 +43,18 @@ need() { [ -n "${SEEN[$1]:-}" ] && return 0; SEEN[$1]=1; ITEMS+=("$1"); }
 for f in $CHANGED; do
   case "$f" in
     rtlcockpit/src/core/parser/*)      need "RT-B01…B13、**RT-B14/B15（include 跟随 / 宏行）**、RT-C01…C04、摘要哈希（P0-5 会比对；宏行修复会改基线）" ;;
-    rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx)
-                                       need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16" ;;
+    rtlcockpit/src/core/functionAnalysis.ts) need "**RT-N20（模块功能分析）**" ;;
+    rtlcockpit/src/core/mainline.ts)        need "**RT-M16（信号角色判定）**、RT-M17、RT-N23" ;;
+    rtlcockpit/src/core/flowModules.ts)     need "**RT-M17（模块清单列全）**、RT-N23" ;;
+    rtlcockpit/src/core/project.ts)         need "**RT-M18（工程索引自洽 nodesByFile）**、RT-N25、RT-A0*/A1*" ;;
+    rtlcockpit/src/core/agentTools.ts)      need "**RT-M19（工具循环保护）**、RT-N27、RT-M08/M14/M15" ;;
+    rtlcockpit/src/ui/components/VibeChat.tsx) need "**RT-N27（收尾/短路/停止）**、RT-N14（等待与停止）、RT-N15/N16" ;;
+    rtlcockpit/src/core/definition.ts)      need "**RT-M20（跳转解析）**、RT-N28" ;;
+    rtlcockpit/src/ui/components/EditorPanel.tsx) need "**RT-N13（文件导航）**、**RT-N26（前后切换 + 位置保留）**、**RT-N28（F12 跳转）**、RT-N12（保存）" ;;
+    rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx|rtlcockpit/src/ui/components/DiagramPanel.tsx)
+                                       need "**RT-N13（文件导航/浏览历史）**、RT-N26、RT-N17、RT-N23/N24/N25" ;;
+    rtlcockpit/src/ui/components/EditorPanel.tsx) need "**RT-N13（文件导航）**、**RT-N26（前后切换 + 位置保留）**、RT-N12（保存）**" ;;
+                                       need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16/**N18/N19/N20**" ;;
     rtlcockpit/src/core/project.ts)    need "RT-C01…C05（pathId 全树唯一）、RT-F01" ;;
     rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、**RT-B16（端口声明摘选/可写回）**、RT-N02 双窗可见性" ;;
     rtlcockpit/src/core/signalFlow.ts) need "RT-H01…H04、**RT-B12（切片/行号）**、**RT-H08（声明即赋值的来源）**、RT-N10（流向节点可点）" ;;

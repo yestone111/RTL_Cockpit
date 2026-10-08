@@ -27,8 +27,18 @@ import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlo
 import {
   buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
 } from '../src/core/projectSearch'
-import { AGENT_TOOL_SCHEMAS, runAgentTool } from '../src/core/agentTools'
+import {
+  AGENT_TOOL_SCHEMAS, duplicateCallNotice, runAgentTool, toolCallKey,
+} from '../src/core/agentTools'
+import {
+  buildAnalysisPrompt, chunkModules, moduleDigest, isStale, parseAnalysisResponse, parseStoredFunctions,
+} from '../src/core/functionAnalysis'
+import {
+  classifySignalRole, orderInstancesByMainline, splitEdgesByRole, splitSignalsByRole, type SignalRole,
+} from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
+import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
+import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
 import { diffLines } from '../src/core/diff'
@@ -526,6 +536,14 @@ function configMigrationChecks() {
   check('用户手改过的 off 不被迁移（尊重显式选择）', loadConfig().vibeChat.includeFileMode === 'off')
   store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.0', vibeChat: { includeFileMode: 'cursor' } }))
   check('当前版本自选 cursor 不再被迁移', loadConfig().vibeChat.includeFileMode === 'cursor')
+
+  // ---- 1.7.2（2026-10-01）：原生工具步数默认 6 → 12（用户报"已达工具步数上限（6 步）"） ----
+  // 实测（真实模型 + 真实工程）：稍宽的问题会让模型连续 6–8 步只调工具、0 字输出，6 步不够。
+  check('默认配置工具步数为 12（1.7.2+）', defaultConfig().vibeChat.agentMaxSteps === 12)
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.1', vibeChat: { agentMaxSteps: 6 } }))
+  check('1.7.1 的旧默认步数 6 → 迁移为 12', loadConfig().vibeChat.agentMaxSteps === 12)
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.1', vibeChat: { agentMaxSteps: 20 } }))
+  check('用户手改过的步数（20）不被迁移覆盖', loadConfig().vibeChat.agentMaxSteps === 20)
 
   // ---- 1.7.1（2026-10-01）：上下文预算默认 12000 → 64000（用户报"看不到代码"） ----
   check('默认配置上下文预算为 64000（1.7.1+）', defaultConfig().vibeChat.maxContextTokens === 64000)
@@ -1961,6 +1979,417 @@ function statementSliceChecks() {
  * 方案：`GenerateOptions.tools` **按调用**下发（不动宿主全局工具面），
  * 工具**在客户端执行**（工程文件在内存里），写权限边界 = **仅新建、工程根内、不覆盖**。
  */
+/**
+ * 模块**功能**分析（2026-10-01，R22）。
+ *
+ * 用户报："目前结构框图的详情中的功能描述，只描述了接口情况，没有真正描述该模块的功能"，
+ * 要求加"全局功能分析"（分析整个工程）与详情页内的"功能分析"（只更新当前模块）。
+ */
+/**
+ * 数据主线判定与分层（2026-10-01，R24）。
+ *
+ * 用户要求："以数据流为主线……根据数据名称判定哪些是主线（一般带 data）、哪些是配置，
+ * 用左右的位置关系体现主线流向。"
+ * 真实工程实测（ep_fpga_top）：3 条带 data 的边串成 4 级链
+ *   i_ep_msg_demux --act_data--> i_ep_act_ingress --x_wr_data--> i_tc_quad --ur_ye_wdata--> i_ep_up_result
+ */
+function mainlineChecks() {
+  console.log('== 数据主线：按名字判定角色 + 按数据流分层（R24） ==')
+  // ① 名字分类
+  const cases: [string, SignalRole][] = [
+    ['o_act_data', 'data'], ['i_act_data', 'data'], ['x_wr_data', 'data'],
+    ['ur_ye_wdata', 'data'], ['rtn_data', 'data'], ['payload_q', 'data'],
+    ['i_dout', 'data'], ['din', 'data'],
+    ['i_clk', 'clock'], ['aclk', 'clock'], ['clk_100m', 'clock'],
+    ['i_rst_n', 'reset'], ['rstn', 'reset'], ['tc_nap_rstn', 'reset'], ['reset_n', 'reset'],
+    ['o_cfg_valid', 'config'], ['cfg_run_start', 'config'], ['cfg_token_total', 'config'],
+    ['mode_sel', 'config'], ['threshold_lo', 'config'], ['param_w', 'config'], ['wr_addr', 'config'],
+    ['o_act_valid', 'handshake'], ['i_ready', 'handshake'], ['act_sof', 'handshake'],
+    ['act_eof', 'handshake'], ['act_token_id', 'handshake'], ['qmask_we', 'handshake'],
+    ['foobar', 'other'],
+  ]
+  const wrong = cases.filter(([n, want]) => classifySignalRole(n) !== want)
+    .map(([n, want]) => `${n}: 期望 ${want} 得到 ${classifySignalRole(n)}`)
+  check(`信号角色按名字判定正确（${cases.length} 个用例：data/clock/reset/config/handshake/other）`,
+    wrong.length === 0, wrong.join('；'))
+  check('配置里带 data 的不会被误判成主线（如 cfg_data_width）',
+    classifySignalRole('cfg_data_width') === 'config', classifySignalRole('cfg_data_width'))
+  check('复位里带 data 的不会被误判（如 rst_data_n）',
+    classifySignalRole('rst_data_n') === 'reset', classifySignalRole('rst_data_n'))
+
+  // ② 真实工程的那 4 级链：给同样的 4 个实例与 3 条数据边，应得到 level 0/1/2/3
+  const inst = ['i_ep_msg_demux', 'i_ep_act_ingress', 'i_tc_quad', 'i_ep_up_result', 'i_ep_cfg_regs']
+  const mk = (from: string, to: string, signal: string, kind: 'data' | 'other' = 'data'): ConnectionEdge =>
+    ({ fromInstance: from, fromPort: `o_${signal}`, toInstance: to, toPort: `i_${signal}`, signal, kind })
+  const edges: ConnectionEdge[] = [
+    mk('i_ep_msg_demux', 'i_ep_act_ingress', 'act_data'),
+    mk('i_ep_act_ingress', 'i_tc_quad', 'x_wr_data'),
+    mk('i_tc_quad', 'i_ep_up_result', 'ur_ye_wdata'),
+    mk('i_ep_cfg_regs', 'i_ep_act_ingress', 'cfg_run_start', 'other'),
+    mk('i_ep_msg_demux', 'i_ep_act_ingress', 'act_valid', 'other'),
+  ]
+  const ord = orderInstancesByMainline(inst, edges)
+  const lv = (n: string) => ord.level.get(n)
+  check('主线按数据流分层：demux(0) → act_ingress(1) → tc_quad(2) → up_result(3)',
+    lv('i_ep_msg_demux') === 0 && lv('i_ep_act_ingress') === 1
+      && lv('i_tc_quad') === 2 && lv('i_ep_up_result') === 3 && ord.maxLevel === 3,
+    JSON.stringify([...ord.level]))
+  check('不在主线上的实例（配置寄存器）不带层号，单独归入 rest 排在后面',
+    !ord.level.has('i_ep_cfg_regs') && ord.rest.includes('i_ep_cfg_regs'), JSON.stringify(ord.rest))
+  check('主线顺序严格从左到右（level 递增）',
+    ord.mainline.map(n => ord.level.get(n)).join(',') === '0,1,2,3', ord.mainline.join(' → '))
+  check('配置/握手边不进主线（只留 3 条数据边）',
+    splitEdgesByRole(edges).mainline.length === 3 && splitEdgesByRole(edges).secondary.length === 2,
+    JSON.stringify({ m: splitEdgesByRole(edges).mainline.length, s: splitEdgesByRole(edges).secondary.length }))
+
+  // ③ 最长路径语义：A→C 与 A→B→C 同时存在时，C 必须在 B 右边
+  const diamond: ConnectionEdge[] = [
+    mk('a', 'c', 'data_direct'), mk('a', 'b', 'data_ab'), mk('b', 'c', 'data_bc'),
+  ]
+  const d = orderInstancesByMainline(['a', 'b', 'c'], diamond)
+  check('有跨级捷径时仍取最长路径（c 在 b 后面，不会与 b 同列）',
+    (d.level.get('c') ?? 0) > (d.level.get('b') ?? 0), JSON.stringify([...d.level]))
+
+  // ④ 鲁棒性：自环 / 菱形 / 反馈环不死循环
+  const cyclic: ConnectionEdge[] = [mk('x', 'x', 'data_self'), mk('y', 'z', 'data_yz'), mk('z', 'y', 'data_zy')]
+  const cy = orderInstancesByMainline(['x', 'y', 'z'], cyclic)
+  check('自环与反馈环不会死循环（仍能给出层号）',
+    cy.level.has('y') && cy.level.has('z') && !cy.level.has('x'), JSON.stringify([...cy.level]))
+}
+
+/**
+ * 信号流向：模块清单补齐 + 信号按主线分组（2026-10-01，R25）。
+ *
+ * 用户报："信号流向中的 module 数量发现不是很足。没有找到 ep_msg_demux 和 ep_act_ingress。"
+ * 旧口径只列"实例间有 data 连线的模块"（真实工程 66 → 14），叶子模块（0 个子实例）
+ * 永远进不了那张表。现在列**全部模块**，并把信号按主线（带 data/din/dout/…）分组。
+ */
+/**
+ * 工程索引自洽性（2026-10-01，R27）。
+ *
+ * 用户报："信号流向中，点击任何一个信号，没有前一级和后一级的显示了……只显示一个 module"。
+ * 根因：`buildProject` 里 `registerNode(node, parent)` **先按"例化所在文件"登记**，
+ * 随后才 `node.file = def.file` 改成"定义所在文件" —— 于是 `nodesByFile` 是**陈旧索引**：
+ * `i_ep_act_ingress` 挂在 `ep/ep_fpga_top.sv` 下，而它的 `file` 是 `ep/ep_act_ingress.sv`。
+ * 信号流向按 `flowMod.file` 查作用域 → 查不到 → 退化成"只画一个模块框、不显示信号与前后级"。
+ *
+ * 索引不变量：**每个节点都能用它的 `file` 在 `nodesByFile` 里找到自己**。
+ */
+/**
+ * 编辑器内"跳转到定义"（2026-10-01，R30）。
+ *
+ * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
+ */
+function definitionChecks() {
+  console.log('== 跳转到定义：例化模块 / `include / 信号（R30） ==')
+  const files: Record<string, string> = {
+    'top.v': [
+      '`include "inc_defs.vh"',
+      'module top (input wire i_clk, output wire o_q);',
+      '  wire [7:0] w_mid;',
+      '  wire w_unused;',
+      '  child u_child (.i_clk(i_clk), .o_data(w_mid));',
+      '  assign w_unused = w_mid[0];',
+      '  assign o_q = w_unused;',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'child.v': [
+      'module child (input wire i_clk, input wire [7:0] i_data, output wire o_data);',
+      '  assign o_data = i_data;',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'inc_defs.vh': '`define W 8\n',
+  }
+  const project = buildProject(files)
+  const at = (line: number, token: string) =>
+    resolveDefinitionAt({ project, files, file: 'top.v', line, token })
+
+  // ① 例化的模块名 → 定义文件里 `module child` 那一行
+  const inst = at(5, 'child')
+  check('点例化模块名 → 跳到它的定义文件与 module 行',
+    inst.length === 1 && inst[0].file === 'child.v' && inst[0].line === 1
+      && inst[0].label === 'module child', JSON.stringify(inst))
+  const instName = at(5, 'u_child')
+  check('点实例名（u_child）同样跳到模块定义',
+    instName.length === 1 && instName[0].file === 'child.v', JSON.stringify(instName))
+
+  // ② `include 后的文件名 → 已载入的那个文件
+  const incFull = at(1, 'inc_defs.vh')
+  const incPart = at(1, 'inc_defs')
+  check('点 `include 的文件名 → 跳到被包含文件（token 是完整名或前缀都行）',
+    incFull.length === 1 && incFull[0].file === 'inc_defs.vh' && incFull[0].line === 1
+      && incFull[0].label.includes('include')
+      && incPart.length === 1 && incPart[0].file === 'inc_defs.vh',
+    `${JSON.stringify(incFull)} | ${JSON.stringify(incPart)}`)
+  const incMissing = resolveDefinitionAt({
+    project, files: { 'top.v': files['top.v'] }, file: 'top.v', line: 1, token: 'inc_defs.vh',
+  })
+  check('被包含文件没载入 → 无可跳目标（不误跳）', incMissing.length === 0, JSON.stringify(incMissing))
+
+  // ③ 信号名 → 声明行
+  const sig = at(6, 'w_unused')
+  check('点信号名 → 跳到它的声明行',
+    sig.length === 1 && sig[0].file === 'top.v' && sig[0].line === 4 && sig[0].label.includes('w_unused'),
+    JSON.stringify(sig))
+
+  // ④ 无关词 / 空词 → 不跳
+  check('无关词不产生跳转目标', at(3, 'wire').length === 0, JSON.stringify(at(3, 'wire')))
+  check('没取到词（空 token）→ 不跳', at(3, '').length === 0)
+  check('工程为空时仍能跳 `include（它只依赖已载入文件）',
+    resolveDefinitionAt({ project: null, files, file: 'top.v', line: 1, token: 'inc_defs.vh' }).length === 1)
+  // 视觉线索：本文件里"哪些位置可以跳"（供 Monaco 渲染下划线 + 提示）
+  const links = listDefinitionLinks({ project, files, file: 'top.v' })
+  const find = (name: string) => links.filter(l => l.tooltip.includes(name))
+  check('链接线索：例化语句里**模块名**与**实例名**都可跳（列号指向词本身）',
+    find('module child').length >= 1 && find('u_child').length >= 1
+      && find('u_child')[0].startLine === 5, JSON.stringify(links.map(l => `${l.startLine}:${l.startColumn}-${l.endColumn}`)))
+  check('链接线索：`include 的目标文件名可跳（列号落在文件名上）',
+    links.some(l => l.startLine === 1 && l.startColumn === 11 && l.tooltip.includes('inc_defs.vh')),
+    JSON.stringify(links.filter(l => l.startLine === 1)))
+  // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要" —— 声明行不画线、只画使用处
+  const declLine = (name: string, line: number) =>
+    links.some(l => l.startLine === line && l.tooltip.includes(name))
+  check('链接线索：信号的**使用处**画线（`w_mid` 声明在第 3 行、用在第 5/6 行）',
+    links.some(l => l.startLine === 5 && l.tooltip.includes('w_mid'))
+      && links.some(l => l.startLine === 6 && l.tooltip.includes('w_mid')),
+    JSON.stringify(links.filter(l => l.tooltip.includes('w_mid')).map(l => `${l.startLine}:${l.startColumn}`)))
+  check('链接线索：信号的**声明行不画线**（第 4 行 w_unused 是声明，点它等于原地不动）',
+    !declLine('w_unused', 4),
+    JSON.stringify(links.filter(l => l.startLine === 4)))
+  check('链接线索：提示写明"声明在第几行"（而不是含糊的"可跳"）',
+    links.some(l => l.tooltip.includes('声明在第')), JSON.stringify(links[0]?.tooltip))
+  check('链接线索不含无关行（每行的列号都落在词上，且没有 0 列）',
+    links.every(l => l.startLine >= 1 && l.startColumn >= 1 && l.endColumn > l.startColumn))
+  check('空文件没有链接线索（不崩）',
+    listDefinitionLinks({ project, files: { 'empty.v': '' }, file: 'empty.v' }).length === 0)
+  check('提示文案写明用法（F12 / Ctrl+点击）',
+    DEFINITION_HINT.includes('F12') && DEFINITION_HINT.includes('include'))
+}
+
+function projectIndexChecks() {
+  console.log('== 工程索引自洽：nodesByFile 必须与 node.file 同期（R27） ==')
+  // 跨文件例化：top.v 例化 child.v / leaf.v 里定义的模块
+  const files: Record<string, string> = {
+    'top.v': [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] mid_data;',
+      '  child u_child (.i_clk(clk), .o_data(mid_data));',
+      '  leaf u_leaf (.i_clk(clk), .i_data(mid_data));',
+      '  assign q = mid_data[0];',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'child.v': [
+      'module child (input wire i_clk, output reg [7:0] o_data);',
+      '  reg [7:0] r_tmp;',
+      '  always @(posedge i_clk) begin r_tmp <= 8\'d1; o_data <= r_tmp; end',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'leaf.v': 'module leaf (input wire i_clk, input wire [7:0] i_data);\n  wire [7:0] w;\n  assign w = i_data;\nendmodule\n',
+  }
+  const proj = buildProject(files)
+
+  // ① 不变量：每个节点都在它自己的 file 键下
+  const offenders: string[] = []
+  for (const [pid, n] of proj.nodeByPath) {
+    const list = proj.nodesByFile.get(n.file) ?? []
+    if (!list.some(x => x.pathId === pid)) offenders.push(`${pid}(file=${n.file})`)
+  }
+  check('索引自洽：每个节点都能用它的 `file` 在 nodesByFile 里找到自己（本轮缺陷的根因）',
+    offenders.length === 0, offenders.slice(0, 3).join('；'))
+
+  // ② 跨文件例化的子模块：登记在**定义文件**下，不在父文件下
+  const childNode = [...proj.nodeByPath.values()].find(n => n.moduleName === 'child' && n.instanceName === 'u_child')
+  const underChild = (proj.nodesByFile.get('child.v') ?? []).some(n => n.pathId === childNode?.pathId)
+  const underTop = (proj.nodesByFile.get('top.v') ?? []).some(n => n.pathId === childNode?.pathId)
+  check('跨文件例化的子模块登记在**定义文件**（child.v）下，不再挂在父文件（top.v）下',
+    !!childNode && childNode.file === 'child.v' && underChild && !underTop,
+    `file=${childNode?.file} underChild=${underChild} underTop=${underTop}`)
+
+  // ③ 信号流向的取法（nodesByFile.get(模块定义文件) → 实例节点）必须能查到
+  const mods = proj.allModules.filter(m => m.moduleName === 'child' || m.moduleName === 'leaf')
+  const found = mods.map(m => (proj.nodesByFile.get(m.file) ?? []).find(n => n.moduleName === m.moduleName))
+  check('按"模块定义文件"能查到它的实例节点（信号流向的作用域就是这么取的）',
+    found.every(Boolean) && found.every((n, i) => n!.file === mods[i].file),
+    JSON.stringify(found.map(n => n && `${n.instanceName}@${n.file}`)))
+
+  // ④ 顶层伪实例仍登记在自己文件下（不回退这一条）
+  const topNode = [...proj.nodeByPath.values()].find(n => n.instanceName === 'top')
+  check('顶层伪实例仍登记在自己文件下（不因本次修复而变化）',
+    !!topNode && topNode.file === 'top.v'
+      && (proj.nodesByFile.get('top.v') ?? []).some(n => n.pathId === topNode.pathId),
+    `${topNode?.pathId}@${topNode?.file}`)
+
+  // ⑤ 键集合 == 出现过的定义文件集合（不再有"父文件替子模块登记"的错键）
+  const filesWithNodes = new Set([...proj.nodeByPath.values()].map(n => n.file))
+  const strayKeys = [...proj.nodesByFile.keys()].filter(k => !filesWithNodes.has(k))
+  check('nodesByFile 的键集合与"出现过的定义文件"一致（无多余错键）',
+    strayKeys.length === 0, JSON.stringify(strayKeys))
+}
+
+function flowViewChecks() {
+  console.log('== 信号流向：模块清单列出全部模块 + 信号按主线分组（R25） ==')
+  // 工程：一个"有内部连线"的父模块 + 一个**叶子模块**（无子实例，旧口径永远列不出来）
+  const topSrc = [
+    'module top (input wire clk, output wire q);',
+    '  wire [7:0] a_data;',
+    '  stage_a u_a (.o_data(a_data), .i_clk(clk));',
+    '  stage_b u_b (.i_data(a_data), .i_clk(clk));',
+    '  assign q = a_data[0];',
+    'endmodule',
+  ].join('\n')
+  const leafSrc = [
+    'module leaf_mux (input wire i_clk, input wire [7:0] i_act_data,',
+    '               input wire i_cfg_mode, output wire [7:0] o_x_wr_data);',
+    '  assign o_x_wr_data = i_act_data;',
+    'endmodule',
+  ].join('\n')
+  const stage = (n: string, extra: string) =>
+    `module ${n} (input wire i_clk, output wire q${extra});\n  assign q = 1'b0;\nendmodule\n`
+  const files: Record<string, string> = {
+    'top.v': topSrc,
+    'leaf.v': leafSrc,
+    'a.v': stage('stage_a', ', output wire [7:0] o_data'),
+    'b.v': stage('stage_b', ', input wire [7:0] i_data'),
+  }
+  const proj = buildProject(files)
+  const sigNames = (mod: ModuleInfo) => buildSignalIndex(mod, files[mod.file] ?? '').signals
+  const list = listFlowModules(proj, sigNames)
+
+  check('模块清单列出**全部模块**（含没有任何实例间连线的叶子模块）',
+    list.length === proj.allModules.length && list.length === 4,
+    `${list.length} / ${proj.allModules.length}`)
+  const leaf = list.find(e => e.moduleName === 'leaf_mux')
+  check('叶子模块（0 子实例）也在清单里（旧口径只列 data 连线>0 的模块，它会永远缺席）',
+    !!leaf && leaf.dataEdges === 0 && leaf.signals > 0,
+    JSON.stringify(leaf))
+  check('清单统计每个模块的"主线信号"条数（leaf_mux：i_act_data / o_x_wr_data → 2）',
+    leaf?.mainlineSignals === 2, String(leaf?.mainlineSignals))
+  check('有内部数据流连线���模块排在前面（top 的 dataEdges=1 排第一）',
+    list[0].moduleName === 'top' && list[0].dataEdges === 1, JSON.stringify(list.map(e => [e.moduleName, e.dataEdges])))
+  check('下拉文案区分"有连接"与"叶子模块"两种（叶子显示主线信号数与信号总数）',
+    flowModuleLabel(list[0]).includes('条连接')
+      && flowModuleLabel(leaf!).includes('主线信号 2') && flowModuleLabel(leaf!).includes('共'),
+    `${flowModuleLabel(list[0])} | ${flowModuleLabel(leaf!)}`)
+
+  // 信号分组：主线在前、其它在后、顺序保持
+  const leafSigs = buildSignalIndex(proj.allModules.find(m => m.moduleName === 'leaf_mux')!, leafSrc).signals
+  const { mainline, others } = splitSignalsByRole(leafSigs)
+  check('信号按角色分组：主线（data）在前、其它在后，两组之和等于全部信号',
+    mainline.map(s => s.name).join(',') === 'i_act_data,o_x_wr_data'
+      && mainline.length + others.length === leafSigs.length,
+    `主线 ${mainline.map(s => s.name).join(',')} | 其它 ${others.length} 条`)
+  check('配置类信号不会混进主线（i_cfg_mode 在其它组里）',
+    !mainline.some(s => s.name === 'i_cfg_mode') && others.some(s => s.name === 'i_cfg_mode'),
+    JSON.stringify({ mainline: mainline.map(s => s.name), hasCfg: others.some(s => s.name === 'i_cfg_mode') }))
+  check('没有主线信号的模块也能安全分组（mainline 空、others 全量）',
+    (() => {
+      const r = splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }, { name: 'i_valid' }])
+      return r.mainline.length === 0 && r.others.length === 3
+    })(), JSON.stringify(splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }]).mainline))
+  check('模块清单对空工程安全（不抛异常，返回空数组）',
+    listFlowModules(buildProject({}), () => []).length === 0)
+  check('模块清单按"数据流丰富度"排序稳定（有连线的在前、同分按模块名）',
+    (() => {
+      const names = listFlowModules(proj, () => []).map(e => e.moduleName)
+      return names.length === 4 && names[0] === 'top'
+        && names.slice(1).join(',') === ['leaf_mux', 'stage_a', 'stage_b'].join(',')
+    })(), JSON.stringify(listFlowModules(proj, () => []).map(e => e.moduleName)))
+}
+
+function functionAnalysisChecks() {
+  console.log('== 模块功能分析：提示词 / 解析容错 / 缓存指纹 / 批处理 ==')
+  const src = [
+    'module demo (',
+    '  input wire clk,',
+    '  input wire rst_n,',
+    '  output reg [7:0] q',
+    ');',
+    '  always @(posedge clk) begin',
+    '    if (!rst_n) q <= 8\'d0;',
+    '    else q <= q + 8\'d1;',
+    '  end',
+    'endmodule',
+  ].join('\n')
+  const mod = parseVerilog(src, 'demo.sv', 'systemverilog')[0]
+
+  // ① 指纹：同源码稳定、源码一变就变
+  const d1 = moduleDigest(src, mod)
+  check('模块指纹稳定（同源码两次相同）', d1 === moduleDigest(src, mod) && d1.length === 8, d1)
+  const src2 = src.replace("q + 8\'d1", "q + 8\'d2")
+  check('源码变了指纹就变（缓存据此失效）', moduleDigest(src2, mod) !== d1)
+  check('没有结果 / 指纹不符都算过时',
+    isStale(undefined, d1) && isStale({ text: 'x', at: 0, digest: 'deadbeef' }, d1)
+      && !isStale({ text: 'x', at: 0, digest: d1 }, d1))
+
+  // ② 批处理：66 个模块按 8 个一批
+  check('按批分组（默认每批 8 个，用于一次请求分析多个模块）',
+    chunkModules(Array.from({ length: 66 }, (_, i) => i)).length === 9
+      && chunkModules([1, 2, 3], 2).length === 2)
+
+  // ③ 提示词：必须自带"只依据给出材料""严格 JSON""键是模块名"
+  const prompt = buildAnalysisPrompt([{ mod, source: src, roughSummary: '含 2 输入 1 输出' }])
+  check('提示词包含模块素材（端口/源码）与模块名清单',
+    prompt.text.includes('模块 demo') && prompt.text.includes('input') && prompt.text.includes('always')
+      && prompt.moduleNames.join(',') === 'demo')
+  check('提示词明确要求"只依据给出材料、不要臆造"',
+    prompt.text.includes('不要臆造') && prompt.text.includes('严格 JSON'))
+  check('提示词要求描述"做什么/数据通路/控制"，而不是复述端口',
+    prompt.text.includes('做什么') && prompt.text.includes('数据通路') && prompt.text.includes('控制'))
+
+  // ④ 解析容错：围栏 JSON / 裸 JSON / 带解释 / 多余模块名 / 逐行兜底
+  const p1 = parseAnalysisResponse('```json\n{"demo": "这是一个计数器。"}\n```', ['demo'])
+  check('解析代码围栏里的 JSON', p1.demo === '这是一个计数器。', JSON.stringify(p1))
+  const p2 = parseAnalysisResponse('好的，结果如下：\n{"demo":"计数器。"}\n以上。', ['demo'])
+  check('解析夹在正文里的裸 JSON', p2.demo === '计数器。', JSON.stringify(p2))
+  const p3 = parseAnalysisResponse('{"demo":"计数器。","不存在的模块":"忽略我"}', ['demo'])
+  check('只保留本次请求的模块（模型多写的模块名被丢弃）',
+    p3.demo === '计数器。' && p3['不存在的模块'] === undefined, JSON.stringify(p3))
+  check('JSON 残缺时退回逐行"模块名: 描述"解析',
+    parseAnalysisResponse('demo: 这是一个八位循环计数器，带异步复位。', ['demo']).demo?.includes('计数器'))
+  check('完全解析不出来时返回空对象（不抛异常）',
+    Object.keys(parseAnalysisResponse('模型今天不想说话', ['demo'])).length === 0)
+
+  // ⑤ 存储：坏数据不能把界面打挂
+  check('坏存档被安全丢弃（不会抛）',
+    Object.keys(parseStoredFunctions('{oops')).length === 0
+      && Object.keys(parseStoredFunctions(null)).length === 0)
+  const good = parseStoredFunctions(JSON.stringify({ 'demo.sv::demo': { text: '计数器', at: 1, digest: 'ab' } }))
+  check('正常存档被读回（含 digest）', good['demo.sv::demo']?.text === '计数器')
+  check('缺 text 的条目被丢弃', Object.keys(parseStoredFunctions(JSON.stringify({ k: { at: 1 } }))).length === 0)
+}
+
+/**
+ * 工具循环的三条保护（2026-10-01，R29）。
+ *
+ * 用户报："vibe coding 问问题，弹出 ⚠️ 已达工具步数上限（6 步）"。
+ * 实测（真实模型 + 真实工程）：一个稍宽的问题会让模型连续 6–8 步**只调工具、一个字都不输出**，
+ * 6 步不够；而到顶后只是提示一句，模型**没有机会作答**。修法：默认步数 6→12、
+ * 到顶后强制收尾（不下发工具 + 明确要求作答）、同一调用重复则短路。
+ */
+function agentCapChecks() {
+  console.log('== 工具循环保护：重复调用短路 / 步数上限迁移（R29） ==')
+  // ① 重复调用指纹：同名同参 → 同一个键（键序不同也算同一次）
+  check('同一工具 + 同一参数（键序不同）视为重复调用',
+    toolCallKey('read_file', '{"path":"a.v","start":1,"end":9}')
+      === toolCallKey('read_file', '{"end":9,"start":1,"path":"a.v"}'),
+    `${toolCallKey('read_file', '{"path":"a.v","start":1}')} vs ${toolCallKey('read_file', '{"start":1,"path":"a.v"}')}`)
+  check('参数不同 → 不是重复调用',
+    toolCallKey('read_file', '{"path":"a.v"}') !== toolCallKey('read_file', '{"path":"b.v"}'))
+  check('工具名不同 → 不是重复调用（即使参数一样）',
+    toolCallKey('read_file', '{"q":"x"}') !== toolCallKey('search_project', '{"q":"x"}'))
+  check('非法 JSON 参数退化成原文比较（不抛异常）',
+    toolCallKey('x', 'not-json') === toolCallKey('x', 'not-json')
+      && toolCallKey('x', undefined) === toolCallKey('x', null))
+  check('重复调用给出的是"跳过重复执行"的提示（而不是静默或再执行一次）',
+    duplicateCallNotice('read_file').includes('已跳过重复执行')
+      && duplicateCallNotice('read_file').includes('read_file'))
+
+}
+
 function agentToolChecks() {
   console.log('== 原生工具（agent）：schema / 执行 / 边界 / 协议 ==')
   const files: Record<string, string> = {
@@ -2501,6 +2930,12 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  definitionChecks()
+  projectIndexChecks()
+  flowViewChecks()
+  mainlineChecks()
+  functionAnalysisChecks()
+  agentCapChecks()
   agentToolChecks()
   attachScopeChecks()
   portSnippetChecks()

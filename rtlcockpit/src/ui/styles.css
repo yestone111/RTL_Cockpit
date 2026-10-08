@@ -142,6 +142,19 @@ body {
   font-size: 10px; line-height: 1; color: #a8a8b4;
 }
 .file-tab-close:hover { color: #c0392b; }
+/* 编辑区顶部：浏览历史前后切换（取代多页签，2026-10-01 R28） */
+.file-nav { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; }
+.file-nav .mini-btn { flex: 0 0 auto; }
+.file-nav .mini-btn:disabled { opacity: .4; cursor: default; }
+.file-nav-current {
+  font-size: 11.5px; color: #2c3444; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; padding-left: 4px;
+}
+.file-nav-hint {
+  font-size: 10px; color: #8a93a3; border: 1px solid #e2e2ea; border-radius: 3px;
+  padding: 0 4px; flex: 0 0 auto; cursor: help;
+}
+.file-nav-pos { font-size: 10.5px; color: #8a93a3; flex: 0 0 auto; }
 .file-tabs-empty { font-size: 11.5px; color: #9a9aa6; padding: 6px 12px; white-space: nowrap; }
 /* 「🕘 最近」下拉 */
 .recent-menu { position: relative; flex: 0 0 auto; }
@@ -391,6 +404,14 @@ body {
 }
 .open-folder-btn:hover { border-color: #4f8ef7; color: #4f8ef7; background: #f5f9ff; }
 .explorer-live { font-size: 10px; flex: 0 0 auto; }
+/* 信号流向：主线信号分组标题 + 主线 chip 高亮 */
+.flow-sig-group {
+  width: 100%; font-size: 10.5px; font-weight: 600; color: #2f7d5a;
+  margin: 6px 0 2px; padding-bottom: 2px; border-bottom: 1px dashed #cfe6da;
+}
+.flow-sig-group + .flow-sig-group { margin-top: 8px; }
+.signal-chip.mainline { border-color: #9ccdb4; background: #f2fbf6; }
+.signal-chip.mainline.active { border-color: #2f7d5a; }
 .explorer-include {
   font-size: 10.5px; color: #3f6ea8; background: #f4f8ff;
   border-top: 1px solid #e2ecfb; border-bottom: 1px solid #e2ecfb;
@@ -631,6 +652,24 @@ body {
 .detail-body { flex: 1 1 auto; overflow-y: auto; padding: 4px 12px 12px; }
 .detail-section { padding: 8px 0; border-bottom: 1px dashed #ececf2; }
 .detail-section h4 { margin: 0 0 6px; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+/* 功能描述：AI 分析标记 / 过时标记 / 结构概览折叠 */
+.ai-mark {
+  font-size: 10px; color: #1f6f43; background: #e8f7ee; border: 1px solid #c9ecd8;
+  border-radius: 3px; padding: 0 4px; margin-left: 6px;
+}
+.stale-mark {
+  font-size: 10px; color: #a05a00; background: #fdf3e3; border: 1px solid #f2ddb8;
+  border-radius: 3px; padding: 0 4px; margin-left: 4px;
+}
+.detail-func-meta { font-size: 10.5px; color: #8a93a3; margin-top: 4px; }
+.detail-func-hint {
+  font-size: 10.5px; color: #8a93a3; margin-top: 6px;
+  border-left: 2px solid #e6e6ec; padding-left: 6px;
+}
+.detail-func-rough { margin-top: 8px; }
+.detail-func-rough > summary { font-size: 10.5px; color: #6a7280; cursor: pointer; }
+.detail-section h4 .spacer { flex: 1 1 auto; }
+.detail-section h4 { display: flex; align-items: center; gap: 4px; }
 .rough-mark {
   font-size: 10px; color: #a07a2c; background: #f7ecd0; border-radius: 3px; padding: 0 4px; font-weight: 400;
 }

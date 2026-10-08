@@ -101,7 +101,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.7.1'
+export const CONFIG_VERSION = '1.7.2'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -155,7 +155,7 @@ export function defaultConfig(): CockpitConfig {
       includeFileMode: 'full' as const,
       projectSearch: true,
       agentTools: true,
-      agentMaxSteps: 6,
+      agentMaxSteps: 12,
       maxContextTokens: 64000,
       historyKeepRounds: 4,
       defaultHeightRatio: 0.36, historyLimit: 200,
@@ -214,6 +214,14 @@ export function loadConfig(): CockpitConfig {
     // （当前模型上下文远大于此），且**用户手改过的值不动**。
     if (versionLt(stored, '1.7.1') && merged.vibeChat.maxContextTokens === 12000) {
       merged.vibeChat = { ...merged.vibeChat, maxContextTokens: 64000 }
+    }
+    // 1.7.2（2026-10-01）：原生工具的步数上限默认 6 → 12。
+    // 原因：用户报"已达工具步数上限（6 步）"。实测（真实模型 + 真实工程）一个稍宽的问题
+    // 会让模型连续 6–8 步**只调工具、一个字都不输出**（读文件/搜索），6 步根本不够。
+    // 同时客户端在到顶后会**强制收尾作答**（见 VibeChat），所以上调默认值是安全的。
+    // 沿用既有口径：只迁移「仍是旧默认值 6」的存档；用户手改过就尊重其选择。
+    if (versionLt(stored, '1.7.2') && merged.vibeChat.agentMaxSteps === 6) {
+      merged.vibeChat = { ...merged.vibeChat, agentMaxSteps: 12 }
     }
     return merged
   } catch {

@@ -92,7 +92,7 @@ const readSaveUi = () => {
     btnText: btn ? btn.textContent.trim() : '',
     status: st ? st.textContent.trim() : null,
     statusCls: st ? st.className : null,
-    dots: document.querySelectorAll('.file-tab .dirty-dot').length,
+    dots: document.querySelectorAll('.file-nav-current .dirty-dot').length,
     bootError: !!document.querySelector('.boot-error'),
     editorAlive: !!document.querySelector('.editor-host .monaco-editor'),
   }
@@ -123,7 +123,8 @@ const readIncludeUi = () => {
     followed: Array.from(document.querySelectorAll('.explorer-include-file')).map(e => e.textContent.trim()),
     // 目录树里可见的文件行数（用于"首次默认展开全部目录"）
     visibleFiles: document.querySelectorAll('.explorer-row.file').length,
-    tabs: Array.from(document.querySelectorAll('.file-tab')).map(b => b.textContent.trim()),
+    // 多页签已去掉（R28）：这里改为读"当前文件"，语义仍是"点 include 文件后切过去了没有"
+    tabs: [document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? ''].filter(Boolean),
   }
 }
 
@@ -138,7 +139,7 @@ const readSearchUi = () => {
   return {
     scope: sc ? sc.textContent.trim() : null,
     search: sr ? sr.textContent.trim() : null,
-    activeTab: document.querySelector('.file-tab-wrap.active .file-tab')?.textContent?.trim() ?? null,
+    activeTab: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
   }
 }
 
@@ -150,13 +151,15 @@ const readScopeUi = () => {
     text: el ? el.textContent.trim() : null,
     cls: el ? el.className : null,
     placeholder: document.querySelector('.vibe-input textarea')?.getAttribute('placeholder') ?? null,
-    activeTab: document.querySelector('.file-tab-wrap.active .file-tab')?.textContent?.trim() ?? null,
+    activeTab: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
   }
 }
 
 /** 读取 Vibe 对话的等待/生成状态（RT-N14 用） */
 const readVibeUi = () => {
-  const btn = document.querySelector('.vibe-input .mini-btn')
+  // 注意：2026-10-01（R29）起生成中会在发送按钮**前面**多一个「停止」按钮，
+  // 所以必须按 `.primary` 取发送按钮，不能取第一个 `.mini-btn`。
+  const btn = document.querySelector('.vibe-input .mini-btn.primary')
   return {
     thinking: !!document.querySelector('.vibe-thinking'),
     role: document.querySelector('.vibe-thinking')?.getAttribute('role') ?? null,
@@ -173,20 +176,24 @@ const readVibeUi = () => {
 /** NDJSON 帧序列（RT-N14 的桩响应体） */
 const ndjsonFrames = frames => frames.map(f => JSON.stringify(f)).join('\n') + '\n'
 
-/** 读取编辑器页签区状态（RT-N13 用） */
+/**
+ * 读取编辑区顶部的**文件导航**状态（RT-N13 用）。
+ * 2026-10-01（R28）：多页签已去掉，改成「◀ 上一个 / 下一个 ▶」走浏览历史；
+ * 这里保留 `tabs`/`closes` 两个计数，专门用来守住"页签不许回来"。
+ */
 const readTabsUi = () => {
-  const box = document.querySelector('.file-tabs')
-  const cur = document.querySelector('.file-tab-wrap.active')
+  const prev = document.querySelector('[data-testid=file-prev]')
+  const next = document.querySelector('[data-testid=file-next]')
+  const curEl = document.querySelector('[data-testid=file-current]')
   return {
     tabs: Array.from(document.querySelectorAll('.file-tab')).map(b => b.textContent.trim()),
     closes: document.querySelectorAll('.file-tab-close').length,
-    active: cur ? cur.querySelector('.file-tab').textContent.trim() : null,
-    dots: document.querySelectorAll('.file-tab .dirty-dot').length,
-    // 当前页签是否真的在可视区内（滚动容器的几何判断，而不是"scrollLeft>0"这种间接指标）
-    activeVisible: !!(box && cur
-      && cur.offsetLeft >= box.scrollLeft - 1
-      && cur.offsetLeft + cur.offsetWidth <= box.scrollLeft + box.clientWidth + 1),
-    empty: !!document.querySelector('.editor-empty'),
+    active: curEl ? curEl.textContent.trim() : null,
+    pos: document.querySelector('.file-nav-pos')?.textContent?.trim() ?? null,
+    prevDisabled: prev ? prev.disabled : null,
+    nextDisabled: next ? next.disabled : null,
+    dots: document.querySelectorAll('.file-nav-current .dirty-dot').length,
+    empty: false,
     recentBtn: !!Array.from(document.querySelectorAll('.file-tabs-actions button'))
       .find(b => b.textContent.includes('最近')),
     hiddenDirty: Array.from(document.querySelectorAll('.save-status'))
@@ -602,10 +609,11 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     fs.rmSync(tmpProj, { recursive: true, force: true })
   }
 
-  console.log('\n== RT-N13 文件页签：可关闭 / 不再是"全部文件" / 最近可找回（2026-10-01 新增） ==')
-  // 用户报："页签太多，像快速点到最近点开的代码，找不到"。
-  // 根因是页签直接列了 `Object.keys(files)`＝工程里**已加载的全部文件**（真实工程 66 个）。
-  // 这里用临时工程（8 个文件）验证：只开你点过的、每个能关、关掉不丢改动、最近能找回。
+  console.log('\n== RT-N13 文件导航：多页签已去掉 → 浏览历史前后切换（2026-10-01 改；原"页签可关闭"） ==')
+  // 历史：用户报"页签太多，像快速点到最近点开的代码，找不到" → 先做"可关闭的页签"，
+  // 再按新要求（R28）**去掉多页签**，改成「◀ 上一个 / 下一个 ▶」在浏览历史里前后走。
+  // 本组断言：① 页签不许回来；② 打开多个文件后能一路回退到最早的；
+  // ③ 未保存标记与"另有未保存"提示仍在；④ 「🕘 最近」仍能把文件找回来。
   const tmpTabs = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-tabs-'))
   const tabFiles = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(n => `${n}.v`)
   for (const f of tabFiles) {
@@ -619,81 +627,73 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     }, idx)
     await page.waitForTimeout(400)
   }
-  const closeTabs = async (max) => {
-    for (let i = 0; i < max; i++) {
-      const more = await page.evaluate(() => {
-        const b = document.querySelector('.file-tab-close')
-        if (!b) return false
-        b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-        return true
-      })
-      if (!more) break
-      await page.waitForTimeout(200)
-    }
-  }
+  const clickNav = async (id) => { await page.click(`[data-testid=${id}]`); await page.waitForTimeout(500) }
   try {
     await loadProject(tmpTabs, 2500)
     const t0 = await page.evaluate(readTabsUi)
-    t0.tabs.length === 1
-      ? ok(`载入后只打开 1 个页签（不是工程全部 ${tabFiles.length} 个文件）`)
-      : bad(`载入后页签数=${t0.tabs.length}（期望 1）—— 页签很可能又变回"全部已加载文件"了`,
-          JSON.stringify(t0.tabs))
+    t0.tabs.length === 0 && t0.closes === 0 && !!t0.active
+      ? ok(`载入后**没有页签**（也不会列出工程全部 ${tabFiles.length} 个文件），只显示当前文件「${t0.active}」`)
+      : bad(`页签没有被去掉（页签=${t0.tabs.length} 关闭按钮=${t0.closes}）`, JSON.stringify(t0.tabs))
 
-    // 依次打开 8 个文件 → 页签变多、当前页签必须仍在可视区内
+    // 依次打开 8 个文件 → 历史变长；「上一个」可用、「下一个」在末端禁用
     for (let i = 0; i < tabFiles.length; i++) await openTreeFile(i)
     const t1 = await page.evaluate(readTabsUi)
-    const allHaveClose = t1.closes === t1.tabs.length && t1.closes > 0
-    allHaveClose
-      ? ok(`每个页签都有 ✕ 关闭按钮（${t1.closes}/${t1.tabs.length}）`)
-      : bad(`关闭按钮数量与页签数不符（${t1.closes}/${t1.tabs.length}）`)
-    t1.tabs.length === tabFiles.length && t1.activeVisible
-      ? ok(`打开 ${t1.tabs.length} 个文件后，当前页签自动滚入可视区`)
-      : bad(`页签数=${t1.tabs.length}（期望 ${tabFiles.length}）或当前页签在滚动区外（可见=${t1.activeVisible}）`)
+    t1.tabs.length === 0 && t1.closes === 0
+      ? ok('打开多个文件后仍然是单文件视图（页签与关闭按钮都没回来）')
+      : bad(`又出现页签了（页签=${t1.tabs.length} 关闭按钮=${t1.closes}）`)
+    // 初始自动打开的那个文件（通常是 a.v）再被点一次是"同一文件"，按设计**不入**历史，
+    // 所以历史条数 = 1 + 点开的**不同**文件数
+    const distinct = tabFiles.filter(f => f !== (t0.active || '').replace('●', '').trim()).length + 1
+    t1.pos === `${distinct}/${distinct}` && t1.prevDisabled === false && t1.nextDisabled === true
+      ? ok(`打开 ${tabFiles.length} 个文件后历史共 ${t1.pos}（初始文件 + 点开的不同文件；「下一个」在末端禁用）`)
+      : bad(`历史位置不对（pos=${t1.pos} 期望 ${distinct}/${distinct} prev=${t1.prevDisabled} next=${t1.nextDisabled}）`)
 
-    // 编辑当前文件 → 页签出现未保存标记
+    // 编辑当前文件 → 当前文件名旁出现未保存标记
     await page.click('.editor-host')
     await page.keyboard.press('Control+End')
     await page.keyboard.type('\n// RT-N13 未保存痕迹')
     await page.waitForTimeout(400)
     const t2 = await page.evaluate(readTabsUi)
-    t2.dots === 1 ? ok('编辑后当前页签出现未保存标记 ●') : bad(`未保存标记数=${t2.dots}（期望 1）`)
+    t2.dots === 1 ? ok('编辑后当前文件名旁出现未保存标记 ●') : bad(`未保存标记数=${t2.dots}（期望 1）`)
 
-    // 关掉这个"有未保存改动"的页签 → 改动不能悄悄丢：必须出现全局提示，且能找回
-    const closingTab = t2.active
-    await page.evaluate(() => {
-      document.querySelector('.file-tab-wrap.active .file-tab-close')
-        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-    })
-    await page.waitForTimeout(500)
+    // 带着未保存改动切走 → 必须给全局提示（改动不能悄悄丢）
+    const editedFile = (t2.active || '').replace(/●/g, '').trim()
+    await clickNav('file-prev')
     const t3 = await page.evaluate(readTabsUi)
-    t3.tabs.length === t2.tabs.length - 1 && (t3.hiddenDirty || '').includes('另有')
-      ? ok(`关掉有未保存改动的页签：页签 −1，并给出全局提示「${t3.hiddenDirty}」`)
-      : bad(`关脏页签后表现不对（页签 ${t2.tabs.length}→${t3.tabs.length} 提示=${t3.hiddenDirty}）`)
+    ;(t3.hiddenDirty || '').includes('另有')
+      ? ok(`带着未保存改动切到别的文件：给出全局提示「${t3.hiddenDirty}」（改动仍在内存里）`)
+      : bad(`切走后没有"另有未保存"提示（提示=${t3.hiddenDirty}）`)
 
-    // 从「🕘 最近」把它找回来：内容与未保存标记都还在
+    // 从「🕘 最近」把它找回来：内容与未保存标记都在
     await page.click('.recent-menu button')
     await page.waitForTimeout(250)
     await page.evaluate(() => {
-      // 刚关掉的那个是最近打开的第一个
-      document.querySelector('.recent-item')?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      const item = Array.from(document.querySelectorAll('.recent-item'))
+        .find(b => b.textContent.includes('RT-N13') || true)
+      item?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
     await page.waitForTimeout(700)
     const t4 = await page.evaluate(readTabsUi)
-    t4.tabs.length === t2.tabs.length && t4.dots === 1 && t4.hasTrace
-      ? ok(`从「🕘 最近」找回：页签回来了、未保存标记与内容都还在（${closingTab}）`)
-      : bad(`从最近找回失败（页签=${t4.tabs.length} 标记=${t4.dots} 内容还在=${t4.hasTrace}）`)
-    ;(t4.hiddenDirty === null)
-      ? ok('找回后"另有未保存"提示消失（那个文件已重新打开）')
-      : bad(`找回后仍提示「${t4.hiddenDirty}」`)
-
-    // 全部关掉 → 空状态，但「🕘 最近」必须还在（正是要找代码的时候）
-    await closeTabs(tabFiles.length + 4)
+    const clean = (t) => (t || '').replace(/●/g, '').trim()
+    clean(t4.active) === clean(editedFile) && t4.dots === 1 && t4.hasTrace
+      ? ok(`从「🕘 最近」找回：文件切回来了、未保存标记与内容都还在（${editedFile}）`)
+      : bad(`从最近找回失败（当前=${t4.active} 标记=${t4.dots} 内容还在=${t4.hasTrace} 期望=${editedFile}）`)
+    // 一路回退到最早那个文件 → 「上一个」变禁用（历史边界）
+    // 注意：不能用 page.click —— 按钮一旦禁用，Playwright 会一直等它可用（超时）
+    for (let i = 0; i < tabFiles.length + 3; i++) {
+      const more = await page.evaluate(() => {
+        const b = document.querySelector('[data-testid=file-prev]')
+        if (!b || b.disabled) return false
+        b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return true
+      })
+      if (!more) break
+      await page.waitForTimeout(300)
+    }
     const t5 = await page.evaluate(readTabsUi)
-    t5.tabs.length === 0 && t5.empty && t5.recentBtn
-      ? ok('全部关闭后显示空状态，且「🕘 最近」仍可用')
-      : bad(`全关后表现不对（页签=${t5.tabs.length} 空状态=${t5.empty} 最近按钮=${t5.recentBtn}）`)
-  } catch (e) {
-    bad(`RT-N13 执行异常：${e.message}`, '检查页签/最近下拉的 DOM 是否改名')
+    t5.prevDisabled === true && t5.nextDisabled === false && t5.recentBtn
+      ? ok('一路回退到最早的文件后「上一个」禁用、「下一个」可用，且「🕘 最近」仍可用')
+      : bad(`历史边界不对（prev=${t5.prevDisabled} next=${t5.nextDisabled} 最近=${t5.recentBtn}）`)
   } finally {
     fs.rmSync(tmpTabs, { recursive: true, force: true })
   }
@@ -746,6 +746,12 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       ;(w.badge || '').includes('等待') && (w.sendBtn || '').includes('生成中') && w.sendDisabled === true
         ? ok(`等待中同时给出计时徽标「${w.badge}」并把发送按钮置为「${w.sendBtn}」`)
         : bad(`等待中的辅助指示不完整（徽标=${w.badge} 按钮=${w.sendBtn} 禁用=${w.sendDisabled}）`)
+      // R29：等待期间还必须能「停止」（长工具循环以前只能干等）
+      const stopBtn = await page.evaluate(() =>
+        document.querySelector('[data-testid=vibe-stop]')?.textContent?.trim() ?? null)
+      stopBtn === '停止'
+        ? ok('等待期间提供「停止」按钮（长循环可随时中断）')
+        : bad(`等待期间没有「停止」按钮（${stopBtn}）`)
 
       // ② 收到回复：指示消失、正文上屏、按钮回到「发送」
       //    注意不能用"按钮是否禁用"判断回合结束——发送后输入框被清空，按钮本就该禁用
@@ -1172,6 +1178,950 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N19 执行异常：${e.message}`, '检查工具帧形状或客户端循环')
     try { fs.rmSync(tmpTool, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N20 模块功能分析：全局按钮按批分析 + 详情按钮只分析本模块（2026-10-01 新增） ==')
+  // 用户要求："详情中的功能描述只描述了接口情况……在「找到我」旁边增加「全局功能分析」按钮，
+  // 按一次分析整个 RTL 代码的各个模块功能；详情页面中也要有功能分析按钮，只更新当前 module。"
+  const tmpFn = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-func-'))
+  try {
+    // 10 个模块 → 默认每批 8 个 → 应是 2 批（顺便证明"批量"而不是逐个调）
+    for (let i = 0; i < 10; i++) {
+      fs.writeFileSync(path.join(tmpFn, `m${i}.v`),
+        `module mod_${i} (input wire clk, output reg [3:0] q);\n  always @(posedge clk) q <= q + 4'd1;\nendmodule\n`)
+    }
+    const batches = []
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      let msg = ''
+      try {
+        const body = route.request().postDataJSON()
+        msg = (body && body.messages || []).map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n')
+      } catch { /* ignore */ }
+      const names = [...msg.matchAll(/### 模块 (\w+)/g)].map(m => m[1])
+      batches.push(names)
+      const obj = {}
+      for (const n of names) obj[n] = `AI 描述：${n} 是四位循环计数器（桩）。`
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '```json\n' + JSON.stringify(obj) + '\n```' }, { type: 'done' }]),
+      })
+    })
+    await loadProject(tmpFn, 2500)
+    // 分析前：详情里应是"粗略"模板 + 明确提示
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node')).find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'mod_0')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === 'i')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const before = await page.evaluate(() => ({
+      rough: !!document.querySelector('[data-testid=func-rough]'),
+      ai: !!document.querySelector('[data-testid=func-ai]'),
+      btn: document.querySelector('[data-testid=analyze-module]')?.textContent?.trim() ?? null,
+    }))
+    before.rough && !before.ai && (before.btn || '').includes('功能分析')
+      ? ok('未分析时显示结构模板，并提供「🧠 功能分析」按钮')
+      : bad(`未分析时的功能描述区不对（${JSON.stringify(before)}）`)
+
+    // 详情面板会盖住工具条 → 点详情头部的 ✕ 关掉（Esc 只对信号弹窗生效）
+    await page.evaluate(() => {
+      const panel = document.querySelector('.detail-panel, .module-detail-panel')
+      const btn = panel && Array.from(panel.querySelectorAll('button')).find(b => b.textContent.trim() === '✕')
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(400)
+    if (await page.evaluate(() => !!document.querySelector('[data-testid=func-rough]'))) {
+      throw new Error('详情面板没有关掉，会挡住工具条')
+    }
+    // 全局分析
+    await page.click('[data-testid=analyze-all]')
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid=analyze-all]')
+      return b && b.textContent.includes('全局功能分析')
+    }, null, { timeout: 30000 })
+    const totalAnalyzed = batches.reduce((a, x) => a + x.length, 0)
+    batches.length === 2 && batches[0].length === 8 && totalAnalyzed === 10
+      ? ok(`全局分析按**批**调用模型（${batches.map(x => x.length).join('+')}，覆盖 ${totalAnalyzed} 个模块）`)
+      : bad(`批次不对（${JSON.stringify(batches.map(x => x.length))}，覆盖 ${totalAnalyzed}）`)
+    // 重新打开同一个模块的详情（分析结果应已写入）
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node')).find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'mod_0')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === 'i')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const after = await page.evaluate(() => ({
+      ai: document.querySelector('[data-testid=func-ai]')?.textContent?.trim() ?? null,
+      mark: document.querySelector('.ai-mark')?.textContent?.trim() ?? null,
+      meta: document.querySelector('.detail-func-meta')?.textContent?.trim() ?? null,
+      roughOpen: !!document.querySelector('[data-testid=func-rough]'),
+    }))
+    after.ai && after.ai.includes('AI 描述') && after.mark === 'AI 分析'
+      ? ok(`详情里的功能描述被 AI 结果替换（「${after.ai.slice(0, 30)}…」+「${after.mark}」）`)
+      : bad(`详情没有显示 AI 描述（${JSON.stringify(after)}）`)
+    ;(after.meta || '').includes('分析于')
+      ? ok('AI 描述带生成时间/模型（可溯源）')
+      : bad(`AI 描述缺少时间/模型（${after.meta}）`)
+
+    // 刷新后仍在（本地持久化）
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node')).find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'mod_0')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === 'i')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const persisted = await page.evaluate(() => document.querySelector('[data-testid=func-ai]')?.textContent ?? '')
+    persisted.includes('AI 描述')
+      ? ok('分析结果刷新后仍在（按工程持久化在本地）')
+      : bad('刷新后 AI 描述丢了')
+
+    // 详情页按钮：只分析当前模块
+    batches.length = 0
+    await page.click('[data-testid=analyze-module]')
+    await page.waitForTimeout(2000)
+    batches.length === 1 && batches[0].length === 1 && batches[0][0] === 'mod_0'
+      ? ok(`详情按钮**只分析当前模块**（本次请求只含 ${batches[0][0]}）`)
+      : bad(`详情按钮的请求范围不对（${JSON.stringify(batches)}）`)
+    await page.unroute(fnPattern)
+    fs.rmSync(tmpFn, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N20 执行异常：${e.message}`, '检查功能分析按钮或桩流')
+    try { fs.rmSync(tmpFn, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+
+  console.log('\n== RT-N23 信号流向：模块清单列全部模块 + 信号按主线分组（2026-10-01 新增） ==')
+  // 用户报："信号流向中的 module 数量发现不是很足。没有找到 ep_msg_demux 和 ep_act_ingress。"
+  // 旧口径只列"实例间有 data 连线的模块"，叶子模块（0 子实例）永远进不来。
+  const tmpFlow = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-flowmods-'))
+  try {
+    fs.writeFileSync(path.join(tmpFlow, 'top.v'), [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] a_data;',
+      '  stage_a u_a (.o_data(a_data), .i_clk(clk));',
+      '  stage_b u_b (.i_data(a_data), .i_clk(clk));',
+      '  assign q = a_data[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    const stage = (n, extra) => `module ${n} (input wire i_clk, output wire q${extra});\n  assign q = 1'b0;\nendmodule\n`
+    fs.writeFileSync(path.join(tmpFlow, 'a.v'), stage('stage_a', ', output wire [7:0] o_data'))
+    fs.writeFileSync(path.join(tmpFlow, 'b.v'), stage('stage_b', ', input wire [7:0] i_data'))
+    // 叶子模块：没有任何子实例 → 旧口径的模块清单里永远不会出现
+    fs.writeFileSync(path.join(tmpFlow, 'leaf.v'), [
+      'module leaf_mux (input wire i_clk, input wire [7:0] i_act_data,',
+      "               input wire i_cfg_mode, output wire [7:0] o_x_wr_data);",
+      '  assign o_x_wr_data = i_act_data;',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpFlow, 2500)
+    // 结构视图应已完全回退：不再画实例间连线
+    const structBack = await page.evaluate(() => ({
+      conns: document.querySelectorAll('g.struct-conn').length,
+      toggle: !!document.querySelector('[data-testid=toggle-conns]'),
+    }))
+    structBack.conns === 0 && !structBack.toggle
+      ? ok('代码框架已回退到纯层次树（实例间连线与连线开关都不再存在）')
+      : bad(`代码框架没有回退干净（${JSON.stringify(structBack)}）`)
+
+    // 切到信号流向
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    const modText = () => page.evaluate(() =>
+      document.querySelector('[data-testid=flow-module]')?.textContent?.trim() ?? null)
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    ;!(await page.evaluate(() => !!document.querySelector('.flow-toolbar select')))
+      ? ok('「选择模块」下拉已去掉（模块改为跟随左侧）')
+      : bad('信号流向里仍然存在选模块下拉')
+    // 逐个点左侧文件树 → 右侧模块应依次跟随（含叶子模块）
+    const followed = []
+    for (const [file, mod] of [['a.v', 'stage_a'], ['b.v', 'stage_b'], ['leaf.v', 'leaf_mux'], ['top.v', 'top']]) {
+      await openTree(file)
+      followed.push(((await modText()) || '').includes(mod))
+    }
+    followed.every(Boolean)
+      ? ok('点左侧文件树，右侧模块**依次跟随**（stage_a → stage_b → leaf_mux → top）')
+      : bad(`跟随不完整（${JSON.stringify(followed)}）`)
+    await openTree('leaf.v')
+    const leafText = await modText()
+    ;(leafText || '').includes('leaf_mux') && (leafText || '').includes('主线信号 2')
+      ? ok(`叶子模块（0 子实例）也能跟随并给出统计（「${leafText}」）`)
+      : bad(`叶子模块的跟随指示不对（${leafText}）`)
+    await openTree('top.v')
+    const topText = await modText()
+    ;(topText || '').includes('top') && (topText || '').includes('1 条连接')
+      ? ok(`有内部连线的模块跟随时会标出连接数（「${topText}」）`)
+      : bad(`有连接模块的指示不对（${topText}）`)
+    await openTree('leaf.v')
+    await page.waitForTimeout(600)
+    const sig = await page.evaluate(() => {
+      const main = document.querySelector('[data-testid=sig-group-mainline]')?.textContent?.trim() ?? null
+      const others = document.querySelector('[data-testid=sig-group-others]')?.textContent?.trim() ?? null
+      const chips = Array.from(document.querySelectorAll('.flow-sig-list .signal-chip'))
+      return {
+        main, others,
+        names: chips.map(c => c.textContent.trim()),
+        mainNames: chips.filter(c => c.classList.contains('mainline')).map(c => c.textContent.trim()),
+        roles: chips.filter(c => c.classList.contains('mainline')).map(c => c.getAttribute('data-role')),
+      }
+    })
+    sig.main === '数据主线（2）' && sig.others !== null
+      ? ok(`信号列表分成「${sig.main}」与「${sig.others}」两组`)
+      : bad(`信号分组不对（${JSON.stringify({ main: sig.main, others: sig.others })}）`)
+    sig.mainNames.join(',') === 'i_act_data,o_x_wr_data'
+      ? ok(`主线信号排在**最前**（${sig.mainNames.join('、')}）`)
+      : bad(`主线信号没有排在最前（${JSON.stringify(sig.mainNames)}）`)
+    sig.names[0] === 'i_act_data' && sig.names[1] === 'o_x_wr_data'
+      ? ok('主线分组确实在其它信号之前渲染（不是只加了个标题）')
+      : bad(`分组顺序不对（${JSON.stringify(sig.names.slice(0, 3))}）`)
+    sig.roles.every(r => r === 'data')
+      ? ok('主线 chip 带 `data-role=data` 标记（可被样式与测试区分）')
+      : bad(`主线 chip 的角色标记不对（${JSON.stringify(sig.roles)}）`)
+    sig.names.includes('i_cfg_mode') && !sig.mainNames.includes('i_cfg_mode')
+      ? ok('配置信号不会混进主线（i_cfg_mode 在「其它信号」里）')
+      : bad(`配置信号混进了主线（${JSON.stringify(sig.names)}）`)
+
+    // 筛选框对两组都生效；选信号进入链路模式
+    await page.fill('input[placeholder*="筛选信号"]', 'data')
+    await page.waitForTimeout(600)
+    const filtered = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
+    filtered.join(',') === 'i_act_data,o_x_wr_data'
+      ? ok(`筛选对分组后的列表生效（筛 "data" → ${filtered.join('、')}）`)
+      : bad(`筛选结果不对（${JSON.stringify(filtered)}）`)
+    await page.fill('input[placeholder*="筛选信号"]', '')
+    await page.waitForTimeout(400)
+    await page.click('[data-testid=signal-chip-i_act_data]')
+    await page.waitForTimeout(800)
+    const picked = await page.evaluate(() => ({
+      active: document.querySelector('[data-testid=signal-chip-i_act_data]')?.classList.contains('active') ?? false,
+      back: !!Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('返回模块总览')),
+    }))
+    picked.active && picked.back
+      ? ok('点主线信号进入链路模式（chip 高亮 + 出现「返回模块总览」）')
+      : bad(`选信号后状态不对（${JSON.stringify(picked)}）`)
+    // 换模块（点左侧文件树）→ 信号列表跟着换
+    await openTree('top.v')
+    await page.waitForTimeout(600)
+    const after = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
+    !after.includes('i_act_data') && after.length > 0
+      ? ok(`换模块后信号列表随之更新（不再出现上个模块的信号）`)
+      : bad(`换模块后信号列表没更新（${JSON.stringify(after)}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpFlow, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N23 执行异常：${e.message}`, '检查信号流向的模块清单或信号分组')
+    try { fs.rmSync(tmpFlow, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N24 信号流向：模块跟随左侧 + 「固定信号」冻结（2026-10-01 新增） ==')
+  // 用户要求："信号流向中，选择模块就不需要了，直接左侧点选哪个 module，右侧跟随变动；
+  // 选择模块可以替换成一个固定信号的按钮，点选之后，左侧点选 module，右侧就不跟着改变 module 了。"
+  const tmpPin = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-pin-'))
+  try {
+    fs.writeFileSync(path.join(tmpPin, 'alpha.v'),
+      'module alpha (input wire i_clk, input wire [7:0] i_act_data, output wire [7:0] o_x_wr_data);\n'
+      + '  assign o_x_wr_data = i_act_data;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpPin, 'beta.v'),
+      'module beta (input wire i_clk, input wire [7:0] i_pay_data, output wire [7:0] o_rd_data);\n'
+      + '  assign o_rd_data = i_pay_data;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpPin, 'gamma.v'),
+      'module gamma (input wire i_clk, output wire o_ok);\n  assign o_ok = i_clk;\nendmodule\n')
+    await loadProject(tmpPin, 2500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const modText = () => page.evaluate(() =>
+      document.querySelector('[data-testid=flow-module]')?.textContent?.trim() ?? null)
+    const pinText = () => page.evaluate(() =>
+      document.querySelector('[data-testid=pin-flow]')?.textContent?.trim() ?? null)
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    const isFollowing = (t) => (t || '').startsWith('跟随左侧：')
+    const isPinned = (t) => (t || '').startsWith('📌')
+
+    // 未固定 → 跟随
+    await openTree('alpha.v')
+    const a1 = await modText()
+    isFollowing(a1) && a1.includes('alpha')
+      ? ok(`未固定时跟随左侧（「${a1}」）`)
+      : bad(`未固定时没有跟随（${a1}）`)
+    await openTree('beta.v')
+    const b1 = await modText()
+    isFollowing(b1) && b1.includes('beta')
+      ? ok(`左侧换文件，右侧立刻跟着换（alpha → beta）`)
+      : bad(`换文件后右侧没跟随（${b1}）`)
+    ;(await pinText()) === '📌 固定信号'
+      ? ok('工具条上有「📌 固定信号」按钮（替代原来的选模块下拉）')
+      : bad(`固定按钮文案不对（${await pinText()}）`)
+
+    // 固定 → 左侧怎么点都不变
+    await page.click('[data-testid=pin-flow]')
+    await page.waitForTimeout(500)
+    ;(await pinText()).includes('已固定')
+      ? ok('点一下按钮进入固定状态（按钮变为「📌 已固定」）')
+      : bad(`按钮没有进入固定状态（${await pinText()}）`)
+    await openTree('alpha.v')
+    const pinned1 = await modText()
+    isPinned(pinned1) && pinned1.includes('beta')
+      ? ok(`固定后左侧换文件，右侧**仍然是固定时的模块**（${pinned1.replace('📌 ', '')}）`)
+      : bad(`固定后右侧被左侧改变了（${pinned1}）`)
+    await openTree('gamma.v')
+    const pinned2 = await modText()
+    pinned2.includes('beta') && !pinned2.includes('gamma')
+      ? ok('固定期间连续切多个文件，右侧都不动（module 冻结）')
+      : bad(`固定期间右侧变了（${pinned2}）`)
+    // 固定期间信号仍可自由切换（只冻结 module）
+    const sigBefore = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
+    sigBefore.length > 0 && await page.click(`[data-testid=signal-chip-${sigBefore[0]}]`)
+    const sigAfter = await page.evaluate(() => ({
+      active: document.querySelector('.flow-sig-list .signal-chip.active')?.textContent?.trim() ?? null,
+      mod: document.querySelector('[data-testid=flow-module]')?.textContent?.trim() ?? '',
+    }))
+    sigAfter.active === sigBefore[0] && sigAfter.mod.includes('beta')
+      ? ok(`固定期间信号仍可自由切换（选中「${sigAfter.active}」，模块保持 beta）`)
+      : bad(`固定期间信号切换异常（${JSON.stringify(sigAfter)}）`)
+
+    // 解除 → 重新跟随
+    await page.click('[data-testid=pin-flow]')
+    await page.waitForTimeout(800)
+    const afterUnpin = await modText()
+    isFollowing(afterUnpin) && afterUnpin.includes('gamma')
+      ? ok(`再点一次解除固定，立刻回到跟随（「${afterUnpin}」）`)
+      : bad(`解除后没有恢复跟随（${afterUnpin}）`)
+    ;(await pinText()) === '📌 固定信号'
+      ? ok('解除后按钮恢复为「📌 固定信号」')
+      : bad(`解除后按钮文案不对（${await pinText()}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpPin, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N24 执行异常：${e.message}`, '检查模块跟随或固定按钮')
+    try { fs.rmSync(tmpPin, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N25 信号流向：点信号后框内显示该信号 + 前后一级可引出（2026-10-01 新增） ==')
+  // 用户报："信号流向中，点击任何一个信号，没有前一级和后一级的显示了……只显示一个 module。
+  // 我希望的是，不点击信号的时候，显示 module，点击信号后，显示该信号，该信号位于这个 module 框内。"
+  // 根因：buildProject 先按"例化所在文件"登记节点、之后才把 node.file 改成"定义所在文件"，
+  // 于是 nodesByFile 成了陈旧索引 → 信号流向查不到作用域 → 只画一个模块框。
+  const tmpChain = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-chain-'))
+  try {
+    fs.writeFileSync(path.join(tmpChain, 'top.v'), [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] mid_data;',
+      '  wire [7:0] seed_data;',
+      '  seed_src u_src (.i_clk(clk), .o_seed(seed_data));',
+      '  child u_child (.i_clk(clk), .i_seed(seed_data), .o_data(mid_data));',
+      '  leaf u_leaf (.i_clk(clk), .i_data(mid_data));',
+      '  assign q = mid_data[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpChain, 'src.v'),
+      'module seed_src (input wire i_clk, output reg [7:0] o_seed);\n'
+      + '  always @(posedge i_clk) o_seed <= 8\'h5a;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpChain, 'child.v'), [
+      'module child (input wire i_clk, input wire [7:0] i_seed, output reg [7:0] o_data);',
+      '  reg [7:0] r_tmp;',
+      '  always @(posedge i_clk) begin',
+      '    r_tmp <= i_seed;',
+      '    o_data <= r_tmp;',
+      '  end',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpChain, 'leaf.v'),
+      'module leaf (input wire i_clk, input wire [7:0] i_data);\n  wire [7:0] w_buf;\n  assign w_buf = i_data;\nendmodule\n')
+    await loadProject(tmpChain, 2500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    const view = () => page.evaluate(() => {
+      const svg = document.querySelector('.diagram-svg')
+      const boxes = Array.from(svg.querySelectorAll('g.flow-box-node'))
+      // stage 行是"字形 + 名字"两个 text，必须都收（只取首个会漏掉信号名）
+      const rows = boxes.flatMap(b => Array.from(b.querySelectorAll('g'))
+        .filter(g => g.querySelector('rect'))   // 只认 stage 行（含小矩形），排除 +/- 与箭头按钮
+        .map(g => Array.from(g.querySelectorAll('text')).map(t => t.textContent.trim()).join(' ')))
+      const roots = Array.from(svg.querySelectorAll('g.flow-node'))
+        .filter(g => !g.classList.contains('flow-box-node'))
+      return {
+        stat: document.querySelector('.flow-stat')?.textContent?.trim() ?? '',
+        nodes: svg.querySelectorAll('g.flow-node').length,
+        edges: svg.querySelectorAll('g.flow-edge').length,
+        boxLabels: boxes.map(b => b.querySelector('text')?.textContent?.trim() ?? ''),
+        rootLabels: roots.map(g => g.querySelector('text')?.textContent?.trim() ?? ''),
+        boxRows: rows,
+        arrows: Array.from(svg.querySelectorAll('.flow-arrow-btn text')).map(t => t.textContent.trim()),
+      }
+    })
+    // 跟随到被**跨文件例化**的模块（child 定义在 child.v、例化在 top.v —— 正是陈旧索引会踩空的情形）
+    await openTree('child.v')
+    const before = await view()
+    before.nodes === 1 && before.edges === 0 && before.boxRows.length === 0
+      && (before.rootLabels.some(l => l.includes('u_child')) || before.rootLabels.some(l => l.includes('child')))
+      ? ok(`不点信号时只显示模块框（「${before.rootLabels.join('/')}」，无内部逻辑行）`)
+      : bad(`未选信号时的画面不对（${JSON.stringify({ nodes: before.nodes, labels: before.rootLabels, rows: before.boxRows })}）`)
+
+    // 点**输入**信号（与真实工程里点 i_act_data 的情形一致：上游有生产者、下游有内部逻辑）
+    await page.click('[data-testid=signal-chip-i_seed]')
+    await page.waitForTimeout(1500)
+    const after = await view()
+    // 框内第一行必须是**被点选的信号本身**
+    const firstRow = after.boxRows[0] ?? ''
+    firstRow.includes('i_seed')
+      ? ok(`点信号后，框内第一行是**被点选的信号本身**（「${firstRow}」位于模块框内）`)
+      : bad(`框内没有显示被点选的信号（rows=${JSON.stringify(after.boxRows.slice(0, 4))}）`)
+    after.boxRows.length >= 2 && after.boxRows.some(r => r.includes('r_tmp'))
+      ? ok(`框内还画出了该信号在模块内经过的逻辑（${JSON.stringify(after.boxRows.slice(0, 4))}）`)
+      : bad(`框内没有内部逻辑（rows=${JSON.stringify(after.boxRows)}）`)
+    after.boxLabels.some(l => l.includes('child')) && /逻辑 \d+ 级/.test(after.stat) === false
+      ? ok('模块框仍标出模块名（与信号行同框）')
+      : bad(`模块框标签不对（${JSON.stringify(after.boxLabels)}）`)
+    after.arrows.includes('→')
+      ? ok(`框右侧出现「→」箭头（表示还有下一级没引出；arrows=${JSON.stringify(after.arrows)}）`)
+      : bad(`没有引出下一级的箭头（arrows=${JSON.stringify(after.arrows)}）`)
+    after.arrows.includes('←')
+      ? ok('框左侧出现「←」箭头（该信号在这里还有上游驱动）')
+      : bad(`没有引出上一级的箭头（arrows=${JSON.stringify(after.arrows)}）`)
+
+    // 点 → 引出下游（top 模块），点 ← 引出上游
+    await page.evaluate(() => {
+      const b = Array.from(document.querySelectorAll('.flow-arrow-btn'))
+        .find(g => g.querySelector('text')?.textContent.trim() === '→')
+      b?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const down = await view()
+    down.nodes > after.nodes && down.edges > 0 && down.boxLabels.some(l => l.includes('top'))
+      ? ok(`点「→」引出下一级：出现下游模块框（${down.boxLabels.join(' / ')}，${down.nodes} 节点 ${down.edges} 连线）`)
+      : bad(`点「→」没有引出下一级（${JSON.stringify({ nodes: down.nodes, edges: down.edges, labels: down.boxLabels })}）`)
+    down => 0
+    await page.evaluate(() => {
+      const b = Array.from(document.querySelectorAll('.flow-arrow-btn'))
+        .find(g => g.querySelector('text')?.textContent.trim() === '←')
+      b?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const up = await view()
+    const upLabels = [...up.boxLabels, ...up.rootLabels].join(' / ')
+    up.nodes > down.nodes && upLabels.includes('u_src')
+      ? ok(`点「←」引出上一级：出现上游实例框（${upLabels}，${up.nodes} 节点 ${up.edges} 连线）`)
+      : bad(`点「←」没有引出上游（${JSON.stringify({ nodes: up.nodes, labels: upLabels })}）`)
+    up.stat && !up.stat.startsWith('1 节点 · 0 连线')
+      ? ok(`全链路统计已更新（「${up.stat}」）`)
+      : bad(`全链路统计没有变化（${up.stat}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpChain, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N25 执行异常：${e.message}`, '检查信号流向的作用域查找或框内渲染')
+    try { fs.rmSync(tmpChain, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N26 编辑区：多页签 → 上一个/下一个文件（浏览历史 + 位置保留）（2026-10-01 新增） ==')
+  // 用户要求："去掉多个页签显示的功能，变成前一个文件和后一个文件两个按钮，切换历史浏览记录的几个文件，
+  // 最好切换的时候还保留上一个文件浏览的行位置。"
+  const tmpNav = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-nav-'))
+  try {
+    // 一个**长文件**（要能滚动才有"行位置"可保留）+ 三个短文件
+    const longLines = []
+    for (let i = 1; i <= 220; i++) longLines.push(`  // line ${i} of long_a ${'x'.repeat(i % 7)}`)
+    fs.writeFileSync(path.join(tmpNav, 'long_a.v'),
+      'module long_a (input wire i_clk, output wire o_ok);\n' + longLines.join('\n')
+      + '\n  assign o_ok = i_clk;\nendmodule\n')
+    for (const n of ['b', 'c', 'd']) {
+      fs.writeFileSync(path.join(tmpNav, `${n}.v`),
+        `module ${n} (input wire i_clk, output wire o_ok);\n  assign o_ok = i_clk;\nendmodule\n`)
+    }
+    await loadProject(tmpNav, 2500)
+    const navState = () => page.evaluate(() => {
+      const nums = Array.from(document.querySelectorAll('.monaco-editor .line-numbers'))
+        .map(e => Number(e.textContent)).filter(n => !isNaN(n) && n > 0)
+      return {
+        cur: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
+        pos: document.querySelector('.file-nav-pos')?.textContent?.trim() ?? null,
+        prevDisabled: document.querySelector('[data-testid=file-prev]')?.disabled ?? null,
+        nextDisabled: document.querySelector('[data-testid=file-next]')?.disabled ?? null,
+        tabCount: document.querySelectorAll('.file-tab').length,
+        topLine: nums.length ? Math.min(...nums) : null,
+      }
+    })
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    const clickNav = async (id) => { await page.click(`[data-testid=${id}]`); await page.waitForTimeout(800) }
+
+    const s0 = await navState()
+    s0.tabCount === 0
+      ? ok('多页签行已去掉（编辑区顶部不再有页签）')
+      : bad(`仍然存在 ${s0.tabCount} 个页签`)
+    s0.prevDisabled === true && s0.nextDisabled === true
+      ? ok(`刚打开工程（历史只有 1 个文件）时「◀ 上一个 / 下一个 ▶」都禁用`)
+      : bad(`边界按钮状态不对（prev=${s0.prevDisabled} next=${s0.nextDisabled}）`)
+    ;(s0.cur || '').length > 0
+      ? ok(`当前文件名显示在按钮旁（「${s0.cur}」）`)
+      : bad('没有显示当前文件名')
+
+    // 依次打开 3 个**与初始文件不同**的文件（初始文件通常是 b.v，同一文件按设计不入历史）
+    const base = s0.cur
+    const seq = []
+    for (const f of ['c.v', 'd.v', 'long_a.v']) {
+      if (f === base) continue
+      await openTree(f)
+      seq.push(f)
+    }
+    const total = seq.length + 1
+    const s1 = await navState()
+    s1.pos === `${total}/${total}` && s1.prevDisabled === false && s1.nextDisabled === true
+      ? ok(`显式打开文件会入历史（位置 ${s1.pos}，「下一个」在末端禁用）`)
+      : bad(`历史位置不对（pos=${s1.pos} prev=${s1.prevDisabled} next=${s1.nextDisabled} seq=${JSON.stringify(seq)}）`)
+    const prevTarget = seq.length >= 2 ? seq[seq.length - 2] : base
+    await clickNav('file-prev'); const s2 = await navState()
+    ;(s2.cur || '').includes(prevTarget) && s2.pos === `${total - 1}/${total}`
+      ? ok(`点「◀ 上一个」回到上一个浏览过的文件（${s2.cur}，${s2.pos}）`)
+      : bad(`「上一个」没有正确回退（${JSON.stringify(s2)}，期望 ${prevTarget}）`)
+    await clickNav('file-next'); const s3 = await navState()
+    ;(s3.cur || '').includes(seq[seq.length - 1]) && s3.pos === `${total}/${total}`
+      ? ok('点「下一个 ▶」能再前进（不是只能在历史里后退）')
+      : bad(`「下一个」没有正确前进（${JSON.stringify(s3)}）`)
+
+    // 浏览器语义：在历史中间打开新文件 → 截断"前进"分支
+    await clickNav('file-prev'); await clickNav('file-prev')
+    const mid = await navState()
+    await openTree('b.v')
+    const branched = await navState()
+    mid.pos === `${total - 2}/${total}` && branched.nextDisabled === true
+      && branched.pos === `${total - 1}/${total - 1}`
+      ? ok(`在历史中间打开新文件会截断"前进"分支（${mid.pos} → ${branched.pos}，「下一个」变禁用）`)
+      : bad(`历史分支截断不对（mid=${mid.pos} 之后=${branched.pos} next=${branched.nextDisabled}）`)
+
+    // 位置保留：长文件滚到下面 → 切走 → 切回
+    await openTree('long_a.v')
+    const editorBox = await page.evaluate(() => {
+      const r = document.querySelector('.monaco-editor')?.getBoundingClientRect()
+      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null
+    })
+    await page.mouse.move(editorBox.x, editorBox.y)
+    await page.mouse.wheel(0, 1500)
+    await page.waitForTimeout(1000)
+    const scrolled = await navState()
+    scrolled.topLine !== null && scrolled.topLine > 1
+      ? ok(`长文件已滚动（当前顶部行 ${scrolled.topLine}）`)
+      : bad(`没能让长文件滚动起来（topLine=${scrolled.topLine}）`)
+    await openTree('c.v')
+    const away = await navState()
+    away.topLine === 1
+      ? ok('切到另一个文件时，它从自己的位置（第 1 行）开始，不受上一个文件影响')
+      : bad(`切过去的文件位置不对（topLine=${away.topLine}）`)
+    await clickNav('file-prev')
+    const back = await navState()
+    ;(back.cur || '').includes('long_a.v') && back.topLine === scrolled.topLine
+      ? ok(`切回来保留原来看的行位置（顶部行 ${scrolled.topLine} → ${back.topLine}）`)
+      : bad(`切回来位置没保留（${scrolled.topLine} → ${back.topLine}，cur=${back.cur}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpNav, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N26 执行异常：${e.message}`, '检查浏览历史前后切换或视图状态保存')
+    try { fs.rmSync(tmpNav, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N27 工具循环：到顶强制收尾作答 + 重复调用短路 + 停止（2026-10-01 新增） ==')
+  // 用户报："vibe coding 问问题，弹出 ⚠️ 已达工具步数上限（6 步），如需继续请再问一句。"
+  // 实测：真实模型面对稍宽的问题会连续 6–8 步只调工具、0 字输出；到顶后只是提示 → 用户拿不到答复。
+  // 修法：默认 12 步 + **到顶强制收尾**（不下发工具 + 明确要求作答）+ 重复调用短路 + 停止按钮。
+  const tmpCap = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-cap-'))
+  try {
+    fs.writeFileSync(path.join(tmpCap, 'only.v'),
+      'module only (input wire i_clk, output wire o_ok);\n  wire w_x;\n  assign w_x = i_clk;\n  assign o_ok = w_x;\nendmodule\n')
+    // 步数上限压到 2，快速逼近上限；打开原生工具
+    await loadProject(tmpCap, 2000)
+    const cfgKey = Object.keys(await page.evaluate(() => Object.keys(localStorage)))
+      .find(k => k.includes('rtlcockpit') && k.includes('config')) || 'rtlcockpit.config'
+    await page.evaluate(([k]) => {
+      const raw = localStorage.getItem(k)
+      const v = raw ? JSON.parse(raw) : {}
+      v.vibeChat = { ...(v.vibeChat || {}), agentTools: true, agentMaxSteps: 2, projectSearch: false }
+      localStorage.setItem(k, JSON.stringify(v))
+    }, [cfgKey])
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+
+    const bodies = []
+    let slowMs = 0
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      let body = null
+      try { body = route.request().postDataJSON() } catch { /* ignore */ }
+      bodies.push(body)
+      if (slowMs > 0) await new Promise(r => setTimeout(r, slowMs))
+      const hasTools = !!body && Array.isArray(body.tools) && body.tools.length > 0
+      if (hasTools) {
+        // 有工具面 → **永远只回工具调用**（模拟"只调工具不输出文本"的真实行为）
+        const frames = [{
+          type: 'tool-call', id: `c${bodies.length}`, name: 'read_file',
+          arguments: JSON.stringify({ path: 'only.v', start: 1, end: 5 }),
+        }, { type: 'done' }]
+        await route.fulfill({
+          status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+          body: ndjsonFrames(frames),
+        })
+        return
+      }
+      // 收尾请求（不下发工具）→ 给正文
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '结论：这是收发一体的最小模块（桩收尾答复）。' }, { type: 'done' }]),
+      })
+    })
+    const ask = async (q) => {
+      await page.fill('.vibe-input textarea', q)
+      await page.click('.vibe-input .mini-btn.primary')
+      await page.waitForFunction(() => {
+        const b = document.querySelector('.vibe-input .mini-btn.primary')
+        return b && b.textContent.includes('发送')
+      }, null, { timeout: 60000 })
+      await page.waitForTimeout(600)
+    }
+    const bubble = () => page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.vibe-msg'))
+      const last = nodes[nodes.length - 1]
+      return {
+        text: last ? last.textContent : '',
+        toolRows: document.querySelectorAll('.vibe-tool-row').length,
+      }
+    })
+
+    await ask('这个模块干什么？')
+    const withTools = bodies.filter(b => b && Array.isArray(b.tools) && b.tools.length > 0)
+    const noTools = bodies.filter(b => b && (!b.tools || b.tools.length === 0))
+    withTools.length === 2
+      ? ok(`按配置的上限跑满工具步数（${withTools.length} 步，每步都申请工具）`)
+      : bad(`工具步数不对（${withTools.length}，期望 2）`)
+    noTools.length === 1
+      ? ok(`到顶后**自动追加一次不带工具的收尾请求**（bodies=${bodies.length}：${withTools.length} 带工具 + 1 收尾）`)
+      : bad(`没有发出收尾请求（不带工具的请求数=${noTools.length}，总请求=${bodies.length}）`)
+    const wrapMsgs = JSON.stringify(noTools[0]?.messages ?? [])
+    wrapMsgs.includes('不要再调用任何工具')
+      ? ok('收尾请求里明确写了"不要再调用任何工具，直接作答"')
+      : bad('收尾请求缺少"直接作答"的指示')
+    const b1 = await bubble()
+    b1.text.includes('桩收尾答复')
+      ? ok('收尾作答的正文进了气泡（用户拿到的是答复，不是干巴巴的上限警告）')
+      : bad(`气泡里没有收尾答复（${b1.text.slice(-120)}）`)
+    b1.text.includes('本轮已用 2 步工具')
+      ? ok('气泡尾部如实说明用了多少步工具、并指向配置项')
+      : bad(`气泡尾部没有步数说明（${b1.text.slice(-160)}）`)
+    b1.text.includes('已跳过重复执行')
+      ? ok('同一步骤里的重复调用被短路（工具结果里带"已跳过重复执行"提示，不白烧一步）')
+      : bad(`重复调用没有被短路（${b1.text.slice(-200)}）`)
+
+    // ---- 停止按钮：慢桩流下点「停止」，循环应立刻收手 ----
+    bodies.length = 0
+    slowMs = 800
+    await page.fill('.vibe-input textarea', '再问一次（测停止）')
+    await page.click('.vibe-input .mini-btn.primary')
+    await page.waitForSelector('[data-testid=vibe-stop]', { timeout: 10000 })
+    await page.waitForTimeout(1200)
+    const stopVisible = await page.evaluate(() => !!document.querySelector('[data-testid=vibe-stop]'))
+    stopVisible ? ok('生成期间出现「停止」按钮') : bad('生成期间没有「停止」按钮')
+    await page.click('[data-testid=vibe-stop]')
+    await page.waitForTimeout(2500)
+    const afterStop = bodies.length
+    await page.waitForTimeout(2500)
+    const stillGrowing = bodies.length > afterStop
+    const b2 = await bubble()
+    !stillGrowing && b2.text.includes('已按你的要求停止本轮')
+      ? ok('点「停止」后循环立刻收手（不再发新请求，气泡写明已停止）')
+      : bad(`停止没有生效（请求 ${afterStop} → ${bodies.length}，气泡=${b2.text.slice(-120)}）`)
+    await page.unroute(fnPattern)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpCap, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N27 执行异常：${e.message}`, '检查工具循环收尾/短路/停止')
+    try { fs.rmSync(tmpCap, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N28 编辑器内跳转到定义：例化模块 / `include / 信号（2026-10-01 新增） ==')
+  // 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
+  const tmpDef = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-def-'))
+  try {
+    fs.writeFileSync(path.join(tmpDef, 'top.v'), [
+      '`include "inc_defs.vh"',
+      'module top (input wire i_clk, output wire o_q);',
+      '  wire [7:0] w_mid;',
+      '  child u_child (.i_clk(i_clk), .o_data(w_mid));',
+      '  assign o_q = w_mid[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpDef, 'child.v'),
+      'module child (input wire i_clk, input wire [7:0] i_data, output wire o_data);\n'
+      + '  assign o_data = i_data;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpDef, 'inc_defs.vh'), '`define RT_N28_W 8\n')
+    await loadProject(tmpDef, 2500)
+    const where = () => page.evaluate(() => ({
+      file: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
+      line: document.querySelector('.monaco-editor .active-line-number')?.textContent ?? null,
+    }))
+    const hint = await page.evaluate(() =>
+      document.querySelector('[data-testid=def-hint]')?.textContent?.trim() ?? null)
+    hint === 'F12 跳定义'
+      ? ok(`编辑区标出跳转用法（「${hint}」）`)
+      : bad(`没有跳转提示（${hint}）`)
+
+    // 用 Ctrl+F 把光标放到指定词的第 N 处（Monaco 的查找会移动光标），Escape 回到编辑器
+    const gotoToken = async (word, nth = 1) => {
+      await page.click('.editor-host')
+      await page.keyboard.press('Control+Home')
+      await page.waitForTimeout(150)
+      await page.keyboard.press('Control+f')
+      await page.waitForTimeout(250)
+      await page.keyboard.type(word)
+      await page.waitForTimeout(250)
+      for (let i = 0; i < nth; i++) { await page.keyboard.press('Enter'); await page.waitForTimeout(200) }
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(300)
+    }
+    const f12 = async () => { await page.keyboard.press('F12'); await page.waitForTimeout(900) }
+
+    // ① 例化模块名 → child.v 的 module 行（**必须在 top.v 里点**，否则"原地不动"会假通过）
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(800)
+    }
+    await openTree('top.v')
+    await gotoToken('child')
+    const before1 = await where()
+    await f12()
+    const after1 = await where()
+    before1.file === 'top.v' && after1.file === 'child.v' && after1.line === '1'
+      ? ok(`F12 点例化模块名 → 跳到定义（${before1.file}:${before1.line} → ${after1.file}:${after1.line}）`)
+      : bad(`例化模块名没有跳对（${JSON.stringify({ before1, after1 })}）`)
+
+    // ② `include 文件名 → 被包含文件
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    await gotoToken('inc_defs')
+    await f12()
+    const after2 = await where()
+    after2.file === 'inc_defs.vh' && after2.line === '1'
+      ? ok(`F12 点 \`include 的文件名 → 跳到被包含文件（${after2.file}:${after2.line}）`)
+      : bad(`include 没有跳对（${JSON.stringify(after2)}）`)
+
+    // ③ 信号名（在**使用处**）→ 声明行
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    // 用唯一串 `w_mid[0]`（只出现在使用行）定位光标，避免依赖查找框的循环次数
+    await gotoToken('w_mid[0]')
+    const before3 = await where()
+    await f12()
+    const after3 = await where()
+    before3.line === '5' && after3.file === 'top.v' && after3.line === '3'
+      ? ok(`F12 点信号使用处（第 ${before3.line} 行）→ 跳到声明行 ${after3.line}`)
+      : bad(`信号没有跳到声明行（${JSON.stringify({ before3, after3 })}）`)
+
+    // ④ 无关词不跳
+    await gotoToken('endmodule')
+    const before4 = await where()
+    await f12()
+    const after4 = await where()
+    after4.file === before4.file && after4.line === before4.line
+      ? ok('无关词按 F12 不跳（保持原地）')
+      : bad(`无关词发生了跳转（${JSON.stringify({ before4, after4 })}）`)
+
+    // ⑤ Ctrl+点击等价（把鼠标放到 `child` 这个词的 span 上）
+    await gotoToken('child')
+    const spot = await page.evaluate(() => {
+      // ⚠ Monaco 行内的空格是不换行空格（&nbsp;），字符串匹配前必须归一化
+      const norm = (t) => t.replace(/\u00a0/g, ' ')
+      const lineEl = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+        .find(l => norm(l.textContent).includes('child u_child'))
+      if (!lineEl) return null
+      const spans = Array.from(lineEl.querySelectorAll('span'))
+      // Monaco 的 token span 可能把空白/相邻 token 并进来，这里按"最贴近 child 的最小 span"兜底
+      const span = spans.find(sp => norm(sp.textContent).trim() === 'child')
+        ?? spans.filter(sp => norm(sp.textContent).includes('child'))
+          .sort((a, b) => a.textContent.length - b.textContent.length)[0]
+      const el = span ?? lineEl
+      const r = el.getBoundingClientRect()
+      // ⚠ span 可能带前导空格（实测拿到的是 "  child "）；必须把点落在**词本身**上，
+      // 否则 Monaco 取到的是空白处的列 → 取不到词 → 不跳转。
+      const raw = el.textContent
+      const lead = raw.length - raw.replace(/^[\s\u00a0]+/, '').length
+      const charW = r.width / Math.max(1, raw.length)
+      return { x: r.x + (lead + 1) * charW, y: r.y + r.height / 2, text: norm(raw) }
+    })
+    if (!spot) {
+      bad('找不到 `child` 词的 DOM 位置（Ctrl+点击用例）')
+    } else {
+      await page.keyboard.down('Control')
+      await page.mouse.click(spot.x, spot.y)
+      await page.keyboard.up('Control')
+      await page.waitForTimeout(900)
+      const after5 = await where()
+      after5.file === 'child.v'
+        ? ok(`Ctrl+点击例化模块名同样跳转（→ ${after5.file}:${after5.line}）`)
+        : bad(`Ctrl+点击没有跳转（${JSON.stringify(after5)}）`)
+    }
+    // ⑦ 视觉线索（用户反馈"没有视觉反馈，使用者不知道能跳"）：可跳的词**常显下划线**，
+    //    不可跳的词没有；悬停时还有"跳到哪"的提示。
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    const afford = await page.evaluate(() => {
+      const norm = (t) => t.replace(/\u00a0/g, ' ')
+      const spans = Array.from(document.querySelectorAll('.monaco-editor .view-line span'))
+      const probe = (w) => {
+        const el = spans.find(sp => norm(sp.textContent).trim() === w)
+        return el
+          ? { cls: el.className, deco: getComputedStyle(el).textDecorationLine }
+          : null
+      }
+      // 取某一"行号"上的词（同一词可能多处出现：声明处与使用处要分别看）
+      const probeAt = (w, lineNo) => {
+        const lineEl = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+          .find(l => (l.parentElement?.getAttribute('style') ?? '').includes('top:')
+            ? false : false)
+        void lineEl
+        const all = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+        // 通过 Monaco 的行号 gutter 对齐：第 N 行 = 该 view-line 的 top 与 line-number 匹配的最近一行
+        const target = all.find(l => {
+          const r = l.getBoundingClientRect()
+          const gutters = Array.from(document.querySelectorAll('.monaco-editor .line-numbers'))
+          const g = gutters.find(x => Math.abs(x.getBoundingClientRect().top - r.top) < 3)
+          return g && Number(g.textContent) === lineNo
+        })
+        const els = Array.from(target?.querySelectorAll('span') ?? [])
+        const el = els.find(sp => norm(sp.textContent).trim() === w)
+          ?? els.filter(sp => norm(sp.textContent).includes(w))
+            .sort((a, b) => a.textContent.length - b.textContent.length)[0]
+        return el ? { cls: el.className, deco: getComputedStyle(el).textDecorationLine } : null
+      }
+      return {
+        jumpable: probe('child'),
+        plain: probe('endmodule'),
+        declLine: probeAt('w_mid', 3),      // 声明行（不该有下划线）
+        useLine: probeAt('w_mid', 5),       // 使用行（该有）
+        totalLinks: spans.filter(sp => sp.className.includes('detected-link')).length,
+      }
+    })
+    afford.jumpable && afford.jumpable.cls.includes('detected-link') && afford.jumpable.deco === 'underline'
+      ? ok(`可跳的词常显下划线线索（\`child\` → detected-link + underline；共 ${afford.totalLinks} 处）`)
+      : bad(`可跳的词没有下划线线索（${JSON.stringify(afford.jumpable)}）`)
+    afford.plain && !afford.plain.cls.includes('detected-link') && afford.plain.deco === 'none'
+      ? ok('不可跳的词没有下划线（线索只在能跳的位置上）')
+      : bad(`不可跳的词也画了下划线（${JSON.stringify(afford.plain)}）`)
+    // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要"
+    afford.useLine && afford.useLine.cls.includes('detected-link') && afford.useLine.deco === 'underline'
+      ? ok('信号**使用处**有下划线（能跳）')
+      : bad(`信号使用处没有下划线（${JSON.stringify(afford.useLine)}）`)
+    afford.declLine && !afford.declLine.cls.includes('detected-link') && afford.declLine.deco === 'none'
+      ? ok('信号**声明行**没有下划线（声明本身就是目标，点它等于原地不动）')
+      : bad(`声明行仍被画了下划线（${JSON.stringify(afford.declLine)}）`)
+    // 悬停提示：Monaco 的 hover 容器是预建后复用的，必须读 textContent（innerText 会因隐藏态漏掉）
+    const spotTip = await page.evaluate(() => {
+      const norm = (t) => t.replace(/\u00a0/g, ' ')
+      const lineEl = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+        .find(l => norm(l.textContent).includes('child u_child'))
+      const spans = Array.from(lineEl?.querySelectorAll('span') ?? [])
+      const span = spans.find(sp => norm(sp.textContent).trim() === 'child')
+        ?? spans.filter(sp => norm(sp.textContent).includes('child'))
+          .sort((a, b) => a.textContent.length - b.textContent.length)[0]
+      if (!span) return null
+      const raw = span.textContent
+      const lead = raw.length - raw.replace(/^[\s\u00a0]+/, '').length
+      const r = span.getBoundingClientRect()
+      return { x: r.x + (lead + 1) * (r.width / Math.max(1, raw.length)), y: r.y + r.height / 2 }
+    })
+    if (spotTip) {
+      await page.mouse.move(spotTip.x, spotTip.y)
+      await page.waitForTimeout(1200)
+    }
+    const tipRaw = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.monaco-hover')).map(e => e.textContent).join(' '))
+    // Monaco 的 hover 文本里同样是不换行空格，比较前归一化
+    const tipText = tipRaw.replace(/\u00a0/g, ' ')
+    tipText.includes('跳到 module child')
+      ? ok(`悬停显示"会跳到哪"的提示（「${tipText.slice(tipText.indexOf('跳到'), tipText.indexOf('跳到') + 40)}…」）`)
+      : bad(`悬停没有跳到哪的提示（${JSON.stringify(tipText.slice(0, 120))}）`)
+
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpDef, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N28 执行异常：${e.message}`, '检查 F12 动作注册或 definition 解析')
+    try { fs.rmSync(tmpDef, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })

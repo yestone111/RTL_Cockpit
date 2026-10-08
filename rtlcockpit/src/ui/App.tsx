@@ -2,6 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
+import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
+import {
+  buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
+  parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
+  type ModuleFunctionEntry, type ModuleFunctionMap,
+} from '../core/functionAnalysis'
+import { selectChatProvider } from './chatProvider'
 import { createWorkspace } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
 import { computeDomains } from '../core/clock'
@@ -67,15 +74,22 @@ export default function App() {
   // 以前页签直接列 `Object.keys(files)`，也就是"工程里已加载的全部文件"——
   // 真实工程 66 个文件会全部变成页签，用户找不到刚点开的那一个。
   // 现在 `files` 只作为内容缓存（框图/分析仍依赖它），页签单独维护 + 可关闭 + 最近打开列表。
-  const [openTabs, setOpenTabs] = useState<string[]>([])
+  /**
+   * **浏览历史**（2026-10-01，R28）：页签行已去掉，改用「◀ 上一个 / 下一个 ▶」在历史里前后走。
+   * 只有**显式打开**（文件树 / 检索 / 跳转 / AI）才入历史；用按钮前后切换**不入**历史，
+   * 否则会在两个文件之间来回打转。像浏览器一样：入了新历史会截断"前进"分支。
+   */
+  const [nav, setNav] = useState<{ list: string[]; idx: number }>({ list: [], idx: -1 })
   const [recentFiles, setRecentFiles] = useState<string[]>([])
   // 保存回调要读"最新"的缓冲区与当前页签：不能依赖可能过期的闭包
   const filesRef = useRef(files)
   filesRef.current = files
   const activeFileRef = useRef(activeFile)
   activeFileRef.current = activeFile
-  const openTabsRef = useRef(openTabs)
-  openTabsRef.current = openTabs
+  const navRef = useRef(nav)
+  navRef.current = nav
+  /** openFile 的 ref：onReveal 需要在 openFile 之前定义（避免声明顺序依赖） */
+  const openFileRef = useRef<((path: string) => void) | null>(null)
 
   // 框图视图：框架结构 / 信号流向 / 时钟树 / 复位树（原“跟随”模式已取消）
   const [diagramView, setDiagramView] = useState<DiagramView>('structure')
@@ -154,7 +168,7 @@ export default function App() {
         setIncludeReport(report)
         // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）
         const first = list[0] ?? ''
-        setOpenTabs(first ? [first] : [])
+        setNav(first ? { list: [first], idx: 0 } : { list: [], idx: -1 })
         setRecentFiles(first ? [first] : [])
         setActiveFile(first)
       })
@@ -404,6 +418,84 @@ export default function App() {
     setCreatedPaths(prev => (prev.includes(path) ? prev : [...prev, path]))
   }, [ws, files])
 
+  // ---- 模块功能分析（2026-10-01，R22）----
+  // 结果按 `file::module` 存 localStorage 并带源码指纹：模块源码变了就标记"过时"。
+  const [moduleFuncs, setModuleFuncs] = useState<ModuleFunctionMap>(
+    () => parseStoredFunctions(localStorage.getItem(funcStorageKey(projectRoot))),
+  )
+  const [funcProgress, setFuncProgress] = useState<
+    { done: number; total: number; running: boolean; error?: string } | null
+  >(null)
+  const funcCancelRef = useRef(false)
+
+  // 切换工程 → 载入该工程的分析结果
+  useEffect(() => {
+    setModuleFuncs(parseStoredFunctions(localStorage.getItem(funcStorageKey(projectRoot))))
+    setFuncProgress(null)
+  }, [projectRoot])
+
+  // 持久化（配额满等异常不能把界面打挂）
+  useEffect(() => {
+    try {
+      localStorage.setItem(funcStorageKey(projectRoot), JSON.stringify(moduleFuncs))
+    } catch { /* 忽略配额错误 */ }
+  }, [moduleFuncs, projectRoot])
+
+  /**
+   * 分析一组模块的功能（**批量**：一次请求分析一批，默认 8 个）。
+   * 全局按钮传 project.allModules；详情页按钮只传当前模块。可随时停止。
+   */
+  const analyzeModules = useCallback(async (targets: ModuleInfo[]) => {
+    if (targets.length === 0 || funcProgress?.running) return
+    funcCancelRef.current = false
+    setFuncProgress({ done: 0, total: targets.length, running: true })
+    try {
+      const provider = await selectChatProvider()
+      if (!provider.live) throw new Error('当前没有可用的模型（DSH 未连接）')
+      let done = 0
+      for (const batch of chunkModules(targets)) {
+        if (funcCancelRef.current) break
+        const items = batch.map(mod => {
+          const src = files[mod.file] ?? ''
+          const insight = moduleInsights.get(funcKey(mod.file, mod.moduleName))
+          return {
+            mod,
+            source: src,
+            roughSummary: insight?.description.summary,
+            logicHints: insight?.description.points.slice(0, 6),
+          }
+        })
+        const prompt = buildAnalysisPrompt(items)
+        let text = ''
+        for await (const chunk of provider.stream({ history: [], message: prompt.text })) {
+          if (chunk.type === 'delta') text += chunk.text
+          else if (chunk.type === 'error') throw new Error(chunk.message)
+        }
+        const parsed = parseAnalysisResponse(text, prompt.moduleNames)
+        const at = Date.now()
+        setModuleFuncs(prev => {
+          const next = { ...prev }
+          for (const it of items) {
+            const desc = parsed[it.mod.moduleName]
+            if (!desc) continue
+            next[funcKey(it.mod.file, it.mod.moduleName)] = {
+              text: desc, at, model: provider.label, digest: moduleDigest(it.source, it.mod),
+            }
+          }
+          return next
+        })
+        done += batch.length
+        setFuncProgress({ done, total: targets.length, running: true })
+      }
+      setFuncProgress(prev => prev ? { ...prev, running: false } : null)
+    } catch (e) {
+      setFuncProgress(prev => ({
+        done: prev?.done ?? 0, total: prev?.total ?? targets.length, running: false,
+        error: e instanceof Error ? e.message : String(e),
+      }))
+    }
+  }, [files, funcProgress?.running, moduleInsights])
+
   const onToggleExpand = useCallback((pathId: string) => {
     setExpanded(prev => {
       const next = new Set(prev)
@@ -414,6 +506,22 @@ export default function App() {
 
   const onJumpToSource = useCallback((node: InstanceNode) => {
     setReveal({ file: node.file, line: node.lineRange[0], nonce: Date.now() })
+  }, [])
+
+  /**
+   * 编辑器内"跳转到定义"（2026-10-01，R30）：例化模块名 / `include 文件名 / 信号名。
+   * 解析在 `core/definition.ts`（纯逻辑，可冒烟），这里只提供工程数据。
+   */
+  const resolveDefinition = useCallback(
+    (q: { file: string; line: number; token: string }): DefinitionTarget[] =>
+      resolveDefinitionAt({ project, files, ...q }),
+    [project, files],
+  )
+
+  /** 跳到某个文件的某一行（与框图跳转共用 reveal 通路：切文件 + 居中显示 + 落光标） */
+  const onReveal = useCallback((file: string, line: number) => {
+    setReveal({ file, line, nonce: Date.now() })
+    openFileRef.current?.(file)
   }, [])
 
   const onFindMe = useCallback(() => {
@@ -439,11 +547,9 @@ export default function App() {
 
   // 文件树：点击文件 → 打开到编辑器；未加载的文件按需读入
   // 2026-10-01：所有"打开某个文件"的入口都走 openFile —— 它同时负责开页签、记最近、按需读内容
-  const openFile = useCallback((path: string) => {
+  /** 切到某个文件（读入内容，记 activeFile）；**不动历史** */
+  const activateFile = useCallback((path: string) => {
     if (!path) return
-    clockRef.current.activity()
-    setOpenTabs(prev => prev.includes(path) ? prev : [...prev, path])
-    setRecentFiles(prev => [path, ...prev.filter(x => x !== path)].slice(0, 15))
     setActiveFile(path)
     // 按需读入（真实工程在载入时已全量读过；这里兜住"树里点开尚未加载的文件"）
     setFiles(prev => {
@@ -455,16 +561,42 @@ export default function App() {
     })
   }, [ws])
 
-  /** 关闭页签：只从页签列表移除（内容与"未保存"标记都保留，重新打开可继续保存） */
-  const closeTab = useCallback((f: string) => {
-    const tabs = openTabsRef.current
-    const i = tabs.indexOf(f)
-    if (i < 0) return
-    const next = tabs.filter(x => x !== f)
-    setOpenTabs(next)
-    // 关掉的是当前页签 → 激活右邻居，没有就左邻居
-    if (activeFileRef.current === f) setActiveFile(next[Math.min(i, next.length - 1)] ?? '')
+  /** 记一次浏览历史（同一文件不重复入历史；上限 50 条） */
+  const pushNav = useCallback((path: string) => {
+    setNav(prev => {
+      if (prev.list[prev.idx] === path) return prev
+      const list = [...prev.list.slice(0, prev.idx + 1), path]
+      const capped = list.length > 50 ? list.slice(list.length - 50) : list
+      return { list: capped, idx: capped.length - 1 }
+    })
   }, [])
+
+  /** 上一个 / 下一个浏览过的文件（历史里前后移动，本身不入历史） */
+  const goPrevFile = useCallback(() => {
+    const { list, idx } = navRef.current
+    if (idx <= 0) return
+    setNav({ list, idx: idx - 1 })
+    clockRef.current.activity()
+    activateFile(list[idx - 1])
+  }, [activateFile])
+
+  const goNextFile = useCallback(() => {
+    const { list, idx } = navRef.current
+    if (idx < 0 || idx >= list.length - 1) return
+    setNav({ list, idx: idx + 1 })
+    clockRef.current.activity()
+    activateFile(list[idx + 1])
+  }, [activateFile])
+
+  /** 显式打开文件（文件树 / 检索 / 跳转 / AI）：入历史 + 更新最近列表 + 切过去 */
+  const openFile = useCallback((path: string) => {
+    if (!path) return
+    clockRef.current.activity()
+    pushNav(path)
+    setRecentFiles(prev => [path, ...prev.filter(x => x !== path)].slice(0, 15))
+    activateFile(path)
+  }, [activateFile, pushNav])
+  openFileRef.current = openFile
 
   // Vibe Coding：AI 代码块写回当前编辑器文件（替换 / 追加）
   // AI 代码块按钮：不直接落盘，而是产生待审修改，代码区立即显示红绿 diff
@@ -636,7 +768,11 @@ export default function App() {
                 // 正是"全部关掉后想找回刚看过的代码"时最顺手的入口，不能跟着一起消失。
                 <EditorPanel
                   key={editorKey}
-                  files={openTabs}
+                  onPrevFile={goPrevFile}
+                  onNextFile={goNextFile}
+                  canPrev={nav.idx > 0}
+                  canNext={nav.idx >= 0 && nav.idx < nav.list.length - 1}
+                  navPos={{ index: nav.idx + 1, total: nav.list.length }}
                   activeFile={activeFile}
                   content={activeFile ? (files[activeFile] ?? '') : ''}
                   onSelectFile={openFile}
@@ -647,9 +783,12 @@ export default function App() {
                   writable={ws.writable}
                   onSave={saveActive}
                   saveStatus={saveStatus}
-                  onCloseFile={closeTab}
                   recentFiles={recentFiles}
-                  hiddenDirty={[...dirtyFiles].filter(f => !openTabs.includes(f)).length}
+                  hiddenDirty={[...dirtyFiles].filter(f => f !== activeFile).length}
+                  resolveDefinition={resolveDefinition}
+                  onReveal={onReveal}
+                  projectForLinks={project}
+                  filesForLinks={files}
                 />
               )}
           </div>
@@ -705,12 +844,38 @@ export default function App() {
                       onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
+              <button className="mini-btn" data-testid="analyze-all"
+                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
+                      disabled={!project || funcProgress?.running}
+                      title={funcProgress?.error
+                        ? `上次分析失败：${funcProgress.error}`
+                        : '用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」'}>
+                {funcProgress?.running
+                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
+                  : '🧠 全局功能分析'}
+              </button>
+              {funcProgress?.running && (
+                <button className="mini-btn" data-testid="analyze-stop"
+                        onClick={() => { funcCancelRef.current = true }}>停止</button>
+              )}
             </div>
           )}
           {!speclensOn && (
             <div className="right-tabs">
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
+              <button className="mini-btn" data-testid="analyze-all"
+                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
+                      disabled={!project || funcProgress?.running}
+                      title="用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」">
+                {funcProgress?.running
+                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
+                  : '🧠 全局功能分析'}
+              </button>
+              {funcProgress?.running && (
+                <button className="mini-btn" data-testid="analyze-stop"
+                        onClick={() => { funcCancelRef.current = true }}>停止</button>
+              )}
             </div>
           )}
           {rightTab === 'diagram' && project && (
@@ -772,6 +937,11 @@ export default function App() {
                 }}
                 onClose={() => setDetailTarget(null)}
                 onViewInOverview={onViewInOverview}
+                funcEntry={moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)]}
+                funcStale={isStale(moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)],
+                  moduleDigest(insight.src, insight.mod))}
+                funcRunning={!!funcProgress?.running}
+                onAnalyzeModule={() => void analyzeModules([insight.mod])}
               />
             )
           })()}

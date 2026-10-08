@@ -2,7 +2,7 @@
 // 修 14：同层超阈值分组；修 15：跟随模式语义 + 同文件高亮；修 17：找到我合并语义
 // 修 9：时钟域三级着色；v1.0 §5.2：时钟/复位树边随展开显示
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import * as d3 from 'd3'
 import type { GenerateFrame, InstanceNode } from '../../core/types'
@@ -11,6 +11,8 @@ import type { DomainInfo } from '../../core/clock'
 import { classifySignal } from '../../core/clock'
 import type { CockpitConfig } from '../../core/config'
 import { analyzeModuleConnections, layoutFlowGraph, type LogicKind } from '../../core/signalFlow'
+import { flowModuleLabel, listFlowModules } from '../../core/flowModules'
+import { classifySignalRole, splitSignalsByRole } from '../../core/mainline'
 import { pruneChain, scopesWithInternal, traceSignalChain, type ChainRole } from '../../core/signalChain'
 import { buildSignalIndex } from '../../core/signalIndex'
 import type { LogicGroup, LogicItem, ModuleLogicAnalysis } from '../../core/logicAnalyzer'
@@ -22,6 +24,8 @@ export interface ModuleRef { moduleName: string; file: string; pathId?: string }
 
 export interface ModuleInsight {
   analysis: ModuleLogicAnalysis
+  /** 信号索引（App 侧已算好）。信号流向的模块清单要用它统计"主线信号"条数 */
+  signalIndex?: { signals: readonly { name: string }[] }
 }
 
 interface DNode {
@@ -247,7 +251,16 @@ export default function DiagramPanel(p: Props) {
   useEffect(() => { setActiveDomain(null) }, [p.view, p.project])
 
   // 信号流向视图：用户手动选择的模块（null = 跟随光标所在模块）
-  const [flowPick, setFlowPick] = useState<string | null>(null)
+  /**
+   * 信号流向的**模块来源**（2026-10-01，R26）：不再有"选模块"下拉，
+   * 默认**跟随左侧的当前模块**（左侧文件树点开哪个文件 / 光标落在哪个 module，
+   * 右侧就切到那个 module）；点「📌 固定信号」把右侧整个冻结（module + 信号都不再跟随），
+   * 再点一次解除。
+   */
+  // 只冻结**模块**：信号本来就不会因为左侧操作被重置，固定期间用户仍可自由点别的信号
+  const [flowPinKey, setFlowPinKey] = useState<string | null>(null)
+  /** 记住最后一次"跟随到的模块"：光标离开代码区时不至于整块图消失 */
+  const [flowFollowKey, setFlowFollowKey] = useState<string | null>(null)
   // 选中的信号（点选后追踪全链路；null = 显示该模块的数据流总览）
   const [flowSignal, setFlowSignal] = useState<string | null>(null)
   // 已展开内部逻辑的模块作用域（点节点右上角 + 展开）
@@ -723,14 +736,13 @@ export default function DiagramPanel(p: Props) {
 
   /** 可选的模块列表（含实例间数据连接的模块），按连接数排序 */
   const flowModuleList = useMemo(() => {
-    const list: { key: string; moduleName: string; file: string; edges: number }[] = []
-    for (const mod of p.project.allModules) {
-      const n = analyzeModuleConnections(mod, m => p.project.moduleIndex.get(m)?.[0])
-        .filter(e => e.kind === 'data').length
-      if (n > 0) list.push({ key: `${mod.file}::${mod.moduleName}`, moduleName: mod.moduleName, file: mod.file, edges: n })
-    }
-    return list.sort((a, b) => b.edges - a.edges)
-  }, [p.project])
+    // 列出**全部**模块（2026-10-01，R25）：旧口径只列"实例间有 data 连线的模块"，
+    // 真实工程 66 个里只列出 14 个，叶子模块（ep_msg_demux / ep_act_ingress，0 个子实例）永远选不到。
+    return listFlowModules(
+      p.project,
+      mod => p.logicByModule.get(`${mod.file}::${mod.moduleName}`)?.signalIndex?.signals ?? [],
+    )
+  }, [p.project, p.logicByModule])
 
   const currentModKey = useMemo(() => {
     if (!p.current) return null
@@ -738,8 +750,19 @@ export default function DiagramPanel(p: Props) {
     return flowModuleList.some(m => m.key === k) ? k : null
   }, [p.current, flowModuleList])
 
-  // 规矩 1：选择模块之前什么都不显示（不自动跟随、不预选）
-  const flowKey = flowPick
+  // 规矩 1（2026-10-01 修订）：**固定时**用固定住的模块；否则跟随左侧当前模块。
+  // 还没有跟随目标（没打开文件 / 工程为空）时什么都不显示，并给出提示。
+  const flowKey = flowPinKey ?? currentModKey ?? flowFollowKey
+
+  // 跟随目标变化时记下来（固定期间不记，避免解冻后跳到别处）
+  useEffect(() => {
+    if (!flowPinKey && currentModKey) setFlowFollowKey(currentModKey)
+  }, [flowPinKey, currentModKey])
+
+  /** 固定 / 解除：固定住当前模块（左侧怎么点都不再改变右侧） */
+  const togglePin = useCallback(() => {
+    setFlowPinKey(prev => (prev ? null : flowKey))
+  }, [flowKey])
 
   // 切换模块时清空已选信号（避免信号名对不上）
   useEffect(() => { setFlowSignal(null) }, [flowKey])
@@ -748,6 +771,14 @@ export default function DiagramPanel(p: Props) {
     setExpandedScopes(new Set())
     setRevealedScopes(new Set())
   }, [flowSignal])
+
+  /** 跟随/固定目标在模块清单里的统计项（文案用；找不到时兜底成只报模块名） */
+  const flowModEntry = useMemo(() => {
+    const hit = flowModuleList.find(m => m.key === flowKey)
+    if (hit) return hit
+    const name = flowKey ? flowKey.split('::')[1] : ''
+    return { key: flowKey ?? '', moduleName: name, file: '', dataEdges: 0, signals: 0, mainlineSignals: 0 }
+  }, [flowModuleList, flowKey])
 
   /** 选中模块的定义与源码 */
   const flowMod = useMemo(
@@ -873,15 +904,26 @@ export default function DiagramPanel(p: Props) {
       const members = traced.nodes.filter(n => n.pathId === pid)
       const internals = members.filter(n => n.role === 'internal' && n.id !== traced.rootId)
       const isOrigin = pid === flowScopePathId
-      // 起点模块自动展开（规矩 2：显示该信号在本模块内的走向）；其它模块靠 + 手动展开
-      const expanded = isOrigin ? internals.length > 0 : expandedScopes.has(pid) && internals.length > 0
+      /**
+       * 起点模块**总是**展开（规矩 2：显示该信号在本模块内的走向）。
+       * 即使该信号在本模块内没有内部跳（例如 `assign o = i;` 这类直连），
+       * 框里也至少要有**被点选的信号本身**一行 —— 用户口径："点击信号后显示该信号，
+       * 该信号位于这个 module 框内"（R27）。其它模块靠 + 手动展开。
+       */
+      const expanded = isOrigin ? true : (expandedScopes.has(pid) && internals.length > 0)
       let stages: { name: string; kind?: LogicKind; stmt?: string }[] = []
       if (expanded) {
         const internalIds = new Set(internals.map(n => n.id))
         const ordered: typeof internals = []
         const seenI = new Set<string>()
+        // 起点 = **被点选的信号本身**（用户口径："点击信号后，显示该信号，该信号位于这个 module 框内"），
+        // 然后按数据流方向排出它在本模块内经过的逻辑
+        const rootNode = traced.nodes.find(n => n.id === traced.rootId)
+        const rootSucc = (succ.get(traced.rootId) ?? []).filter(id => internalIds.has(id))
         const entry = traced.edges.find(e => e.crossScope && internalIds.has(e.to))?.to
-        const queue = entry ? [internals.find(n => n.id === entry)!] : [internals[0]]
+        const queue = rootSucc.length > 0
+          ? rootSucc.map(id => internals.find(n => n.id === id)!).filter(Boolean)
+          : (entry ? [internals.find(n => n.id === entry)!] : [internals[0]])
         while (queue.length > 0) {
           const cur = queue.shift()!
           if (!cur || seenI.has(cur.id)) continue
@@ -893,7 +935,10 @@ export default function DiagramPanel(p: Props) {
           }
         }
         for (const n of internals) if (!seenI.has(n.id)) ordered.push(n)
-        stages = ordered.map(n => ({ name: n.signal, kind: logic.get(n.id) }))
+        stages = [
+          ...(rootNode ? [{ name: rootNode.signal, kind: logic.get(rootNode.id) }] : []),
+          ...ordered.map(n => ({ name: n.signal, kind: logic.get(n.id) })),
+        ]
       }
       // 该模块左右还有没有“没引出来”的邻居 → 决定是否显示 ← / →
       const a = adj.get(pid)!
@@ -1020,16 +1065,21 @@ export default function DiagramPanel(p: Props) {
       </div>
       {p.view === 'flow' && (
         <div className="diagram-note flow-toolbar">
-          <span>模块：</span>
-          <select value={flowKey ?? ''} onChange={e => setFlowPick(e.target.value || null)}>
-            <option value="">— 请选择模块 —</option>
-            {flowModuleList.length === 0 && <option value="" disabled>（无带数据连接的模块）</option>}
-            {flowModuleList.map(m => (
-              <option key={m.key} value={m.key}>
-                {m.moduleName}（{m.edges} 条连接）
-              </option>
-            ))}
-          </select>
+          <span className={flowPinKey ? 'flow-mod pinned' : 'flow-mod'} data-testid="flow-module">
+            {flowMod
+              ? (flowPinKey ? `📌 ${flowModuleLabel(flowModEntry)}` : `跟随左侧：${flowModuleLabel(flowModEntry)}`)
+              : '未定位模块'}
+          </span>
+          <button type="button"
+                  className={flowPinKey ? 'tab fit-tab active' : 'tab fit-tab'}
+                  data-testid="pin-flow"
+                  disabled={!flowKey}
+                  title={flowPinKey
+                    ? '解除固定：右侧重新跟随左侧的当前模块'
+                    : '固定当前模块：左侧怎么点、光标怎么移，右侧都不再变（信号仍可自由切换）'}
+                  onClick={togglePin}>
+            {flowPinKey ? '📌 已固定（点击解除）' : '📌 固定信号'}
+          </button>
           {flowView && (
             <span className="flow-stat">
               {flowView.rnodes.length} 节点 · {flowView.redges.length} 连线 · 分层 {flowView.lay.maxLayer + 1} 列
@@ -1042,13 +1092,6 @@ export default function DiagramPanel(p: Props) {
             <button type="button" className="legend-clear"
                     title="折叠所有已展开的模块内部逻辑"
                     onClick={() => setExpandedScopes(new Set())}>全部折叠</button>
-          )}
-          {flowPick === null && currentModKey && (
-            <button type="button" className="legend-clear"
-                    title={`用光标所在模块：${currentModKey.split('::')[1]}`}
-                    onClick={() => setFlowPick(currentModKey)}>
-              用光标模块
-            </button>
           )}
           <span className="flow-hint">箭头一律自左向右；回流会复制模块副本</span>
         </div>
@@ -1088,19 +1131,43 @@ export default function DiagramPanel(p: Props) {
             <input className="signal-filter-input" placeholder="筛选信号…"
                    value={sigFilter} onChange={e => setSigFilter(e.target.value)} />
             <div className="flow-sig-list">
-              {(flowSignal
-                ? flowSignals.filter(s => s.name === flowSignal)
-                : flowSignalsShown).length === 0
-                ? <p className="detail-muted">无匹配信号</p>
-                : (flowSignal ? flowSignals.filter(s => s.name === flowSignal) : flowSignalsShown).map(s => (
-                    <button key={s.name}
-                            className={flowSignal === s.name ? 'signal-chip active' : 'signal-chip'}
-                            title={`${s.decl}${s.typeText ? ` · ${s.typeText}` : ''}`}
-                            onClick={() => setFlowSignal(flowSignal === s.name ? null : s.name)}>
-                      <span className={`signal-origin-dot ${s.origin}`} />
-                      {s.name}
-                    </button>
-                  ))}
+              {/* 主线信号（名字带 data/din/dout/…）排在最前并分组标注，其余按原顺序跟在后面（R25） */}
+              {(() => {
+                const chip = (s: typeof flowSignals[number]) => (
+                  <button key={s.name}
+                          data-testid={`signal-chip-${s.name}`}
+                          data-role={classifySignalRole(s.name)}
+                          className={`signal-chip${flowSignal === s.name ? ' active' : ''}`
+                            + `${classifySignalRole(s.name) === 'data' ? ' mainline' : ''}`}
+                          title={`${s.decl}${s.typeText ? ` · ${s.typeText}` : ''}`}
+                          onClick={() => setFlowSignal(flowSignal === s.name ? null : s.name)}>
+                    <span className={`signal-origin-dot ${s.origin}`} />
+                    {s.name}
+                  </button>
+                )
+                if (flowSignal) {
+                  const one = flowSignals.filter(s => s.name === flowSignal)
+                  return one.map(chip)
+                }
+                if (flowSignalsShown.length === 0) return <p className="detail-muted">无匹配信号</p>
+                const { mainline, others } = splitSignalsByRole(flowSignalsShown)
+                return (
+                  <>
+                    {mainline.length > 0 && (
+                      <div className="flow-sig-group" data-testid="sig-group-mainline">
+                        数据主线（{mainline.length}）
+                      </div>
+                    )}
+                    {mainline.map(chip)}
+                    {others.length > 0 && (
+                      <div className="flow-sig-group" data-testid="sig-group-others">
+                        其它信号（{others.length}）
+                      </div>
+                    )}
+                    {others.map(chip)}
+                  </>
+                )
+              })()}
             </div>
             {flowSignal && (
               <button type="button" className="flow-clear-btn" onClick={() => setFlowSignal(null)}>
@@ -1223,18 +1290,25 @@ export default function DiagramPanel(p: Props) {
                   )
 
                   // 展开后的模块：一个“长大”的容器，内部逻辑画在框里
-                  if (isBox) {
+                  // ⚠ 起点模块的 tone 是 'root'，但它的 stages 同样要画 ——
+                  // 否则"点信号后只看到一个空的大框"（R27：框高按 stages 算出来了，内容却没渲染）。
+                  const stageCount = (info?.stages ?? []).length
+                  if (isBox || stageCount > 0) {
                     const stages = info?.stages ?? []
+                    const boxFill = isRoot ? '#e8f0ff' : '#fffaf0'
+                    const boxStroke = isRoot ? '#e6a23c' : '#c9a24a'
+                    const labelFill = isRoot ? '#2c3444' : '#8a6520'
+                    const subFill = isRoot ? '#6a7280' : '#a98846'
                     return (
                       <g key={n.key} transform={`translate(${pos.x},${pos.y})`}
-                         className="node flow-node flow-box-node">
+                         className={`node flow-node flow-box-node${isRoot ? ' root' : ''}`}>
                         <title>{`${info?.label ?? ''} (${info?.sublabel ?? ''}) 内部逻辑 ${stages.length} 级`}</title>
-                        <rect width={NW} height={H} rx={10} fill="#fffaf0" stroke="#c9a24a"
-                              strokeWidth={1.6} strokeDasharray="7 4" />
-                        <text x={9} y={16} fontSize={11} fontWeight={700} fill="#8a6520" pointerEvents="none">
-                          ▣ {clip(info?.label ?? '', 17)}
+                        <rect width={NW} height={H} rx={10} fill={boxFill} stroke={boxStroke}
+                              strokeWidth={isRoot ? 2.2 : 1.6} strokeDasharray={isRoot ? undefined : '7 4'} />
+                        <text x={9} y={16} fontSize={11} fontWeight={700} fill={labelFill} pointerEvents="none">
+                          {isRoot ? '' : '▣ '}{clip(info?.label ?? '', 17)}
                         </text>
-                        <text x={9} y={28} fontSize={9} fill="#a98846" pointerEvents="none">
+                        <text x={9} y={28} fontSize={9} fill={subFill} pointerEvents="none">
                           {clip(info?.sublabel ?? '', 24)} · 逻辑 {stages.length} 级
                         </text>
                         {stages.map((st, i) => (
@@ -1304,9 +1378,14 @@ export default function DiagramPanel(p: Props) {
           })()}
 
           {p.view === 'flow' && !flowKey && (
-            <text x={40} y={60} fill="#8a8a96" fontSize={13}>
-              请先在左上方选择模块；选完模块后再点选信号查看走向
-            </text>
+            <g>
+              <text x={40} y={54} fill="#8a8a96" fontSize={13}>
+                在左侧文件树点开某个模块所在的文件（或把光标放进模块里），右侧会自动跟随
+              </text>
+              <text x={40} y={78} fill="#8a8a96" fontSize={13}>
+                选中后左侧会列出该模块的信号：主线（带 data）在最前；再点「📌 固定信号」可冻结当前视图
+              </text>
+            </g>
           )}
 
           {p.view !== 'flow' && layout.links.map((l, i) => {

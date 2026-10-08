@@ -38,6 +38,14 @@ interface Props {
   lookupModule: (moduleName: string) => ModuleInfo | undefined
   /** 当前工程是否可写回（示例工程只读 → 弹窗内不可编辑） */
   editable: boolean
+  /** AI 生成的模块功能描述（没有 = 还没分析过；过时 = 源码变了） */
+  funcEntry?: { text: string; at: number; model?: string; digest: string }
+  /** 该条分析是否过时（模块源码已变） */
+  funcStale?: boolean
+  /** 是否有分析正在进行（按钮禁用） */
+  funcRunning?: boolean
+  /** 只分析**当前模块**（详情页里的按钮） */
+  onAnalyzeModule?: () => void
   /** 保存整份文件新内容（由 App 写回磁盘/状态） */
   onSaveSource: (newSource: string) => Promise<void>
   onClose: () => void
@@ -392,11 +400,54 @@ export default function ModuleDetailPanel(p: Props) {
 
       <div className="detail-body">
         <section className="detail-section">
-          <h4>功能描述 <span className="rough-mark">粗略</span></h4>
-          <p className="detail-summary">{p.description.summary}</p>
-          <ul className="detail-points">
-            {p.description.points.map((pt, i) => <li key={i}>{pt}</li>)}
-          </ul>
+          <h4>
+            功能描述
+            {p.funcEntry
+              ? (
+                <>
+                  <span className="ai-mark" title={p.funcEntry.model ? `由 ${p.funcEntry.model} 分析` : '由当前模型分析'}>
+                    AI 分析
+                  </span>
+                  {p.funcStale && <span className="stale-mark" title="模块源码在分析之后改过，建议重新分析">已过时</span>}
+                </>
+              )
+              : <span className="rough-mark">粗略</span>}
+            <span className="spacer" />
+            <button className="mini-btn" data-testid="analyze-module"
+                    onClick={p.onAnalyzeModule}
+                    disabled={!p.onAnalyzeModule || p.funcRunning}
+                    title="用当前模型分析**这个模块**的功能（结果写进这里）">
+              {p.funcRunning ? '分析中…' : p.funcEntry ? '重新分析' : '🧠 功能分析'}
+            </button>
+          </h4>
+          {p.funcEntry
+            ? (
+              <>
+                <p className="detail-summary" data-testid="func-ai">{p.funcEntry.text}</p>
+                <div className="detail-func-meta">
+                  {p.funcEntry.at ? `分析于 ${new Date(p.funcEntry.at).toLocaleString()}` : ''}
+                  {p.funcEntry.model ? ` · ${p.funcEntry.model}` : ''}
+                </div>
+                <details className="detail-func-rough">
+                  <summary>结构概览（基于端口/例化，自动生成）</summary>
+                  <p className="detail-summary">{p.description.summary}</p>
+                  <ul className="detail-points">
+                    {p.description.points.map((pt, i) => <li key={i}>{pt}</li>)}
+                  </ul>
+                </details>
+              </>
+            )
+            : (
+              <>
+                <p className="detail-summary" data-testid="func-rough">{p.description.summary}</p>
+                <ul className="detail-points">
+                  {p.description.points.map((pt, i) => <li key={i}>{pt}</li>)}
+                </ul>
+                <div className="detail-func-hint">
+                  以上是**基于结构**的粗略描述。点右上「🧠 功能分析」让当前模型读代码后给出真正的功能描述。
+                </div>
+              </>
+            )}
         </section>
 
         <section className="detail-section">

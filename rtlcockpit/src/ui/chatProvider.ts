@@ -103,6 +103,8 @@ function createVibeApiProvider(health: VibeHealth): ChatProvider {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(buildStreamBody(req)),
+          // 「停止」按钮：中止本轮（含 agent 循环里正在飞的那一次请求）
+          signal: req.signal,
         })
         if (!res.ok) {
           // 老宿主没有该端点时回落旧的非流式接口，避免前后端版本错配直接失效
