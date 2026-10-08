@@ -11,8 +11,9 @@ import type { DomainInfo } from '../../core/clock'
 import { classifySignal } from '../../core/clock'
 import type { CockpitConfig } from '../../core/config'
 import {
-  analyzeModuleConnections, layoutFlowGraph, visibleConnectionEdges, type LogicKind,
+  analyzeModuleConnections, layoutFlowGraph, visibleConnectionEdges, type ConnectionEdge, type LogicKind,
 } from '../../core/signalFlow'
+import { classifySignalRole, orderInstancesByMainline, splitEdgesByRole } from '../../core/mainline'
 import { pruneChain, scopesWithInternal, traceSignalChain, type ChainRole } from '../../core/signalChain'
 import { buildSignalIndex } from '../../core/signalIndex'
 import type { LogicGroup, LogicItem, ModuleLogicAnalysis } from '../../core/logicAnalyzer'
@@ -391,7 +392,128 @@ export default function DiagramPanel(p: Props) {
   }, [p.project, p.expanded, p.cfg.groupSize, p.logicByModule, p.view, p.domains])
 
   // D3 布局
-  const layout = useMemo(() => {
+  /**
+   * 每个模块的实例间连线缓存（结构视图布局与连线渲染都要用；避免重复分析）。
+   */
+  const edgesByModule = useMemo(() => {
+    const m = new Map<string, ConnectionEdge[]>()
+    if (!p.project) return m
+    for (const mod of p.project.allModules) {
+      m.set(mod.moduleName, analyzeModuleConnections(mod, n => p.project.moduleIndex.get(n)?.[0]))
+    }
+    return m
+  }, [p.project])
+
+  /**
+   * 结构视图布局：**以数据流为主线**（2026-10-01，R24）。
+   *
+   * 与 d3.tree 的区别：同一父模块下的子实例不再都落在"同一列"，
+   * 而是按**主线层级**分列 —— 主线（名字带 data/din/dout/payload/wdata/rdata）从左到右排开，
+   * 其余（配置/握手/时钟复位）统一放到主线右侧的那一列。
+   * 每个子树在自己的垂直带里递归布局；父节点垂直居中于其子节点。
+   */
+  const structureLayout = useMemo(() => {
+    if (p.view !== 'structure') return null
+    type LNode = { data: { dn: DNode }; x: number; y: number }
+    const nodes: LNode[] = []
+    const links: { source: LNode; target: LNode }[] = []
+    const GAP_Y = 20
+    /**
+     * ⚠ 坐标系：渲染器用 `translate(d.y - W/2, d.x - H/2)` ——
+     * **d.y 是 SVG 的 x（列/深度）**，**d.x 是 SVG 的 y（行/广度）**。写反过一次，实测才发现。
+     */
+    const place = (dn: DNode, col: number, row: number): LNode => {
+      const n = { data: { dn }, x: row, y: col * X_GAP }
+      nodes.push(n)
+      return n
+    }
+    /** 每一列自己的"下一个空行"，避免同列节点重叠 */
+    const nextFree = new Map<number, number>()
+    const takeRow = (col: number, desired: number): number => {
+      const r = Math.max(desired, nextFree.get(col) ?? desired)
+      nextFree.set(col, r + Y_GAP)
+      return r
+    }
+    /** 收集该子树里可见的实例名（穿 generate / 同层分组包装） */
+    const instNamesUnder = (dn: DNode, acc: string[] = []): string[] => {
+      if (dn.node) acc.push(dn.node.instanceName)
+      for (const c of dn.children) instNamesUnder(c, acc)
+      return acc
+    }
+
+    /**
+     * 递归布局。返回该子树占据的最下行（用于把"其余实例"放到主线下方）。
+     *
+     * 布局规则（用户口径）：
+     *   · **主线**（名字带 data/din/dout/payload/wdata/rdata）按数据流层级**同排向右**递进 ——
+     *     `ep_msg_demux --act_data--> ep_act_ingress --x_wr_data--> tc_quad …` 就是一条横线；
+     *   · **其余**（配置/握手/时钟复位）排在主线下方、父节点右侧那一列；
+     *   · 每一列有自己的行游标，保证同列不重叠。
+     */
+    const layoutOne = (dn: DNode, col: number, desiredRow: number): { node: LNode; bottom: number } => {
+      const row = takeRow(col, desiredRow)
+      const me = place(dn, col, row)
+      let bottom = row
+      const kids = dn.children
+      if (kids.length === 0) return { node: me, bottom }
+      /**
+       * 包装节点（generate 组框 / 同层分组）**不额外占一列**：
+       * 它只是把下面几个实例框起来，如果也加一列，`i_tc_quad` 这种"被 generate 包着的主线实例"
+       * 就会被推到下游实例右边（实测：tc_quad 跑到 up_result 右侧，方向反了）。
+       * 所以包装节点的子节点列偏移乘 0 —— 直接落在包装节点自己那一列。
+       */
+      const childBase = (dn.genGroup || dn.groupMembers) ? 0 : 1
+
+      // 计算子节点的列偏移：主线取层级，其余取 0（紧跟父节点右侧那一列）
+      const offsets = new Map<DNode, number>()
+      let hasMainline = false
+      if (dn.node && kids.length > 0) {
+        const edges = edgesByModule.get(dn.node.moduleName) ?? []
+        const allNames: string[] = []
+        for (const k of kids) instNamesUnder(k, allNames)
+        const ord = orderInstancesByMainline(allNames, edges)
+        for (const k of kids) {
+          const names = instNamesUnder(k)
+          let off = 0
+          for (const n of names) if (ord.level.has(n)) off = Math.max(off, ord.level.get(n)! + 1)
+          // off = 0 表示"不在主线上"或"主线第 0 级"；用 level.has 区分
+          const onMain = names.some(n => ord.level.has(n))
+          if (onMain) hasMainline = true
+          offsets.set(k, onMain ? off : 0)
+        }
+      }
+      const onMainline = (k: DNode): boolean => (offsets.get(k) ?? 0) > 0
+      const mainKids = kids.filter(onMainline)
+        .sort((a, b) => (offsets.get(a) ?? 0) - (offsets.get(b) ?? 0) || kids.indexOf(a) - kids.indexOf(b))
+      const restKids = kids.filter(k => !onMainline(k))
+
+      // ① 主线：与父节点**同一排**，按层级向右递进
+      for (const k of mainKids) {
+        const r = layoutOne(k, col + (offsets.get(k) ?? 1) * childBase, row)
+        links.push({ source: me, target: r.node })
+        bottom = Math.max(bottom, r.bottom)
+      }
+      // ② 其余：父节点右侧那一列，从主线下方开始往下堆
+      let restCursor = Math.max(row + Y_GAP, bottom + GAP_Y)
+      for (const k of restKids) {
+        const r = layoutOne(k, col + 1 * childBase, restCursor)
+        links.push({ source: me, target: r.node })
+        bottom = Math.max(bottom, r.bottom)
+        restCursor = r.bottom + GAP_Y
+      }
+      void hasMainline
+      return { node: me, bottom }
+    }
+
+    let cursor = 0
+    for (const dn of displayForest) {
+      const r = layoutOne(dn, 0, cursor)
+      cursor = r.bottom + Y_GAP * 2
+    }
+    return { nodes, links }
+  }, [p.view, displayForest, edgesByModule])
+
+  const treeLayout = useMemo(() => {
     interface H { id: string; dn: DNode; children?: H[] }
     const toH = (dn: DNode): H => ({ id: dn.id, dn, children: dn.children.map(toH) })
     const virtualRoot: H = { id: '__root__', dn: { id: '__root__', label: '', sublabel: '', children: [], hasRealChildren: false }, children: displayForest.map(toH) }
@@ -402,6 +524,10 @@ export default function DiagramPanel(p: Props) {
     const links = root.links().filter(l => l.source.data.id !== '__root__')
     return { nodes, links }
   }, [displayForest])
+
+  /** 视图 → 布局：结构视图走"数据流分层"（R24），时钟/复位树继续用 d3.tree */
+  const layout = (p.view === 'structure' && structureLayout ? structureLayout : treeLayout) as
+    typeof treeLayout
 
   /**
    * 结构视图的**实例间连线**（R23）。
@@ -427,9 +553,17 @@ export default function DiagramPanel(p: Props) {
       if (!node || !p.expanded.has(node.pathId) || node.children.length === 0) continue
       const mod = p.project.moduleIndex.get(node.moduleName)?.[0]
       if (!mod) continue
-      // 可见子实例 = 已渲染成独立节点的那些（按 instanceName 对齐）
+      /**
+       * 可见子实例：**递归穿过 generate 组框 / 同层分组包装**收集 ——
+       * 只取直接子节点会漏掉"被 generate 包着的主线实例"（实测 tc_quad 在包装里，
+       * 于是 `x_wr_data`/`ur_ye_wdata` 两条主线边都没画出来）。
+       */
       const childDn = new Map<string, DNode>()
-      for (const c of dn.children) if (c.node) childDn.set(c.node.instanceName, c)
+      const collect = (c: DNode): void => {
+        if (c.node) childDn.set(c.node.instanceName, c)
+        for (const g of c.children) collect(g)
+      }
+      for (const c of dn.children) collect(c)
       const visible = [...childDn.keys()]
       if (visible.length < 2) continue
       const r = visibleConnectionEdges(mod, m => p.project.moduleIndex.get(m)?.[0], visible)
@@ -470,12 +604,15 @@ export default function DiagramPanel(p: Props) {
     const defaultLabel = structureConns.total <= structureConns.labelCap
     const out: {
       key: string; d: string; title: string; signal: string
-      lx: number; ly: number; showLabel: boolean; hot: boolean
+      lx: number; ly: number; showLabel: boolean; hot: boolean; main: boolean
     }[] = []
     for (const [i, e] of structureConns.edges.entries()) {
       const hot = hoverPathId !== null && (e.from === hoverPathId || e.to === hoverPathId)
+      const role = classifySignalRole(e.signal)
+      const main = role === 'data'
       // 悬停时只强调相关连线（其余淡出），并强制显示信号名 —— 这是回答"这个实例连到谁"的关键
-      if (hoverPathId !== null && !hot) continue
+      // 悬停时只留与它相关；**主线永远保留**（那是要看的主干）
+      if (hoverPathId !== null && !hot && !main) continue
       const a = npos.get(e.from)
       const b = npos.get(e.to)
       if (!a || !b) continue
@@ -486,12 +623,14 @@ export default function DiagramPanel(p: Props) {
       out.push({
         key: `conn:${e.from}->${e.to}:${e.signal}:${i}`,
         d: `M ${ax + a.w / 2} ${ay} C ${ax + a.w / 2 + bulge} ${ay}, ${bx + b.w / 2 + bulge} ${by}, ${bx + b.w / 2} ${by}`,
-        title: e.title,
+        title: `${e.title}${main ? '（数据主线）' : ''}`,
         signal: e.signal,
         lx: (ax + bx) / 2 + bulge + 4,
         ly: (ay + by) / 2 + 3,
-        showLabel: hot || defaultLabel,
+        // 主线**始终**标注信号名（数量少、且是要看的主干）；次要只在悬停或很少时标
+        showLabel: main || hot || defaultLabel,
         hot,
+        main,
       })
     }
     return out
@@ -1442,7 +1581,8 @@ export default function DiagramPanel(p: Props) {
             const edgeDim = activeDomain !== null && !edgeActive
             return (
               <g key={i} className={edgeDim ? 'link-dim' : undefined}>
-                <path d={path} fill="none" stroke={dim ? '#e4e4ea' : '#c5c5cf'} strokeWidth={1.2} />
+                <path d={path} fill="none" stroke={dim ? '#e4e4ea' : '#c5c5cf'} strokeWidth={1.2}
+                      strokeDasharray={p.view === 'structure' ? '4 4' : undefined} />
                 {domainColor && (
                   <path d={path} fill="none" stroke={domainColor}
                         strokeWidth={edgeActive ? 4 : 2.6}
@@ -1456,14 +1596,26 @@ export default function DiagramPanel(p: Props) {
 
           {/* 实例间数据连线（R23）：画在层次连线之后、节点之前，虚线琥珀色、不拦截鼠标 */}
           {structureConnPaths.map(c => (
-            <g key={c.key} className={c.hot ? 'struct-conn hot' : 'struct-conn'} pointerEvents="none">
+            <g key={c.key}
+               className={`${c.main ? 'struct-conn mainline' : 'struct-conn'}${c.hot ? ' hot' : ''}`}
+               pointerEvents="none">
               <title>{c.title}</title>
-              <path d={c.d} fill="none" stroke="#c98a2e"
-                    strokeWidth={c.hot ? 2.2 : 1.3} strokeDasharray={c.hot ? undefined : '5 3'}
-                    opacity={c.hot ? 0.95 : 0.7} />
+              {c.main
+                ? (
+                  // 数据主线：**实线 + 箭头 + 加粗**（用户要求"以数据流为主线"）
+                  <path d={c.d} fill="none" stroke="#2f7d5a" strokeWidth={c.hot ? 3 : 2.2}
+                        markerEnd="url(#flow-arrow)" opacity={0.95} />
+                )
+                : (
+                  // 配置/握手/时钟复位：淡虚线；悬停实例时才点亮
+                  <path d={c.d} fill="none" stroke="#c98a2e"
+                        strokeWidth={c.hot ? 2.2 : 1.1} strokeDasharray={c.hot ? undefined : '5 3'}
+                        opacity={c.hot ? 0.95 : 0.45} />
+                )}
               {c.showLabel && (
-                <text x={c.lx} y={c.ly} fontSize={c.hot ? 10.5 : 9}
-                      fontWeight={c.hot ? 600 : 400} fill="#8a6520" textAnchor="start">
+                <text x={c.lx} y={c.ly} fontSize={c.main || c.hot ? 10.5 : 9}
+                      fontWeight={c.main || c.hot ? 600 : 400}
+                      fill={c.main ? '#2f7d5a' : '#8a6520'} textAnchor="start">
                   {c.signal.length > 14 ? `${c.signal.slice(0, 13)}…` : c.signal}
                 </text>
               )}
