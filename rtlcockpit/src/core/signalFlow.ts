@@ -321,6 +321,39 @@ function beforeFirstTopComma(text: string): string {
 // 模块内实例之间的信号连接（“信号流向”视图用）
 // ------------------------------------------------------------------
 
+/**
+ * 结构框图（代码框架）里"看得见的实例连线"（2026-10-01，R23）。
+ *
+ * 背景：用户问"ep_msg_demux 的 o_act_data 不是连到 ep_act_ingress 么？怎么结构框图中没有显示"。
+ * 事实：`analyzeModuleConnections` 早就算出了这条边（`i_ep_msg_demux.o_act_data --act_data-->
+ * i_ep_act_ingress.i_act_data`），但它只被"信号流向"视图用（而且要"光标在模块内 + 选模块 + 点信号"
+ * 三个条件才画）。结构框图只画层次，所以看不到实例间的关系。
+ *
+ * 本函数把"当前**展开可见**的兄弟实例之间的连线"筛出来，并加两个护栏：
+ *   · 只保留 **data** 类（时钟/复位边数量大且噪声高，另有专门的时钟树/复位树视图）；
+ *   · 总量上限（默认 80 条），超出按"两端都在可见集合里"的先后顺序截断并置 `truncated`。
+ */
+export interface VisibleConnectionResult {
+  edges: ConnectionEdge[]
+  /** 因为上限被截断 */
+  truncated: boolean
+  /** 该模块内的 data 类连线总数（未截断前） */
+  total: number
+}
+
+export function visibleConnectionEdges(
+  mod: ModuleInfo,
+  lookupModule: ((moduleName: string) => ModuleInfo | undefined) | undefined,
+  visibleInstances: readonly string[],
+  maxEdges = 80,
+): VisibleConnectionResult {
+  const visible = new Set(visibleInstances)
+  const all = analyzeModuleConnections(mod, lookupModule)
+    .filter(e => e.kind === 'data' && visible.has(e.fromInstance) && visible.has(e.toInstance))
+  const edges = all.slice(0, Math.max(0, maxEdges))
+  return { edges, truncated: all.length > edges.length, total: all.length }
+}
+
 export interface ConnectionEdge {
   fromInstance: string
   fromPort: string

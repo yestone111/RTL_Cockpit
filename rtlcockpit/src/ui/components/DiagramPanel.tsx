@@ -10,7 +10,9 @@ import type { Project } from '../../core/project'
 import type { DomainInfo } from '../../core/clock'
 import { classifySignal } from '../../core/clock'
 import type { CockpitConfig } from '../../core/config'
-import { analyzeModuleConnections, layoutFlowGraph, type LogicKind } from '../../core/signalFlow'
+import {
+  analyzeModuleConnections, layoutFlowGraph, visibleConnectionEdges, type LogicKind,
+} from '../../core/signalFlow'
 import { pruneChain, scopesWithInternal, traceSignalChain, type ChainRole } from '../../core/signalChain'
 import { buildSignalIndex } from '../../core/signalIndex'
 import type { LogicGroup, LogicItem, ModuleLogicAnalysis } from '../../core/logicAnalyzer'
@@ -258,6 +260,15 @@ export default function DiagramPanel(p: Props) {
 
   // 自适应窗口：默认开启；用户手动缩放/平移后自动关闭，点“自适应”恢复
   const [autoFit, setAutoFit] = useState(true)
+  /**
+   * 结构框图里显示**实例间数据连线**（2026-10-01，R23）。
+   * 背景：用户问"o_act_data 不是连到 ep_act_ingress 么？结构框图中怎么没有" ——
+   * 结构视图只画层次，实例间关系只在"信号流向"视图里、且要三个条件才出现。这里直接画出来。
+   * 默认开；连线多时只标注数量、不逐条写信号名（避免糊成一团）。
+   */
+  const [showConns, setShowConns] = useState(true)
+  /** 悬停的节点：只强调与它相关的连线并显示信号名（避免几十条标签糊在一起） */
+  const [hoverPathId, setHoverPathId] = useState<string | null>(null)
   const autoFitRef = useRef(autoFit)
   autoFitRef.current = autoFit
 
@@ -391,6 +402,100 @@ export default function DiagramPanel(p: Props) {
     const links = root.links().filter(l => l.source.data.id !== '__root__')
     return { nodes, links }
   }, [displayForest])
+
+  /**
+   * 结构视图的**实例间连线**（R23）。
+   *
+   * 只画"两端都可见"的边：父节点已展开、且两个子实例都渲染成了独立节点
+   * （被"同层分组"折叠成 `+N 个实例` 的实例不算 —— 它们没有独立坐标）。
+   */
+  const structureConns = useMemo(() => {
+    if (p.view !== 'structure' || !showConns) return { edges: [], truncated: false, total: 0, labelCap: 0 }
+    const pos = new Map<string, { x: number; y: number; w: number; h: number }>()
+    for (const n of layout.nodes) {
+      const dn = n.data.dn
+      if (!dn.node) continue
+      // 结构视图节点中心 = (d3.y, d3.x)（布局把 x 映射到 SVG 的 y，是"自左向右"的树）
+      pos.set(dn.node.pathId, { x: n.y ?? 0, y: n.x ?? 0, w: NODE_W, h: NODE_H })
+    }
+    const out: { from: string; to: string; signal: string; title: string }[] = []
+    let total = 0
+    let truncated = false
+    for (const n of layout.nodes) {
+      const dn = n.data.dn
+      const node = dn.node
+      if (!node || !p.expanded.has(node.pathId) || node.children.length === 0) continue
+      const mod = p.project.moduleIndex.get(node.moduleName)?.[0]
+      if (!mod) continue
+      // 可见子实例 = 已渲染成独立节点的那些（按 instanceName 对齐）
+      const childDn = new Map<string, DNode>()
+      for (const c of dn.children) if (c.node) childDn.set(c.node.instanceName, c)
+      const visible = [...childDn.keys()]
+      if (visible.length < 2) continue
+      const r = visibleConnectionEdges(mod, m => p.project.moduleIndex.get(m)?.[0], visible)
+      total += r.total
+      if (r.truncated) truncated = true
+      for (const e of r.edges) {
+        const a = childDn.get(e.fromInstance)
+        const b = childDn.get(e.toInstance)
+        if (!a || !b || !pos.has(a.node!.pathId) || !pos.has(b.node!.pathId)) continue
+        out.push({
+          from: a.node!.pathId, to: b.node!.pathId, signal: e.signal,
+          title: `${e.signal}: ${e.fromInstance}.${e.fromPort} → ${e.toInstance}.${e.toPort}`,
+        })
+      }
+    }
+    // 每个模块的连线数决定"要不要写信号名"：多则只画线（避免标签糊在一起）
+    return { edges: out, truncated, total, labelCap: 12 }
+  }, [p.view, showConns, layout, p.project, p.expanded])
+
+  /** 结构视图的节点中心坐标表（连线渲染用；与 structureConns 同一口径） */
+  const npos = useMemo(() => {
+    const m = new Map<string, { x: number; y: number; w: number; h: number }>()
+    if (p.view !== 'structure') return m
+    for (const n of layout.nodes) {
+      const dn = n.data.dn
+      if (dn.node) m.set(dn.node.pathId, { x: n.y ?? 0, y: n.x ?? 0, w: NODE_W, h: NODE_H })
+    }
+    return m
+  }, [p.view, layout])
+
+  /**
+   * 结构视图连线 → 可直接渲染的数据（R23）。
+   * 坐标取自 `npos`（节点中心）；同一列的兄弟节点用"右侧绕行"的贝塞尔，避开节点框。
+   */
+  const structureConnPaths = useMemo(() => {
+    if (p.view !== 'structure' || !showConns) return []
+    const bulge = 34
+    const defaultLabel = structureConns.total <= structureConns.labelCap
+    const out: {
+      key: string; d: string; title: string; signal: string
+      lx: number; ly: number; showLabel: boolean; hot: boolean
+    }[] = []
+    for (const [i, e] of structureConns.edges.entries()) {
+      const hot = hoverPathId !== null && (e.from === hoverPathId || e.to === hoverPathId)
+      // 悬停时只强调相关连线（其余淡出），并强制显示信号名 —— 这是回答"这个实例连到谁"的关键
+      if (hoverPathId !== null && !hot) continue
+      const a = npos.get(e.from)
+      const b = npos.get(e.to)
+      if (!a || !b) continue
+      const ax = a.x + a.w / 2
+      const ay = a.y
+      const bx = b.x + b.w / 2
+      const by = b.y
+      out.push({
+        key: `conn:${e.from}->${e.to}:${e.signal}:${i}`,
+        d: `M ${ax + a.w / 2} ${ay} C ${ax + a.w / 2 + bulge} ${ay}, ${bx + b.w / 2 + bulge} ${by}, ${bx + b.w / 2} ${by}`,
+        title: e.title,
+        signal: e.signal,
+        lx: (ax + bx) / 2 + bulge + 4,
+        ly: (ay + by) / 2 + 3,
+        showLabel: hot || defaultLabel,
+        hot,
+      })
+    }
+    return out
+  }, [p.view, showConns, structureConns, npos, hoverPathId])
 
   /** 自适应：计算内容包围盒，缩放平移使全部节点居中适配 SVG 视口 */
   const fitToView = () => {
@@ -571,6 +676,8 @@ export default function DiagramPanel(p: Props) {
     return (
       <g key={dn.id} transform={`translate(${d.y - NODE_W / 2},${d.x - NODE_H / 2})`}
          className={gClass}
+         onMouseEnter={dn.node ? () => setHoverPathId(dn.node!.pathId) : undefined}
+         onMouseLeave={dn.node ? () => setHoverPathId(null) : undefined}
          style={domColor ? ({ '--dom': domColor } as CSSProperties) : undefined}>
         {/* 选中的域：边缘闪同色光环（颜色随域变化；平行四边形节点用同形状描边） */}
         {domActive && (isPara
@@ -1012,10 +1119,21 @@ export default function DiagramPanel(p: Props) {
                 onClick={onClickFit}>
           ⛶ 自适应
         </button>
+        {p.view === 'structure' && (
+          <button className={showConns ? 'tab fit-tab active' : 'tab fit-tab'}
+                  data-testid="toggle-conns"
+                  title="显示实例之间的数据连线（同一父模块内，输出→输入；时钟/复位连线请用时钟树/复位树视图）"
+                  onClick={() => setShowConns(v => !v)}>
+            ⇄ 实例连线{showConns && structureConns.total > 0 ? ` ${structureConns.edges.length}${structureConns.truncated ? '+' : ''}` : ''}
+          </button>
+        )}
         <span className="toolbar-hint">
           {p.current
             ? `当前: ${p.current.moduleName} (${p.current.file})`
             : '光标移入模块以定位'}
+          {p.view === 'structure' && showConns && structureConns.total > 0
+            ? ` · 展开的模块内共 ${structureConns.total} 条数据连线${structureConns.truncated ? '（已按上限截断显示）' : ''}`
+            : ''}
         </span>
       </div>
       {p.view === 'flow' && (
@@ -1335,6 +1453,22 @@ export default function DiagramPanel(p: Props) {
               </g>
             )
           })}
+
+          {/* 实例间数据连线（R23）：画在层次连线之后、节点之前，虚线琥珀色、不拦截鼠标 */}
+          {structureConnPaths.map(c => (
+            <g key={c.key} className={c.hot ? 'struct-conn hot' : 'struct-conn'} pointerEvents="none">
+              <title>{c.title}</title>
+              <path d={c.d} fill="none" stroke="#c98a2e"
+                    strokeWidth={c.hot ? 2.2 : 1.3} strokeDasharray={c.hot ? undefined : '5 3'}
+                    opacity={c.hot ? 0.95 : 0.7} />
+              {c.showLabel && (
+                <text x={c.lx} y={c.ly} fontSize={c.hot ? 10.5 : 9}
+                      fontWeight={c.hot ? 600 : 400} fill="#8a6520" textAnchor="start">
+                  {c.signal.length > 14 ? `${c.signal.slice(0, 13)}…` : c.signal}
+                </text>
+              )}
+            </g>
+          ))}
 
           {p.view !== 'flow' && layout.nodes.map(d => renderNode(d as never))}
           {p.view !== 'flow' && layout.nodes.length === 0 && (
