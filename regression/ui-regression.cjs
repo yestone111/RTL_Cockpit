@@ -2030,6 +2030,62 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok(`Ctrl+点击例化模块名同样跳转（→ ${after5.file}:${after5.line}）`)
         : bad(`Ctrl+点击没有跳转（${JSON.stringify(after5)}）`)
     }
+    // ⑦ 视觉线索（用户反馈"没有视觉反馈，使用者不知道能跳"）：可跳的词**常显下划线**，
+    //    不可跳的词没有；悬停时还有"跳到哪"的提示。
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    const afford = await page.evaluate(() => {
+      const norm = (t) => t.replace(/\u00a0/g, ' ')
+      const spans = Array.from(document.querySelectorAll('.monaco-editor .view-line span'))
+      const probe = (w) => {
+        const el = spans.find(sp => norm(sp.textContent).trim() === w)
+        return el
+          ? { cls: el.className, deco: getComputedStyle(el).textDecorationLine }
+          : null
+      }
+      return {
+        jumpable: probe('child'),
+        plain: probe('endmodule'),
+        totalLinks: spans.filter(sp => sp.className.includes('detected-link')).length,
+      }
+    })
+    afford.jumpable && afford.jumpable.cls.includes('detected-link') && afford.jumpable.deco === 'underline'
+      ? ok(`可跳的词常显下划线线索（\`child\` → detected-link + underline；共 ${afford.totalLinks} 处）`)
+      : bad(`可跳的词没有下划线线索（${JSON.stringify(afford.jumpable)}）`)
+    afford.plain && !afford.plain.cls.includes('detected-link') && afford.plain.deco === 'none'
+      ? ok('不可跳的词没有下划线（线索只在能跳的位置上）')
+      : bad(`不可跳的词也画了下划线（${JSON.stringify(afford.plain)}）`)
+    // 悬停提示：Monaco 的 hover 容器是预建后复用的，必须读 textContent（innerText 会因隐藏态漏掉）
+    const spotTip = await page.evaluate(() => {
+      const norm = (t) => t.replace(/\u00a0/g, ' ')
+      const lineEl = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+        .find(l => norm(l.textContent).includes('child u_child'))
+      const spans = Array.from(lineEl?.querySelectorAll('span') ?? [])
+      const span = spans.find(sp => norm(sp.textContent).trim() === 'child')
+        ?? spans.filter(sp => norm(sp.textContent).includes('child'))
+          .sort((a, b) => a.textContent.length - b.textContent.length)[0]
+      if (!span) return null
+      const raw = span.textContent
+      const lead = raw.length - raw.replace(/^[\s\u00a0]+/, '').length
+      const r = span.getBoundingClientRect()
+      return { x: r.x + (lead + 1) * (r.width / Math.max(1, raw.length)), y: r.y + r.height / 2 }
+    })
+    if (spotTip) {
+      await page.mouse.move(spotTip.x, spotTip.y)
+      await page.waitForTimeout(1200)
+    }
+    const tipRaw = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.monaco-hover')).map(e => e.textContent).join(' '))
+    // Monaco 的 hover 文本里同样是不换行空格，比较前归一化
+    const tipText = tipRaw.replace(/\u00a0/g, ' ')
+    tipText.includes('跳到 module child')
+      ? ok(`悬停显示"会跳到哪"的提示（「${tipText.slice(tipText.indexOf('跳到'), tipText.indexOf('跳到') + 40)}…」）`)
+      : bad(`悬停没有跳到哪的提示（${JSON.stringify(tipText.slice(0, 120))}）`)
+
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.diagram-svg', { timeout: 30000 })
     await page.waitForTimeout(1500)

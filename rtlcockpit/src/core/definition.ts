@@ -119,3 +119,113 @@ export function resolveDefinitionAt(q: DefinitionQuery): DefinitionTarget[] {
 
 /** 一行提示（编辑器里告诉用户怎么用） */
 export const DEFINITION_HINT = 'F12 或 Ctrl/Cmd+点击：跳到例化模块 / `include 文件 / 信号声明'
+
+/* ------------------------------------------------------------------ */
+/* 视觉线索：本文件里"哪些位置可以跳"                                     */
+/* ------------------------------------------------------------------ */
+
+export interface DefinitionLink {
+  /** 1 基行列（Monaco 的 Range 口径） */
+  startLine: number
+  startColumn: number
+  endLine: number
+  endColumn: number
+  /** 悬停提示文案 */
+  tooltip: string
+  /** 目标（点击时用；与 resolveDefinitionAt 同口径） */
+  file: string
+  line: number
+}
+
+/** 在某一行的 `from` 之后找 word 的列号（1 基）；找不到返回 -1 */
+function colOf(lineText: string, word: string, from = 0): number {
+  if (!lineText || !word) return -1
+  const re = new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g')
+  re.lastIndex = from
+  const m = re.exec(lineText)
+  return m ? m.index + 1 : -1
+}
+
+/**
+ * 列出**本文件里所有可以跳的位置**（给 Monaco 的 LinkProvider 用，只做视觉线索：
+ * 悬停时显示下划线 + "Ctrl+点击/F12 跳到 X" 的提示；实际跳转由 F12 / Ctrl+点击执行）。
+ *
+ * 含三类（与 `resolveDefinitionAt` 一致）：
+ *   · 例化语句里的**模块名**与**实例名**；
+ *   · `` `include `` 的目标文件名；
+ *   · 信号的**声明处**（不在每个使用处都画下划线，避免整篇都是线）。
+ */
+export function listDefinitionLinks(q: {
+  project: Project | null
+  files: Record<string, string>
+  file: string
+}): DefinitionLink[] {
+  const out: DefinitionLink[] = []
+  const src = q.files[q.file] ?? ''
+  if (!src) return out
+  const lines = src.split('\n')
+
+  // ① `include "..."
+  for (let i = 0; i < lines.length; i++) {
+    const m = INCLUDE_LINE_RE.exec(lines[i])
+    if (!m) continue
+    const target = (m[1] ?? m[2] ?? '').trim()
+    if (!target) continue
+    const start = lines[i].indexOf(target)
+    if (start < 0) continue
+    const hit = findIncludedFile(target, q.files)[0]
+    out.push({
+      startLine: i + 1, startColumn: start + 1, endLine: i + 1, endColumn: start + 1 + target.length,
+      tooltip: hit ? `Ctrl+点击 / F12：跳到被包含文件 ${hit}` : `被包含文件 ${target} 未载入`,
+      file: hit ?? q.file, line: 1,
+    })
+  }
+
+  if (!q.project) return out
+  const mods = q.project.allModules.filter(m => m.file === q.file)
+
+  // ② 例化语句里的模块名 / 实例名
+  for (const mod of mods) {
+    for (const inst of mod.instances) {
+      const ln = inst.lineRange[0]
+      const text = lines[ln - 1] ?? ''
+      if (!text) continue
+      const defs = q.project.moduleIndex.get(inst.moduleName) ?? []
+      const def = [...defs].sort((a, b) =>
+        (a.file === q.file ? 0 : 1) - (b.file === q.file ? 0 : 1) || a.lineRange[0] - b.lineRange[0])[0]
+      const modCol = colOf(text, inst.moduleName)
+      if (modCol > 0) {
+        out.push({
+          startLine: ln, startColumn: modCol, endLine: ln, endColumn: modCol + inst.moduleName.length,
+          tooltip: def ? `Ctrl+点击 / F12：跳到 module ${inst.moduleName}（${def.file}:${def.lineRange[0]}）`
+            : `module ${inst.moduleName} 没有定义（黑盒）`,
+          file: def?.file ?? q.file, line: def?.lineRange[0] ?? ln,
+        })
+      }
+      const instCol = colOf(text, inst.instanceName)
+      if (instCol > 0) {
+        out.push({
+          startLine: ln, startColumn: instCol, endLine: ln, endColumn: instCol + inst.instanceName.length,
+          tooltip: def ? `Ctrl+点击 / F12：实例 ${inst.instanceName} → module ${inst.moduleName}（${def.file}:${def.lineRange[0]}）`
+            : `实例 ${inst.instanceName}：module ${inst.moduleName} 没有定义`,
+          file: def?.file ?? q.file, line: def?.lineRange[0] ?? ln,
+        })
+      }
+    }
+  }
+
+  // ③ 信号声明处
+  for (const mod of mods) {
+    for (const s of buildSignalIndex(mod, src).signals) {
+      const text = lines[s.line - 1] ?? ''
+      const col = colOf(text, s.name)
+      if (col <= 0) continue
+      out.push({
+        startLine: s.line, startColumn: col, endLine: s.line, endColumn: col + s.name.length,
+        tooltip: `Ctrl+点击 / F12：${s.name} 的声明（第 ${s.line} 行）`,
+        file: q.file, line: s.line,
+      })
+    }
+  }
+  return out
+}

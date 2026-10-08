@@ -787,6 +787,8 @@ export default function App() {
                   hiddenDirty={[...dirtyFiles].filter(f => f !== activeFile).length}
                   resolveDefinition={resolveDefinition}
                   onReveal={onReveal}
+                  projectForLinks={project}
+                  filesForLinks={files}
                 />
               )}
           </div>

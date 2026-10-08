@@ -7,7 +7,9 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { setupMonaco, languageOfFile, monaco } from '../monaco/setup'
-import { DEFINITION_HINT, type DefinitionTarget } from '../../core/definition'
+import {
+  DEFINITION_HINT, listDefinitionLinks, type DefinitionLink, type DefinitionTarget,
+} from '../../core/definition'
 
 /** 保存状态（按钮旁的状态文字用它） */
 export interface SaveStatus {
@@ -29,6 +31,9 @@ interface Props {
   navPos: { index: number; total: number }
   /** 跳转到定义（例化模块 / `include 文件 / 信号声明）；纯解析在 core/definition.ts */
   resolveDefinition: (q: { file: string; line: number; token: string }) => DefinitionTarget[]
+  /** 工程与文件内容（链接线索枚举用；两者都可能为空） */
+  projectForLinks: unknown
+  filesForLinks: Record<string, string>
   /** 跳到某个文件的某一行（与框图跳转共用通路） */
   onReveal: (file: string, line: number) => void
   /** 最近打开的文件（按打开时间倒序） */
@@ -48,19 +53,39 @@ interface Props {
   saveStatus: SaveStatus
 }
 
+/** model URI 里编码工程路径（跳转/链接线索都要据此反查"这是哪个文件"） */
+const URI_SCHEME = 'inmemory://rtl/'
+const uriOfFile = (file: string) => monaco.Uri.parse(`${URI_SCHEME}${encodeURIComponent(file)}`)
+function fileOfUri(uri: monaco.Uri): string {
+  const m = /^\/?(.*)$/.exec(uri.path)
+  try { return decodeURIComponent(m?.[1] ?? '') } catch { return m?.[1] ?? '' }
+}
+/**
+ * 链接线索（下划线 + "Ctrl+点击/F12 跳到 X" 提示）只能**全局注册一次**，
+ * 所以回调走模块级 ref：编辑器实例变化时更新它即可。
+ */
+let linkLister: (file: string) => DefinitionLink[] = () => []
+let linkProviderRegistered = false
+function ensureLinkProvider(): void {
+  if (linkProviderRegistered) return
+  linkProviderRegistered = true
+  monaco.languages.registerLinkProvider(['verilog', 'systemverilog', 'vhdl'], {
+    provideLinks(model) {
+      const links = linkLister(fileOfUri(model.uri)).map(l => ({
+        range: new monaco.Range(l.startLine, l.startColumn, l.endLine, l.endColumn),
+        tooltip: l.tooltip,
+      }))
+      return links.length > 0 ? { links } : { links: [] }
+    },
+  })
+}
+
 export default function EditorPanel(p: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelsRef = useRef(new Map<string, monaco.editor.ITextModel>())
-  /**
-   * model 的 URI 里编码工程路径 —— 跳转定义时要根据 model 反查"这是哪个文件"。
-   * 用自定义 scheme，避免与真实 file:// 或 Monaco 的默认内存模型混淆。
-   */
-  const uriOf = (file: string) => monaco.Uri.parse(`inmemory://rtl/${encodeURIComponent(file)}`)
-  const fileOfUri = (uri: monaco.Uri) => {
-    const m = /^\/?(.*)$/.exec(uri.path)
-    try { return decodeURIComponent(m?.[1] ?? '') } catch { return m?.[1] ?? '' }
-  }
+  // 链接线索的数据源（模块级 ref 让全局注册的 provider 能拿到最新工程数据）
+  linkLister = (file: string) => listDefinitionLinksRef.current(file)
   /** 每个文件上次的视图状态（滚动 + 光标）：切回来还停在原来看的那一行（R28） */
   const viewStatesRef = useRef(new Map<string, monaco.editor.ICodeEditorViewState | null>())
   const lastFileRef = useRef<string>('')
@@ -76,6 +101,11 @@ export default function EditorPanel(p: Props) {
   resolveDefRef.current = p.resolveDefinition
   const revealRef = useRef(p.onReveal)
   revealRef.current = p.onReveal
+  // 链接线索：只枚举本文件（例化 / include / 信号声明），供悬停下划线用
+  const listDefinitionLinksRef = useRef<(file: string) => DefinitionLink[]>((file) =>
+    listDefinitionLinks({ project: p.projectForLinks as never, files: p.filesForLinks, file }))
+  listDefinitionLinksRef.current = (file) =>
+    listDefinitionLinks({ project: p.projectForLinks as never, files: p.filesForLinks, file })
   // 「🕘 最近」下拉
   const recentRef = useRef<HTMLDivElement>(null)
   const [recentOpen, setRecentOpen] = useState(false)
@@ -100,8 +130,11 @@ export default function EditorPanel(p: Props) {
       minimap: { enabled: false },
       scrollBeyondLastLine: false,
       renderWhitespace: 'none',
+      // 让 Monaco 把"可跳转的位置"渲染成链接（悬停下划线 + Ctrl+点击 提示）
+      links: true,
     })
     editorRef.current = ed
+    ensureLinkProvider()
 
     // Ctrl/Cmd+S → 保存当前文件（浏览器默认的"保存网页"由 App 里的全局监听拦掉）
     ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveRef.current())
@@ -177,7 +210,7 @@ export default function EditorPanel(p: Props) {
     lastFileRef.current = p.activeFile
     let model = modelsRef.current.get(p.activeFile)
     if (!model) {
-      model = monaco.editor.createModel(p.content, languageOfFile(p.activeFile), uriOf(p.activeFile))
+      model = monaco.editor.createModel(p.content, languageOfFile(p.activeFile), uriOfFile(p.activeFile))
       modelsRef.current.set(p.activeFile, model)
     }
     if (ed.getModel() !== model) ed.setModel(model)

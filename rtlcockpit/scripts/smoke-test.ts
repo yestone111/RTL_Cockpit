@@ -37,7 +37,7 @@ import {
   classifySignalRole, orderInstancesByMainline, splitEdgesByRole, splitSignalsByRole, type SignalRole,
 } from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
-import { DEFINITION_HINT, resolveDefinitionAt } from '../src/core/definition'
+import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -2139,6 +2139,22 @@ function definitionChecks() {
   check('没取到词（空 token）→ 不跳', at(3, '').length === 0)
   check('工程为空时仍能跳 `include（它只依赖已载入文件）',
     resolveDefinitionAt({ project: null, files, file: 'top.v', line: 1, token: 'inc_defs.vh' }).length === 1)
+  // 视觉线索：本文件里"哪些位置可以跳"（供 Monaco 渲染下划线 + 提示）
+  const links = listDefinitionLinks({ project, files, file: 'top.v' })
+  const find = (name: string) => links.filter(l => l.tooltip.includes(name))
+  check('链接线索：例化语句里**模块名**与**实例名**都可跳（列号指向词本身）',
+    find('module child').length >= 1 && find('u_child').length >= 1
+      && find('u_child')[0].startLine === 5, JSON.stringify(links.map(l => `${l.startLine}:${l.startColumn}-${l.endColumn}`)))
+  check('链接线索：`include 的目标文件名可跳（列号落在文件名上）',
+    links.some(l => l.startLine === 1 && l.startColumn === 11 && l.tooltip.includes('inc_defs.vh')),
+    JSON.stringify(links.filter(l => l.startLine === 1)))
+  check('链接线索：信号声明处可跳（第 4 行 w_unused）',
+    links.some(l => l.startLine === 4 && l.startColumn === 8 && l.tooltip.includes('w_unused')),
+    JSON.stringify(links.filter(l => l.startLine === 4)))
+  check('链接线索不含无关行（每行的列号都落在词上，且没有 0 列）',
+    links.every(l => l.startLine >= 1 && l.startColumn >= 1 && l.endColumn > l.startColumn))
+  check('空文件没有链接线索（不崩）',
+    listDefinitionLinks({ project, files: { 'empty.v': '' }, file: 'empty.v' }).length === 0)
   check('提示文案写明用法（F12 / Ctrl+点击）',
     DEFINITION_HINT.includes('F12') && DEFINITION_HINT.includes('include'))
 }
