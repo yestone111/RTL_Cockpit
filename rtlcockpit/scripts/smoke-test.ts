@@ -2053,6 +2053,79 @@ function mainlineChecks() {
  * 旧口径只列"实例间有 data 连线的模块"（真实工程 66 → 14），叶子模块（0 个子实例）
  * 永远进不了那张表。现在列**全部模块**，并把信号按主线（带 data/din/dout/…）分组。
  */
+/**
+ * 工程索引自洽性（2026-10-01，R27）。
+ *
+ * 用户报："信号流向中，点击任何一个信号，没有前一级和后一级的显示了……只显示一个 module"。
+ * 根因：`buildProject` 里 `registerNode(node, parent)` **先按"例化所在文件"登记**，
+ * 随后才 `node.file = def.file` 改成"定义所在文件" —— 于是 `nodesByFile` 是**陈旧索引**：
+ * `i_ep_act_ingress` 挂在 `ep/ep_fpga_top.sv` 下，而它的 `file` 是 `ep/ep_act_ingress.sv`。
+ * 信号流向按 `flowMod.file` 查作用域 → 查不到 → 退化成"只画一个模块框、不显示信号与前后级"。
+ *
+ * 索引不变量：**每个节点都能用它的 `file` 在 `nodesByFile` 里找到自己**。
+ */
+function projectIndexChecks() {
+  console.log('== 工程索引自洽：nodesByFile 必须与 node.file 同期（R27） ==')
+  // 跨文件例化：top.v 例化 child.v / leaf.v 里定义的模块
+  const files: Record<string, string> = {
+    'top.v': [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] mid_data;',
+      '  child u_child (.i_clk(clk), .o_data(mid_data));',
+      '  leaf u_leaf (.i_clk(clk), .i_data(mid_data));',
+      '  assign q = mid_data[0];',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'child.v': [
+      'module child (input wire i_clk, output reg [7:0] o_data);',
+      '  reg [7:0] r_tmp;',
+      '  always @(posedge i_clk) begin r_tmp <= 8\'d1; o_data <= r_tmp; end',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'leaf.v': 'module leaf (input wire i_clk, input wire [7:0] i_data);\n  wire [7:0] w;\n  assign w = i_data;\nendmodule\n',
+  }
+  const proj = buildProject(files)
+
+  // ① 不变量：每个节点都在它自己的 file 键下
+  const offenders: string[] = []
+  for (const [pid, n] of proj.nodeByPath) {
+    const list = proj.nodesByFile.get(n.file) ?? []
+    if (!list.some(x => x.pathId === pid)) offenders.push(`${pid}(file=${n.file})`)
+  }
+  check('索引自洽：每个节点都能用它的 `file` 在 nodesByFile 里找到自己（本轮缺陷的根因）',
+    offenders.length === 0, offenders.slice(0, 3).join('；'))
+
+  // ② 跨文件例化的子模块：登记在**定义文件**下，不在父文件下
+  const childNode = [...proj.nodeByPath.values()].find(n => n.moduleName === 'child' && n.instanceName === 'u_child')
+  const underChild = (proj.nodesByFile.get('child.v') ?? []).some(n => n.pathId === childNode?.pathId)
+  const underTop = (proj.nodesByFile.get('top.v') ?? []).some(n => n.pathId === childNode?.pathId)
+  check('跨文件例化的子模块登记在**定义文件**（child.v）下，不再挂在父文件（top.v）下',
+    !!childNode && childNode.file === 'child.v' && underChild && !underTop,
+    `file=${childNode?.file} underChild=${underChild} underTop=${underTop}`)
+
+  // ③ 信号流向的取法（nodesByFile.get(模块定义文件) → 实例节点）必须能查到
+  const mods = proj.allModules.filter(m => m.moduleName === 'child' || m.moduleName === 'leaf')
+  const found = mods.map(m => (proj.nodesByFile.get(m.file) ?? []).find(n => n.moduleName === m.moduleName))
+  check('按"模块定义文件"能查到它的实例节点（信号流向的作用域就是这么取的）',
+    found.every(Boolean) && found.every((n, i) => n!.file === mods[i].file),
+    JSON.stringify(found.map(n => n && `${n.instanceName}@${n.file}`)))
+
+  // ④ 顶层伪实例仍登记在自己文件下（不回退这一条）
+  const topNode = [...proj.nodeByPath.values()].find(n => n.instanceName === 'top')
+  check('顶层伪实例仍登记在自己文件下（不因本次修复而变化）',
+    !!topNode && topNode.file === 'top.v'
+      && (proj.nodesByFile.get('top.v') ?? []).some(n => n.pathId === topNode.pathId),
+    `${topNode?.pathId}@${topNode?.file}`)
+
+  // ⑤ 键集合 == 出现过的定义文件集合（不再有"父文件替子模块登记"的错键）
+  const filesWithNodes = new Set([...proj.nodeByPath.values()].map(n => n.file))
+  const strayKeys = [...proj.nodesByFile.keys()].filter(k => !filesWithNodes.has(k))
+  check('nodesByFile 的键集合与"出现过的定义文件"一致（无多余错键）',
+    strayKeys.length === 0, JSON.stringify(strayKeys))
+}
+
 function flowViewChecks() {
   console.log('== 信号流向：模块清单列出全部模块 + 信号按主线分组（R25） ==')
   // 工程：一个"有内部连线"的父模块 + 一个**叶子模块**（无子实例，旧口径永远列不出来）
@@ -2725,6 +2798,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  projectIndexChecks()
   flowViewChecks()
   mainlineChecks()
   functionAnalysisChecks()

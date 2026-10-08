@@ -904,15 +904,26 @@ export default function DiagramPanel(p: Props) {
       const members = traced.nodes.filter(n => n.pathId === pid)
       const internals = members.filter(n => n.role === 'internal' && n.id !== traced.rootId)
       const isOrigin = pid === flowScopePathId
-      // 起点模块自动展开（规矩 2：显示该信号在本模块内的走向）；其它模块靠 + 手动展开
-      const expanded = isOrigin ? internals.length > 0 : expandedScopes.has(pid) && internals.length > 0
+      /**
+       * 起点模块**总是**展开（规矩 2：显示该信号在本模块内的走向）。
+       * 即使该信号在本模块内没有内部跳（例如 `assign o = i;` 这类直连），
+       * 框里也至少要有**被点选的信号本身**一行 —— 用户口径："点击信号后显示该信号，
+       * 该信号位于这个 module 框内"（R27）。其它模块靠 + 手动展开。
+       */
+      const expanded = isOrigin ? true : (expandedScopes.has(pid) && internals.length > 0)
       let stages: { name: string; kind?: LogicKind; stmt?: string }[] = []
       if (expanded) {
         const internalIds = new Set(internals.map(n => n.id))
         const ordered: typeof internals = []
         const seenI = new Set<string>()
+        // 起点 = **被点选的信号本身**（用户口径："点击信号后，显示该信号，该信号位于这个 module 框内"），
+        // 然后按数据流方向排出它在本模块内经过的逻辑
+        const rootNode = traced.nodes.find(n => n.id === traced.rootId)
+        const rootSucc = (succ.get(traced.rootId) ?? []).filter(id => internalIds.has(id))
         const entry = traced.edges.find(e => e.crossScope && internalIds.has(e.to))?.to
-        const queue = entry ? [internals.find(n => n.id === entry)!] : [internals[0]]
+        const queue = rootSucc.length > 0
+          ? rootSucc.map(id => internals.find(n => n.id === id)!).filter(Boolean)
+          : (entry ? [internals.find(n => n.id === entry)!] : [internals[0]])
         while (queue.length > 0) {
           const cur = queue.shift()!
           if (!cur || seenI.has(cur.id)) continue
@@ -924,7 +935,10 @@ export default function DiagramPanel(p: Props) {
           }
         }
         for (const n of internals) if (!seenI.has(n.id)) ordered.push(n)
-        stages = ordered.map(n => ({ name: n.signal, kind: logic.get(n.id) }))
+        stages = [
+          ...(rootNode ? [{ name: rootNode.signal, kind: logic.get(rootNode.id) }] : []),
+          ...ordered.map(n => ({ name: n.signal, kind: logic.get(n.id) })),
+        ]
       }
       // 该模块左右还有没有“没引出来”的邻居 → 决定是否显示 ← / →
       const a = adj.get(pid)!
@@ -1276,18 +1290,25 @@ export default function DiagramPanel(p: Props) {
                   )
 
                   // 展开后的模块：一个“长大”的容器，内部逻辑画在框里
-                  if (isBox) {
+                  // ⚠ 起点模块的 tone 是 'root'，但它的 stages 同样要画 ——
+                  // 否则"点信号后只看到一个空的大框"（R27：框高按 stages 算出来了，内容却没渲染）。
+                  const stageCount = (info?.stages ?? []).length
+                  if (isBox || stageCount > 0) {
                     const stages = info?.stages ?? []
+                    const boxFill = isRoot ? '#e8f0ff' : '#fffaf0'
+                    const boxStroke = isRoot ? '#e6a23c' : '#c9a24a'
+                    const labelFill = isRoot ? '#2c3444' : '#8a6520'
+                    const subFill = isRoot ? '#6a7280' : '#a98846'
                     return (
                       <g key={n.key} transform={`translate(${pos.x},${pos.y})`}
-                         className="node flow-node flow-box-node">
+                         className={`node flow-node flow-box-node${isRoot ? ' root' : ''}`}>
                         <title>{`${info?.label ?? ''} (${info?.sublabel ?? ''}) 内部逻辑 ${stages.length} 级`}</title>
-                        <rect width={NW} height={H} rx={10} fill="#fffaf0" stroke="#c9a24a"
-                              strokeWidth={1.6} strokeDasharray="7 4" />
-                        <text x={9} y={16} fontSize={11} fontWeight={700} fill="#8a6520" pointerEvents="none">
-                          ▣ {clip(info?.label ?? '', 17)}
+                        <rect width={NW} height={H} rx={10} fill={boxFill} stroke={boxStroke}
+                              strokeWidth={isRoot ? 2.2 : 1.6} strokeDasharray={isRoot ? undefined : '7 4'} />
+                        <text x={9} y={16} fontSize={11} fontWeight={700} fill={labelFill} pointerEvents="none">
+                          {isRoot ? '' : '▣ '}{clip(info?.label ?? '', 17)}
                         </text>
-                        <text x={9} y={28} fontSize={9} fill="#a98846" pointerEvents="none">
+                        <text x={9} y={28} fontSize={9} fill={subFill} pointerEvents="none">
                           {clip(info?.sublabel ?? '', 24)} · 逻辑 {stages.length} 级
                         </text>
                         {stages.map((st, i) => (

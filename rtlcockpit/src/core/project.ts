@@ -110,20 +110,30 @@ export function buildProject(files: Record<string, string>): Project {
       pathId, instanceName, moduleName, file, lineRange,
       children: [], portConnections, generatePath,
     }
-    registerNode(node, parent)
-
+    /**
+     * ⚠ 登记（nodesByFile）必须发生在 `node.file` **定稿之后**（2026-10-01，R27）。
+     *
+     * 原来是在这里先登记（此时 file 还是"例化所在文件"），随后下面才 `node.file = def.file`
+     * 改成"定义所在文件" —— 于是 `nodesByFile` 变成**陈旧索引**：
+     * `i_ep_act_ingress` 被登记在 `ep/ep_fpga_top.sv` 下，而它的 `file` 是 `ep/ep_act_ingress.sv`。
+     * 信号流向按 `flowMod.file` 查不到作用域 → 点信号退化成"只画一个模块框、不显示全链路"。
+     * 两个消费方（`App` 的时钟域查找、`DiagramPanel` 的作用域查找）要的都是**定义文件**语义。
+     */
     if (ancestors.includes(moduleName)) {
       node.recursive = true
+      registerNode(node, parent)
       return node
     }
     const def = lookup(moduleName, file)
     if (!def) {
       node.blackbox = true
+      registerNode(node, parent)
       return node
     }
     // 节点显示信息以真实定义为准（顶层伪实例尤其需要）
     node.file = def.file
     node.lineRange = def.lineRange
+    registerNode(node, parent)
     const nextAncestors = [...ancestors, moduleName]
     for (const inst of def.instances) {
       const childDef = lookup(inst.moduleName, def.file)

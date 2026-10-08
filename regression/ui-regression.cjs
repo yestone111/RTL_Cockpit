@@ -1522,6 +1522,138 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpPin, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N25 信号流向：点信号后框内显示该信号 + 前后一级可引出（2026-10-01 新增） ==')
+  // 用户报："信号流向中，点击任何一个信号，没有前一级和后一级的显示了……只显示一个 module。
+  // 我希望的是，不点击信号的时候，显示 module，点击信号后，显示该信号，该信号位于这个 module 框内。"
+  // 根因：buildProject 先按"例化所在文件"登记节点、之后才把 node.file 改成"定义所在文件"，
+  // 于是 nodesByFile 成了陈旧索引 → 信号流向查不到作用域 → 只画一个模块框。
+  const tmpChain = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-chain-'))
+  try {
+    fs.writeFileSync(path.join(tmpChain, 'top.v'), [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] mid_data;',
+      '  wire [7:0] seed_data;',
+      '  seed_src u_src (.i_clk(clk), .o_seed(seed_data));',
+      '  child u_child (.i_clk(clk), .i_seed(seed_data), .o_data(mid_data));',
+      '  leaf u_leaf (.i_clk(clk), .i_data(mid_data));',
+      '  assign q = mid_data[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpChain, 'src.v'),
+      'module seed_src (input wire i_clk, output reg [7:0] o_seed);\n'
+      + '  always @(posedge i_clk) o_seed <= 8\'h5a;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpChain, 'child.v'), [
+      'module child (input wire i_clk, input wire [7:0] i_seed, output reg [7:0] o_data);',
+      '  reg [7:0] r_tmp;',
+      '  always @(posedge i_clk) begin',
+      '    r_tmp <= i_seed;',
+      '    o_data <= r_tmp;',
+      '  end',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpChain, 'leaf.v'),
+      'module leaf (input wire i_clk, input wire [7:0] i_data);\n  wire [7:0] w_buf;\n  assign w_buf = i_data;\nendmodule\n')
+    await loadProject(tmpChain, 2500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    const view = () => page.evaluate(() => {
+      const svg = document.querySelector('.diagram-svg')
+      const boxes = Array.from(svg.querySelectorAll('g.flow-box-node'))
+      // stage 行是"字形 + 名字"两个 text，必须都收（只取首个会漏掉信号名）
+      const rows = boxes.flatMap(b => Array.from(b.querySelectorAll('g'))
+        .filter(g => g.querySelector('rect'))   // 只认 stage 行（含小矩形），排除 +/- 与箭头按钮
+        .map(g => Array.from(g.querySelectorAll('text')).map(t => t.textContent.trim()).join(' ')))
+      const roots = Array.from(svg.querySelectorAll('g.flow-node'))
+        .filter(g => !g.classList.contains('flow-box-node'))
+      return {
+        stat: document.querySelector('.flow-stat')?.textContent?.trim() ?? '',
+        nodes: svg.querySelectorAll('g.flow-node').length,
+        edges: svg.querySelectorAll('g.flow-edge').length,
+        boxLabels: boxes.map(b => b.querySelector('text')?.textContent?.trim() ?? ''),
+        rootLabels: roots.map(g => g.querySelector('text')?.textContent?.trim() ?? ''),
+        boxRows: rows,
+        arrows: Array.from(svg.querySelectorAll('.flow-arrow-btn text')).map(t => t.textContent.trim()),
+      }
+    })
+    // 跟随到被**跨文件例化**的模块（child 定义在 child.v、例化在 top.v —— 正是陈旧索引会踩空的情形）
+    await openTree('child.v')
+    const before = await view()
+    before.nodes === 1 && before.edges === 0 && before.boxRows.length === 0
+      && (before.rootLabels.some(l => l.includes('u_child')) || before.rootLabels.some(l => l.includes('child')))
+      ? ok(`不点信号时只显示模块框（「${before.rootLabels.join('/')}」，无内部逻辑行）`)
+      : bad(`未选信号时的画面不对（${JSON.stringify({ nodes: before.nodes, labels: before.rootLabels, rows: before.boxRows })}）`)
+
+    // 点**输入**信号（与真实工程里点 i_act_data 的情形一致：上游有生产者、下游有内部逻辑）
+    await page.click('[data-testid=signal-chip-i_seed]')
+    await page.waitForTimeout(1500)
+    const after = await view()
+    // 框内第一行必须是**被点选的信号本身**
+    const firstRow = after.boxRows[0] ?? ''
+    firstRow.includes('i_seed')
+      ? ok(`点信号后，框内第一行是**被点选的信号本身**（「${firstRow}」位于模块框内）`)
+      : bad(`框内没有显示被点选的信号（rows=${JSON.stringify(after.boxRows.slice(0, 4))}）`)
+    after.boxRows.length >= 2 && after.boxRows.some(r => r.includes('r_tmp'))
+      ? ok(`框内还画出了该信号在模块内经过的逻辑（${JSON.stringify(after.boxRows.slice(0, 4))}）`)
+      : bad(`框内没有内部逻辑（rows=${JSON.stringify(after.boxRows)}）`)
+    after.boxLabels.some(l => l.includes('child')) && /逻辑 \d+ 级/.test(after.stat) === false
+      ? ok('模块框仍标出模块名（与信号行同框）')
+      : bad(`模块框标签不对（${JSON.stringify(after.boxLabels)}）`)
+    after.arrows.includes('→')
+      ? ok(`框右侧出现「→」箭头（表示还有下一级没引出；arrows=${JSON.stringify(after.arrows)}）`)
+      : bad(`没有引出下一级的箭头（arrows=${JSON.stringify(after.arrows)}）`)
+    after.arrows.includes('←')
+      ? ok('框左侧出现「←」箭头（该信号在这里还有上游驱动）')
+      : bad(`没有引出上一级的箭头（arrows=${JSON.stringify(after.arrows)}）`)
+
+    // 点 → 引出下游（top 模块），点 ← 引出上游
+    await page.evaluate(() => {
+      const b = Array.from(document.querySelectorAll('.flow-arrow-btn'))
+        .find(g => g.querySelector('text')?.textContent.trim() === '→')
+      b?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const down = await view()
+    down.nodes > after.nodes && down.edges > 0 && down.boxLabels.some(l => l.includes('top'))
+      ? ok(`点「→」引出下一级：出现下游模块框（${down.boxLabels.join(' / ')}，${down.nodes} 节点 ${down.edges} 连线）`)
+      : bad(`点「→」没有引出下一级（${JSON.stringify({ nodes: down.nodes, edges: down.edges, labels: down.boxLabels })}）`)
+    down => 0
+    await page.evaluate(() => {
+      const b = Array.from(document.querySelectorAll('.flow-arrow-btn'))
+        .find(g => g.querySelector('text')?.textContent.trim() === '←')
+      b?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const up = await view()
+    const upLabels = [...up.boxLabels, ...up.rootLabels].join(' / ')
+    up.nodes > down.nodes && upLabels.includes('u_src')
+      ? ok(`点「←」引出上一级：出现上游实例框（${upLabels}，${up.nodes} 节点 ${up.edges} 连线）`)
+      : bad(`点「←」没有引出上游（${JSON.stringify({ nodes: up.nodes, labels: upLabels })}）`)
+    up.stat && !up.stat.startsWith('1 节点 · 0 连线')
+      ? ok(`全链路统计已更新（「${up.stat}」）`)
+      : bad(`全链路统计没有变化（${up.stat}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpChain, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N25 执行异常：${e.message}`, '检查信号流向的作用域查找或框内渲染')
+    try { fs.rmSync(tmpChain, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)
