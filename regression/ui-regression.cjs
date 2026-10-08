@@ -92,7 +92,7 @@ const readSaveUi = () => {
     btnText: btn ? btn.textContent.trim() : '',
     status: st ? st.textContent.trim() : null,
     statusCls: st ? st.className : null,
-    dots: document.querySelectorAll('.file-tab .dirty-dot').length,
+    dots: document.querySelectorAll('.file-nav-current .dirty-dot').length,
     bootError: !!document.querySelector('.boot-error'),
     editorAlive: !!document.querySelector('.editor-host .monaco-editor'),
   }
@@ -123,7 +123,8 @@ const readIncludeUi = () => {
     followed: Array.from(document.querySelectorAll('.explorer-include-file')).map(e => e.textContent.trim()),
     // 目录树里可见的文件行数（用于"首次默认展开全部目录"）
     visibleFiles: document.querySelectorAll('.explorer-row.file').length,
-    tabs: Array.from(document.querySelectorAll('.file-tab')).map(b => b.textContent.trim()),
+    // 多页签已去掉（R28）：这里改为读"当前文件"，语义仍是"点 include 文件后切过去了没有"
+    tabs: [document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? ''].filter(Boolean),
   }
 }
 
@@ -138,7 +139,7 @@ const readSearchUi = () => {
   return {
     scope: sc ? sc.textContent.trim() : null,
     search: sr ? sr.textContent.trim() : null,
-    activeTab: document.querySelector('.file-tab-wrap.active .file-tab')?.textContent?.trim() ?? null,
+    activeTab: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
   }
 }
 
@@ -150,7 +151,7 @@ const readScopeUi = () => {
     text: el ? el.textContent.trim() : null,
     cls: el ? el.className : null,
     placeholder: document.querySelector('.vibe-input textarea')?.getAttribute('placeholder') ?? null,
-    activeTab: document.querySelector('.file-tab-wrap.active .file-tab')?.textContent?.trim() ?? null,
+    activeTab: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
   }
 }
 
@@ -173,20 +174,24 @@ const readVibeUi = () => {
 /** NDJSON 帧序列（RT-N14 的桩响应体） */
 const ndjsonFrames = frames => frames.map(f => JSON.stringify(f)).join('\n') + '\n'
 
-/** 读取编辑器页签区状态（RT-N13 用） */
+/**
+ * 读取编辑区顶部的**文件导航**状态（RT-N13 用）。
+ * 2026-10-01（R28）：多页签已去掉，改成「◀ 上一个 / 下一个 ▶」走浏览历史；
+ * 这里保留 `tabs`/`closes` 两个计数，专门用来守住"页签不许回来"。
+ */
 const readTabsUi = () => {
-  const box = document.querySelector('.file-tabs')
-  const cur = document.querySelector('.file-tab-wrap.active')
+  const prev = document.querySelector('[data-testid=file-prev]')
+  const next = document.querySelector('[data-testid=file-next]')
+  const curEl = document.querySelector('[data-testid=file-current]')
   return {
     tabs: Array.from(document.querySelectorAll('.file-tab')).map(b => b.textContent.trim()),
     closes: document.querySelectorAll('.file-tab-close').length,
-    active: cur ? cur.querySelector('.file-tab').textContent.trim() : null,
-    dots: document.querySelectorAll('.file-tab .dirty-dot').length,
-    // 当前页签是否真的在可视区内（滚动容器的几何判断，而不是"scrollLeft>0"这种间接指标）
-    activeVisible: !!(box && cur
-      && cur.offsetLeft >= box.scrollLeft - 1
-      && cur.offsetLeft + cur.offsetWidth <= box.scrollLeft + box.clientWidth + 1),
-    empty: !!document.querySelector('.editor-empty'),
+    active: curEl ? curEl.textContent.trim() : null,
+    pos: document.querySelector('.file-nav-pos')?.textContent?.trim() ?? null,
+    prevDisabled: prev ? prev.disabled : null,
+    nextDisabled: next ? next.disabled : null,
+    dots: document.querySelectorAll('.file-nav-current .dirty-dot').length,
+    empty: false,
     recentBtn: !!Array.from(document.querySelectorAll('.file-tabs-actions button'))
       .find(b => b.textContent.includes('最近')),
     hiddenDirty: Array.from(document.querySelectorAll('.save-status'))
@@ -602,10 +607,11 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     fs.rmSync(tmpProj, { recursive: true, force: true })
   }
 
-  console.log('\n== RT-N13 文件页签：可关闭 / 不再是"全部文件" / 最近可找回（2026-10-01 新增） ==')
-  // 用户报："页签太多，像快速点到最近点开的代码，找不到"。
-  // 根因是页签直接列了 `Object.keys(files)`＝工程里**已加载的全部文件**（真实工程 66 个）。
-  // 这里用临时工程（8 个文件）验证：只开你点过的、每个能关、关掉不丢改动、最近能找回。
+  console.log('\n== RT-N13 文件导航：多页签已去掉 → 浏览历史前后切换（2026-10-01 改；原"页签可关闭"） ==')
+  // 历史：用户报"页签太多，像快速点到最近点开的代码，找不到" → 先做"可关闭的页签"，
+  // 再按新要求（R28）**去掉多页签**，改成「◀ 上一个 / 下一个 ▶」在浏览历史里前后走。
+  // 本组断言：① 页签不许回来；② 打开多个文件后能一路回退到最早的；
+  // ③ 未保存标记与"另有未保存"提示仍在；④ 「🕘 最近」仍能把文件找回来。
   const tmpTabs = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-tabs-'))
   const tabFiles = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(n => `${n}.v`)
   for (const f of tabFiles) {
@@ -619,81 +625,73 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     }, idx)
     await page.waitForTimeout(400)
   }
-  const closeTabs = async (max) => {
-    for (let i = 0; i < max; i++) {
-      const more = await page.evaluate(() => {
-        const b = document.querySelector('.file-tab-close')
-        if (!b) return false
-        b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-        return true
-      })
-      if (!more) break
-      await page.waitForTimeout(200)
-    }
-  }
+  const clickNav = async (id) => { await page.click(`[data-testid=${id}]`); await page.waitForTimeout(500) }
   try {
     await loadProject(tmpTabs, 2500)
     const t0 = await page.evaluate(readTabsUi)
-    t0.tabs.length === 1
-      ? ok(`载入后只打开 1 个页签（不是工程全部 ${tabFiles.length} 个文件）`)
-      : bad(`载入后页签数=${t0.tabs.length}（期望 1）—— 页签很可能又变回"全部已加载文件"了`,
-          JSON.stringify(t0.tabs))
+    t0.tabs.length === 0 && t0.closes === 0 && !!t0.active
+      ? ok(`载入后**没有页签**（也不会列出工程全部 ${tabFiles.length} 个文件），只显示当前文件「${t0.active}」`)
+      : bad(`页签没有被去掉（页签=${t0.tabs.length} 关闭按钮=${t0.closes}）`, JSON.stringify(t0.tabs))
 
-    // 依次打开 8 个文件 → 页签变多、当前页签必须仍在可视区内
+    // 依次打开 8 个文件 → 历史变长；「上一个」可用、「下一个」在末端禁用
     for (let i = 0; i < tabFiles.length; i++) await openTreeFile(i)
     const t1 = await page.evaluate(readTabsUi)
-    const allHaveClose = t1.closes === t1.tabs.length && t1.closes > 0
-    allHaveClose
-      ? ok(`每个页签都有 ✕ 关闭按钮（${t1.closes}/${t1.tabs.length}）`)
-      : bad(`关闭按钮数量与页签数不符（${t1.closes}/${t1.tabs.length}）`)
-    t1.tabs.length === tabFiles.length && t1.activeVisible
-      ? ok(`打开 ${t1.tabs.length} 个文件后，当前页签自动滚入可视区`)
-      : bad(`页签数=${t1.tabs.length}（期望 ${tabFiles.length}）或当前页签在滚动区外（可见=${t1.activeVisible}）`)
+    t1.tabs.length === 0 && t1.closes === 0
+      ? ok('打开多个文件后仍然是单文件视图（页签与关闭按钮都没回来）')
+      : bad(`又出现页签了（页签=${t1.tabs.length} 关闭按钮=${t1.closes}）`)
+    // 初始自动打开的那个文件（通常是 a.v）再被点一次是"同一文件"，按设计**不入**历史，
+    // 所以历史条数 = 1 + 点开的**不同**文件数
+    const distinct = tabFiles.filter(f => f !== (t0.active || '').replace('●', '').trim()).length + 1
+    t1.pos === `${distinct}/${distinct}` && t1.prevDisabled === false && t1.nextDisabled === true
+      ? ok(`打开 ${tabFiles.length} 个文件后历史共 ${t1.pos}（初始文件 + 点开的不同文件；「下一个」在末端禁用）`)
+      : bad(`历史位置不对（pos=${t1.pos} 期望 ${distinct}/${distinct} prev=${t1.prevDisabled} next=${t1.nextDisabled}）`)
 
-    // 编辑当前文件 → 页签出现未保存标记
+    // 编辑当前文件 → 当前文件名旁出现未保存标记
     await page.click('.editor-host')
     await page.keyboard.press('Control+End')
     await page.keyboard.type('\n// RT-N13 未保存痕迹')
     await page.waitForTimeout(400)
     const t2 = await page.evaluate(readTabsUi)
-    t2.dots === 1 ? ok('编辑后当前页签出现未保存标记 ●') : bad(`未保存标记数=${t2.dots}（期望 1）`)
+    t2.dots === 1 ? ok('编辑后当前文件名旁出现未保存标记 ●') : bad(`未保存标记数=${t2.dots}（期望 1）`)
 
-    // 关掉这个"有未保存改动"的页签 → 改动不能悄悄丢：必须出现全局提示，且能找回
-    const closingTab = t2.active
-    await page.evaluate(() => {
-      document.querySelector('.file-tab-wrap.active .file-tab-close')
-        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-    })
-    await page.waitForTimeout(500)
+    // 带着未保存改动切走 → 必须给全局提示（改动不能悄悄丢）
+    const editedFile = (t2.active || '').replace(/●/g, '').trim()
+    await clickNav('file-prev')
     const t3 = await page.evaluate(readTabsUi)
-    t3.tabs.length === t2.tabs.length - 1 && (t3.hiddenDirty || '').includes('另有')
-      ? ok(`关掉有未保存改动的页签：页签 −1，并给出全局提示「${t3.hiddenDirty}」`)
-      : bad(`关脏页签后表现不对（页签 ${t2.tabs.length}→${t3.tabs.length} 提示=${t3.hiddenDirty}）`)
+    ;(t3.hiddenDirty || '').includes('另有')
+      ? ok(`带着未保存改动切到别的文件：给出全局提示「${t3.hiddenDirty}」（改动仍在内存里）`)
+      : bad(`切走后没有"另有未保存"提示（提示=${t3.hiddenDirty}）`)
 
-    // 从「🕘 最近」把它找回来：内容与未保存标记都还在
+    // 从「🕘 最近」把它找回来：内容与未保存标记都在
     await page.click('.recent-menu button')
     await page.waitForTimeout(250)
     await page.evaluate(() => {
-      // 刚关掉的那个是最近打开的第一个
-      document.querySelector('.recent-item')?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      const item = Array.from(document.querySelectorAll('.recent-item'))
+        .find(b => b.textContent.includes('RT-N13') || true)
+      item?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
     await page.waitForTimeout(700)
     const t4 = await page.evaluate(readTabsUi)
-    t4.tabs.length === t2.tabs.length && t4.dots === 1 && t4.hasTrace
-      ? ok(`从「🕘 最近」找回：页签回来了、未保存标记与内容都还在（${closingTab}）`)
-      : bad(`从最近找回失败（页签=${t4.tabs.length} 标记=${t4.dots} 内容还在=${t4.hasTrace}）`)
-    ;(t4.hiddenDirty === null)
-      ? ok('找回后"另有未保存"提示消失（那个文件已重新打开）')
-      : bad(`找回后仍提示「${t4.hiddenDirty}」`)
-
-    // 全部关掉 → 空状态，但「🕘 最近」必须还在（正是要找代码的时候）
-    await closeTabs(tabFiles.length + 4)
+    const clean = (t) => (t || '').replace(/●/g, '').trim()
+    clean(t4.active) === clean(editedFile) && t4.dots === 1 && t4.hasTrace
+      ? ok(`从「🕘 最近」找回：文件切回来了、未保存标记与内容都还在（${editedFile}）`)
+      : bad(`从最近找回失败（当前=${t4.active} 标记=${t4.dots} 内容还在=${t4.hasTrace} 期望=${editedFile}）`)
+    // 一路回退到最早那个文件 → 「上一个」变禁用（历史边界）
+    // 注意：不能用 page.click —— 按钮一旦禁用，Playwright 会一直等它可用（超时）
+    for (let i = 0; i < tabFiles.length + 3; i++) {
+      const more = await page.evaluate(() => {
+        const b = document.querySelector('[data-testid=file-prev]')
+        if (!b || b.disabled) return false
+        b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return true
+      })
+      if (!more) break
+      await page.waitForTimeout(300)
+    }
     const t5 = await page.evaluate(readTabsUi)
-    t5.tabs.length === 0 && t5.empty && t5.recentBtn
-      ? ok('全部关闭后显示空状态，且「🕘 最近」仍可用')
-      : bad(`全关后表现不对（页签=${t5.tabs.length} 空状态=${t5.empty} 最近按钮=${t5.recentBtn}）`)
-  } catch (e) {
-    bad(`RT-N13 执行异常：${e.message}`, '检查页签/最近下拉的 DOM 是否改名')
+    t5.prevDisabled === true && t5.nextDisabled === false && t5.recentBtn
+      ? ok('一路回退到最早的文件后「上一个」禁用、「下一个」可用，且「🕘 最近」仍可用')
+      : bad(`历史边界不对（prev=${t5.prevDisabled} next=${t5.nextDisabled} 最近=${t5.recentBtn}）`)
   } finally {
     fs.rmSync(tmpTabs, { recursive: true, force: true })
   }
@@ -1652,6 +1650,121 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N25 执行异常：${e.message}`, '检查信号流向的作用域查找或框内渲染')
     try { fs.rmSync(tmpChain, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N26 编辑区：多页签 → 上一个/下一个文件（浏览历史 + 位置保留）（2026-10-01 新增） ==')
+  // 用户要求："去掉多个页签显示的功能，变成前一个文件和后一个文件两个按钮，切换历史浏览记录的几个文件，
+  // 最好切换的时候还保留上一个文件浏览的行位置。"
+  const tmpNav = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-nav-'))
+  try {
+    // 一个**长文件**（要能滚动才有"行位置"可保留）+ 三个短文件
+    const longLines = []
+    for (let i = 1; i <= 220; i++) longLines.push(`  // line ${i} of long_a ${'x'.repeat(i % 7)}`)
+    fs.writeFileSync(path.join(tmpNav, 'long_a.v'),
+      'module long_a (input wire i_clk, output wire o_ok);\n' + longLines.join('\n')
+      + '\n  assign o_ok = i_clk;\nendmodule\n')
+    for (const n of ['b', 'c', 'd']) {
+      fs.writeFileSync(path.join(tmpNav, `${n}.v`),
+        `module ${n} (input wire i_clk, output wire o_ok);\n  assign o_ok = i_clk;\nendmodule\n`)
+    }
+    await loadProject(tmpNav, 2500)
+    const navState = () => page.evaluate(() => {
+      const nums = Array.from(document.querySelectorAll('.monaco-editor .line-numbers'))
+        .map(e => Number(e.textContent)).filter(n => !isNaN(n) && n > 0)
+      return {
+        cur: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
+        pos: document.querySelector('.file-nav-pos')?.textContent?.trim() ?? null,
+        prevDisabled: document.querySelector('[data-testid=file-prev]')?.disabled ?? null,
+        nextDisabled: document.querySelector('[data-testid=file-next]')?.disabled ?? null,
+        tabCount: document.querySelectorAll('.file-tab').length,
+        topLine: nums.length ? Math.min(...nums) : null,
+      }
+    })
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    const clickNav = async (id) => { await page.click(`[data-testid=${id}]`); await page.waitForTimeout(800) }
+
+    const s0 = await navState()
+    s0.tabCount === 0
+      ? ok('多页签行已去掉（编辑区顶部不再有页签）')
+      : bad(`仍然存在 ${s0.tabCount} 个页签`)
+    s0.prevDisabled === true && s0.nextDisabled === true
+      ? ok(`刚打开工程（历史只有 1 个文件）时「◀ 上一个 / 下一个 ▶」都禁用`)
+      : bad(`边界按钮状态不对（prev=${s0.prevDisabled} next=${s0.nextDisabled}）`)
+    ;(s0.cur || '').length > 0
+      ? ok(`当前文件名显示在按钮旁（「${s0.cur}」）`)
+      : bad('没有显示当前文件名')
+
+    // 依次打开 3 个**与初始文件不同**的文件（初始文件通常是 b.v，同一文件按设计不入历史）
+    const base = s0.cur
+    const seq = []
+    for (const f of ['c.v', 'd.v', 'long_a.v']) {
+      if (f === base) continue
+      await openTree(f)
+      seq.push(f)
+    }
+    const total = seq.length + 1
+    const s1 = await navState()
+    s1.pos === `${total}/${total}` && s1.prevDisabled === false && s1.nextDisabled === true
+      ? ok(`显式打开文件会入历史（位置 ${s1.pos}，「下一个」在末端禁用）`)
+      : bad(`历史位置不对（pos=${s1.pos} prev=${s1.prevDisabled} next=${s1.nextDisabled} seq=${JSON.stringify(seq)}）`)
+    const prevTarget = seq.length >= 2 ? seq[seq.length - 2] : base
+    await clickNav('file-prev'); const s2 = await navState()
+    ;(s2.cur || '').includes(prevTarget) && s2.pos === `${total - 1}/${total}`
+      ? ok(`点「◀ 上一个」回到上一个浏览过的文件（${s2.cur}，${s2.pos}）`)
+      : bad(`「上一个」没有正确回退（${JSON.stringify(s2)}，期望 ${prevTarget}）`)
+    await clickNav('file-next'); const s3 = await navState()
+    ;(s3.cur || '').includes(seq[seq.length - 1]) && s3.pos === `${total}/${total}`
+      ? ok('点「下一个 ▶」能再前进（不是只能在历史里后退）')
+      : bad(`「下一个」没有正确前进（${JSON.stringify(s3)}）`)
+
+    // 浏览器语义：在历史中间打开新文件 → 截断"前进"分支
+    await clickNav('file-prev'); await clickNav('file-prev')
+    const mid = await navState()
+    await openTree('b.v')
+    const branched = await navState()
+    mid.pos === `${total - 2}/${total}` && branched.nextDisabled === true
+      && branched.pos === `${total - 1}/${total - 1}`
+      ? ok(`在历史中间打开新文件会截断"前进"分支（${mid.pos} → ${branched.pos}，「下一个」变禁用）`)
+      : bad(`历史分支截断不对（mid=${mid.pos} 之后=${branched.pos} next=${branched.nextDisabled}）`)
+
+    // 位置保留：长文件滚到下面 → 切走 → 切回
+    await openTree('long_a.v')
+    const editorBox = await page.evaluate(() => {
+      const r = document.querySelector('.monaco-editor')?.getBoundingClientRect()
+      return r ? { x: r.x + r.width / 2, y: r.y + r.height / 2 } : null
+    })
+    await page.mouse.move(editorBox.x, editorBox.y)
+    await page.mouse.wheel(0, 1500)
+    await page.waitForTimeout(1000)
+    const scrolled = await navState()
+    scrolled.topLine !== null && scrolled.topLine > 1
+      ? ok(`长文件已滚动（当前顶部行 ${scrolled.topLine}）`)
+      : bad(`没能让长文件滚动起来（topLine=${scrolled.topLine}）`)
+    await openTree('c.v')
+    const away = await navState()
+    away.topLine === 1
+      ? ok('切到另一个文件时，它从自己的位置（第 1 行）开始，不受上一个文件影响')
+      : bad(`切过去的文件位置不对（topLine=${away.topLine}）`)
+    await clickNav('file-prev')
+    const back = await navState()
+    ;(back.cur || '').includes('long_a.v') && back.topLine === scrolled.topLine
+      ? ok(`切回来保留原来看的行位置（顶部行 ${scrolled.topLine} → ${back.topLine}）`)
+      : bad(`切回来位置没保留（${scrolled.topLine} → ${back.topLine}，cur=${back.cur}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpNav, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N26 执行异常：${e.message}`, '检查浏览历史前后切换或视图状态保存')
+    try { fs.rmSync(tmpNav, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })

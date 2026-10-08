@@ -73,15 +73,20 @@ export default function App() {
   // 以前页签直接列 `Object.keys(files)`，也就是"工程里已加载的全部文件"——
   // 真实工程 66 个文件会全部变成页签，用户找不到刚点开的那一个。
   // 现在 `files` 只作为内容缓存（框图/分析仍依赖它），页签单独维护 + 可关闭 + 最近打开列表。
-  const [openTabs, setOpenTabs] = useState<string[]>([])
+  /**
+   * **浏览历史**（2026-10-01，R28）：页签行已去掉，改用「◀ 上一个 / 下一个 ▶」在历史里前后走。
+   * 只有**显式打开**（文件树 / 检索 / 跳转 / AI）才入历史；用按钮前后切换**不入**历史，
+   * 否则会在两个文件之间来回打转。像浏览器一样：入了新历史会截断"前进"分支。
+   */
+  const [nav, setNav] = useState<{ list: string[]; idx: number }>({ list: [], idx: -1 })
   const [recentFiles, setRecentFiles] = useState<string[]>([])
   // 保存回调要读"最新"的缓冲区与当前页签：不能依赖可能过期的闭包
   const filesRef = useRef(files)
   filesRef.current = files
   const activeFileRef = useRef(activeFile)
   activeFileRef.current = activeFile
-  const openTabsRef = useRef(openTabs)
-  openTabsRef.current = openTabs
+  const navRef = useRef(nav)
+  navRef.current = nav
 
   // 框图视图：框架结构 / 信号流向 / 时钟树 / 复位树（原“跟随”模式已取消）
   const [diagramView, setDiagramView] = useState<DiagramView>('structure')
@@ -160,7 +165,7 @@ export default function App() {
         setIncludeReport(report)
         // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）
         const first = list[0] ?? ''
-        setOpenTabs(first ? [first] : [])
+        setNav(first ? { list: [first], idx: 0 } : { list: [], idx: -1 })
         setRecentFiles(first ? [first] : [])
         setActiveFile(first)
       })
@@ -523,11 +528,9 @@ export default function App() {
 
   // 文件树：点击文件 → 打开到编辑器；未加载的文件按需读入
   // 2026-10-01：所有"打开某个文件"的入口都走 openFile —— 它同时负责开页签、记最近、按需读内容
-  const openFile = useCallback((path: string) => {
+  /** 切到某个文件（读入内容，记 activeFile）；**不动历史** */
+  const activateFile = useCallback((path: string) => {
     if (!path) return
-    clockRef.current.activity()
-    setOpenTabs(prev => prev.includes(path) ? prev : [...prev, path])
-    setRecentFiles(prev => [path, ...prev.filter(x => x !== path)].slice(0, 15))
     setActiveFile(path)
     // 按需读入（真实工程在载入时已全量读过；这里兜住"树里点开尚未加载的文件"）
     setFiles(prev => {
@@ -539,16 +542,41 @@ export default function App() {
     })
   }, [ws])
 
-  /** 关闭页签：只从页签列表移除（内容与"未保存"标记都保留，重新打开可继续保存） */
-  const closeTab = useCallback((f: string) => {
-    const tabs = openTabsRef.current
-    const i = tabs.indexOf(f)
-    if (i < 0) return
-    const next = tabs.filter(x => x !== f)
-    setOpenTabs(next)
-    // 关掉的是当前页签 → 激活右邻居，没有就左邻居
-    if (activeFileRef.current === f) setActiveFile(next[Math.min(i, next.length - 1)] ?? '')
+  /** 记一次浏览历史（同一文件不重复入历史；上限 50 条） */
+  const pushNav = useCallback((path: string) => {
+    setNav(prev => {
+      if (prev.list[prev.idx] === path) return prev
+      const list = [...prev.list.slice(0, prev.idx + 1), path]
+      const capped = list.length > 50 ? list.slice(list.length - 50) : list
+      return { list: capped, idx: capped.length - 1 }
+    })
   }, [])
+
+  /** 上一个 / 下一个浏览过的文件（历史里前后移动，本身不入历史） */
+  const goPrevFile = useCallback(() => {
+    const { list, idx } = navRef.current
+    if (idx <= 0) return
+    setNav({ list, idx: idx - 1 })
+    clockRef.current.activity()
+    activateFile(list[idx - 1])
+  }, [activateFile])
+
+  const goNextFile = useCallback(() => {
+    const { list, idx } = navRef.current
+    if (idx < 0 || idx >= list.length - 1) return
+    setNav({ list, idx: idx + 1 })
+    clockRef.current.activity()
+    activateFile(list[idx + 1])
+  }, [activateFile])
+
+  /** 显式打开文件（文件树 / 检索 / 跳转 / AI）：入历史 + 更新最近列表 + 切过去 */
+  const openFile = useCallback((path: string) => {
+    if (!path) return
+    clockRef.current.activity()
+    pushNav(path)
+    setRecentFiles(prev => [path, ...prev.filter(x => x !== path)].slice(0, 15))
+    activateFile(path)
+  }, [activateFile, pushNav])
 
   // Vibe Coding：AI 代码块写回当前编辑器文件（替换 / 追加）
   // AI 代码块按钮：不直接落盘，而是产生待审修改，代码区立即显示红绿 diff
@@ -720,7 +748,11 @@ export default function App() {
                 // 正是"全部关掉后想找回刚看过的代码"时最顺手的入口，不能跟着一起消失。
                 <EditorPanel
                   key={editorKey}
-                  files={openTabs}
+                  onPrevFile={goPrevFile}
+                  onNextFile={goNextFile}
+                  canPrev={nav.idx > 0}
+                  canNext={nav.idx >= 0 && nav.idx < nav.list.length - 1}
+                  navPos={{ index: nav.idx + 1, total: nav.list.length }}
                   activeFile={activeFile}
                   content={activeFile ? (files[activeFile] ?? '') : ''}
                   onSelectFile={openFile}
@@ -731,9 +763,8 @@ export default function App() {
                   writable={ws.writable}
                   onSave={saveActive}
                   saveStatus={saveStatus}
-                  onCloseFile={closeTab}
                   recentFiles={recentFiles}
-                  hiddenDirty={[...dirtyFiles].filter(f => !openTabs.includes(f)).length}
+                  hiddenDirty={[...dirtyFiles].filter(f => f !== activeFile).length}
                 />
               )}
           </div>

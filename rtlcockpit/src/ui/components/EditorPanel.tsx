@@ -15,13 +15,17 @@ export interface SaveStatus {
 }
 
 interface Props {
-  /** 打开的页签（**不是**工程全部文件——那正是"页签太多找不到"的根因） */
-  files: string[]
   activeFile: string
   content: string
+  /** 切到某个文件（入历史） */
   onSelectFile: (f: string) => void
-  /** 关闭页签（内容与未保存标记都保留，重新打开可继续保存） */
-  onCloseFile: (f: string) => void
+  /** 浏览历史里的上一个 / 下一个文件（2026-10-01，R28：取代多页签） */
+  onPrevFile: () => void
+  onNextFile: () => void
+  canPrev: boolean
+  canNext: boolean
+  /** 历史位置（第几个 / 共几个），显示成 `3/12` */
+  navPos: { index: number; total: number }
   /** 最近打开的文件（按打开时间倒序） */
   recentFiles: string[]
   onChange: (f: string, content: string) => void
@@ -43,6 +47,9 @@ export default function EditorPanel(p: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelsRef = useRef(new Map<string, monaco.editor.ITextModel>())
+  /** 每个文件上次的视图状态（滚动 + 光标）：切回来还停在原来看的那一行（R28） */
+  const viewStatesRef = useRef(new Map<string, monaco.editor.ICodeEditorViewState | null>())
+  const lastFileRef = useRef<string>('')
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const suppressChangeRef = useRef(false)
   const activeFileRef = useRef(p.activeFile)
@@ -51,21 +58,8 @@ export default function EditorPanel(p: Props) {
   const saveRef = useRef(p.onSave)
   saveRef.current = p.onSave
   // 「🕘 最近」下拉
-  const tabsBarRef = useRef<HTMLDivElement>(null)
   const recentRef = useRef<HTMLDivElement>(null)
   const [recentOpen, setRecentOpen] = useState(false)
-
-  // 当前页签必须可见：从框图/「找到我」跳到某个文件时，它的页签往往在滚动区外
-  // ——用户"找不到最近点开的代码"的直接原因。这里只滚页签容器，不动页面。
-  useEffect(() => {
-    const box = tabsBarRef.current
-    const cur = box?.querySelector<HTMLElement>('.file-tab-wrap.active')
-    if (!box || !cur) return
-    if (cur.offsetLeft < box.scrollLeft) box.scrollLeft = cur.offsetLeft
-    else if (cur.offsetLeft + cur.offsetWidth > box.scrollLeft + box.clientWidth) {
-      box.scrollLeft = cur.offsetLeft + cur.offsetWidth - box.clientWidth
-    }
-  }, [p.activeFile, p.files.length])
 
   // 点空白处收下拉
   useEffect(() => {
@@ -108,16 +102,26 @@ export default function EditorPanel(p: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 切换文件：按文件缓存 model
+  // 切换文件：按文件缓存 model，并**按文件保存/恢复视图状态**（滚动位置、光标）
   useEffect(() => {
     const ed = editorRef.current
     if (!ed || !p.activeFile) return
+    // 先把"要离开的这个文件"的视图状态存下来（必须在 setModel 之前）
+    const leaving = lastFileRef.current
+    if (leaving && leaving !== p.activeFile) {
+      viewStatesRef.current.set(leaving, ed.saveViewState())
+    }
+    lastFileRef.current = p.activeFile
     let model = modelsRef.current.get(p.activeFile)
     if (!model) {
       model = monaco.editor.createModel(p.content, languageOfFile(p.activeFile))
       modelsRef.current.set(p.activeFile, model)
     }
     if (ed.getModel() !== model) ed.setModel(model)
+    // 恢复该文件上次的滚动/光标位置；第一次打开则回到第 1 行
+    const vs = viewStatesRef.current.get(p.activeFile)
+    if (vs) ed.restoreViewState(vs)
+    else ed.setPosition({ lineNumber: 1, column: 1 })
     // 点击文件/模块页签后，立即把新 model 的光标位置通知框图；
     // 不能继续沿用上一个文件的 cursor，否则右侧会停留在旧模块。
     p.onCursor(p.activeFile, ed.getPosition()?.lineNumber ?? 1)
@@ -174,34 +178,33 @@ export default function EditorPanel(p: Props) {
 
   return (
     <div className="editor-panel">
-      {/* 页签可以横向滚动，但保存/最近/状态**钉在右侧**不跟着滚（文件多时也够得着） */}
+      {/* 多页签已去掉（2026-10-01，R28）：改成「◀ 上一个 / 下一个 ▶」在浏览历史里前后走 */}
       <div className="file-tabs-row">
-        <div className="file-tabs" ref={tabsBarRef}>
-          {p.files.map(f => {
-            const dirty = p.dirtyFiles.has(f)
-            const active = f === p.activeFile
-            return (
-              <span key={f} className={active ? 'file-tab-wrap active' : 'file-tab-wrap'}>
-                <button className="file-tab" onClick={() => p.onSelectFile(f)}
-                        title={dirty ? `${f}（有未保存改动）` : f}>
-                  {f}{dirty && <span className="dirty-dot">●</span>}
-                </button>
-                <button className="file-tab-close" aria-label={`关闭 ${f}`}
-                        title={dirty
-                          ? '关闭页签（未保存的改动仍在内存里，重新打开可继续保存）'
-                          : '关闭页签'}
-                        onClick={e => { e.stopPropagation(); p.onCloseFile(f) }}>✕</button>
-              </span>
-            )
-          })}
-          {p.files.length === 0 && (
-            <span className="file-tabs-empty">没有打开的页签 —— 在左侧文件树点一个文件</span>
+        <div className="file-nav">
+          <button className="mini-btn" data-testid="file-prev"
+                  disabled={!p.canPrev}
+                  title="上一个浏览过的文件（按浏览历史回退）"
+                  onClick={p.onPrevFile}>◀ 上一个</button>
+          <button className="mini-btn" data-testid="file-next"
+                  disabled={!p.canNext}
+                  title="下一个浏览过的文件（按浏览历史前进）"
+                  onClick={p.onNextFile}>下一个 ▶</button>
+          <span className="file-nav-current" data-testid="file-current"
+                title={p.activeFile || '（没有打开文件）'}>
+            {p.activeFile
+              ? <>{p.activeFile}{p.dirtyFiles.has(p.activeFile) && <span className="dirty-dot">●</span>}</>
+              : <span className="file-tabs-empty">没有打开文件 —— 在左侧文件树点一个文件</span>}
+          </span>
+          {p.navPos.total > 1 && (
+            <span className="file-nav-pos" title="浏览历史里的位置">
+              {p.navPos.index}/{p.navPos.total}
+            </span>
           )}
         </div>
         <div className="file-tabs-actions">
           {p.hiddenDirty > 0 && (
             <span className="save-status dirty"
-                  title="这些文件有未保存改动但页签已关闭；点「🕘 最近」可以找回来继续保存">
+                  title="这些文件有未保存改动（改动仍在内存里）；点「🕘 最近」或左侧文件树找回来继续保存">
               另有 {p.hiddenDirty} 个未保存
             </span>
           )}

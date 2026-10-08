@@ -48,6 +48,8 @@ for f in $CHANGED; do
     rtlcockpit/src/core/flowModules.ts)     need "**RT-M17（模块清单列全）**、RT-N23" ;;
     rtlcockpit/src/core/project.ts)         need "**RT-M18（工程索引自洽 nodesByFile）**、RT-N25、RT-A0*/A1*" ;;
     rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx|rtlcockpit/src/ui/components/DiagramPanel.tsx)
+                                       need "**RT-N13（文件导航/浏览历史）**、RT-N26、RT-N17、RT-N23/N24/N25" ;;
+    rtlcockpit/src/ui/components/EditorPanel.tsx) need "**RT-N13（文件导航）**、**RT-N26（前后切换 + 位置保留）**、RT-N12（保存）**" ;;
                                        need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16/**N18/N19/N20**" ;;
     rtlcockpit/src/core/project.ts)    need "RT-C01…C05（pathId 全树唯一）、RT-F01" ;;
     rtlcockpit/src/core/signalIndex.ts) need "RT-F01…F05、RT-G01…G04、**RT-B12（语句切片）**、**RT-B16（端口声明摘选/可写回）**、RT-N02 双窗可见性" ;;
