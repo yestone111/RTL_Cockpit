@@ -44,6 +44,7 @@ for f in $CHANGED; do
   case "$f" in
     rtlcockpit/src/core/parser/*)      need "RT-B01…B13、**RT-B14/B15（include 跟随 / 宏行）**、RT-C01…C04、摘要哈希（P0-5 会比对；宏行修复会改基线）" ;;
     rtlcockpit/src/core/functionAnalysis.ts) need "**RT-N20（模块功能分析）**" ;;
+    rtlcockpit/src/core/mainline.ts)        need "**RT-M16（信号角色/主线分层）**、RT-N22、RT-N21" ;;
     rtlcockpit/src/ui/App.tsx|rtlcockpit/src/ui/components/FileExplorer.tsx)
                                        need "**RT-N17（include 跟随可见 + 目录默认展开）**、RT-N13/N15/N16/**N18/N19/N20**" ;;
     rtlcockpit/src/core/project.ts)    need "RT-C01…C05（pathId 全树唯一）、RT-F01" ;;

@@ -1356,6 +1356,85 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpConn, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N22 以数据流为主线：主线左右排布 + 配置淡显（2026-10-01 新增） ==')
+  // 用户要求："以数据流为主线，ep_msg_demux 输出的 o_act_data 是主线，后面连接 ep_act_ingress……
+  // 根据数据名称判定哪些是主线（一般带 data）、哪些是配置，用左右的位置关系体现主线流向。"
+  const tmpMain = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-main-'))
+  try {
+    fs.writeFileSync(path.join(tmpMain, 'top.v'), [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] a_data;',
+      '  wire [7:0] b_data;',
+      '  wire cfg_mode;',
+      '  stage_a u_a (.o_data(a_data), .i_clk(clk));',
+      '  stage_b u_b (.i_data(a_data), .o_data(b_data), .i_mode(cfg_mode), .i_clk(clk));',
+      '  stage_c u_c (.i_data(b_data), .i_clk(clk));',
+      '  cfg_reg u_cfg (.o_mode(cfg_mode), .i_clk(clk));',
+      '  assign q = b_data[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    const child = (n, extra) => `module ${n} (input wire i_clk, output wire q${extra});\n  assign q = 1'b0;\nendmodule\n`
+    fs.writeFileSync(path.join(tmpMain, 'a.v'), child('stage_a', ', output wire [7:0] o_data'))
+    fs.writeFileSync(path.join(tmpMain, 'b.v'), child('stage_b', ', input wire [7:0] i_data, output wire [7:0] o_data, input wire i_mode'))
+    fs.writeFileSync(path.join(tmpMain, 'c.v'), child('stage_c', ', input wire [7:0] i_data'))
+    fs.writeFileSync(path.join(tmpMain, 'cfg.v'), child('cfg_reg', ', output wire o_mode'))
+    await loadProject(tmpMain, 2500)
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node'))
+        .find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'top')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === '+')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const info = await page.evaluate(() => {
+      const svg = document.querySelector('.diagram-svg')
+      const nodeOf = (label) => {
+        const g = Array.from(svg.querySelectorAll('g.node'))
+          .find(x => (x.querySelector('text')?.textContent.trim() ?? '').startsWith(label))
+        if (!g) return null
+        const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(g.getAttribute('transform') ?? '')
+        return m ? { x: Number(m[1]), y: Number(m[2]) } : null
+      }
+      return {
+        a: nodeOf('u_a'), b: nodeOf('u_b'), c: nodeOf('u_c'), cfg: nodeOf('u_cfg'),
+        mainline: Array.from(svg.querySelectorAll('g.struct-conn.mainline'))
+          .map(g => ({ title: g.querySelector('title')?.textContent ?? '', arrow: !!g.querySelector('path[marker-end]') })),
+        secondary: svg.querySelectorAll('g.struct-conn:not(.mainline)').length,
+        dashedLinks: svg.querySelectorAll('path[stroke-dasharray="4 4"]').length,
+      }
+    })
+    const chain = info.a && info.b && info.c
+      ? info.a.x < info.b.x && info.b.x < info.c.x : false
+    chain
+      ? ok(`主线实例按数据流**从左到右**排开（u_a ${info.a.x} < u_b ${info.b.x} < u_c ${info.c.x}）`)
+      : bad(`主线没有按左右排布（${JSON.stringify({ a: info.a, b: info.b, c: info.c })}）`)
+    info.mainline.length === 2 && info.mainline.every(m => m.arrow)
+      ? ok(`主线画成**实线箭头**且有 ${info.mainline.length} 条（${info.mainline.map(m => m.title.split(':')[0]).join('、')}）`)
+      : bad(`主线连线不对（${JSON.stringify(info.mainline)}）`)
+    info.secondary > 0
+      ? ok(`配置/握手类连线单独淡显（${info.secondary} 条，不抢主线）`)
+      : bad('配置类连线一条都没有（应存在但淡显）')
+    info.dashedLinks > 0
+      ? ok('父模块与子模块的**包含关系画成虚线**（按你的口径）')
+      : bad('包含关系没有画成虚线')
+    info.cfg && info.a && info.cfg.y > info.a.y
+      ? ok('非主线实例（配置寄存器）排在主线**下方**，不占主干')
+      : bad(`配置实例位置不对（cfg=${JSON.stringify(info.cfg)} a=${JSON.stringify(info.a)}）`)
+    await page.click('[data-testid=toggle-conns]')
+    await page.waitForTimeout(600)
+    const off = await page.evaluate(() => document.querySelectorAll('g.struct-conn').length)
+    off === 0 ? ok('关掉连线开关后主线也一起隐藏（可清屏）') : bad(`关掉后仍有 ${off} 条`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpMain, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N22 执行异常：${e.message}`, '检查主线布局或连线样式')
+    try { fs.rmSync(tmpMain, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

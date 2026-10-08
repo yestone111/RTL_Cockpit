@@ -33,6 +33,9 @@ import { AGENT_TOOL_SCHEMAS, runAgentTool } from '../src/core/agentTools'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, parseAnalysisResponse, parseStoredFunctions,
 } from '../src/core/functionAnalysis'
+import {
+  classifySignalRole, orderInstancesByMainline, splitEdgesByRole, type SignalRole,
+} from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -1979,6 +1982,78 @@ function statementSliceChecks() {
  * 事实：`analyzeModuleConnections` 早算出了这条边，但只被"信号流向"视图用（还要三个条件才画）；
  * 结构视图只画层次。现在结构视图也对"已展开、两端都可见"的实例画 data 连线。
  */
+/**
+ * 数据主线判定与分层（2026-10-01，R24）。
+ *
+ * 用户要求："以数据流为主线……根据数据名称判定哪些是主线（一般带 data）、哪些是配置，
+ * 用左右的位置关系体现主线流向。"
+ * 真实工程实测（ep_fpga_top）：3 条带 data 的边串成 4 级链
+ *   i_ep_msg_demux --act_data--> i_ep_act_ingress --x_wr_data--> i_tc_quad --ur_ye_wdata--> i_ep_up_result
+ */
+function mainlineChecks() {
+  console.log('== 数据主线：按名字判定角色 + 按数据流分层（R24） ==')
+  // ① 名字分类
+  const cases: [string, SignalRole][] = [
+    ['o_act_data', 'data'], ['i_act_data', 'data'], ['x_wr_data', 'data'],
+    ['ur_ye_wdata', 'data'], ['rtn_data', 'data'], ['payload_q', 'data'],
+    ['i_dout', 'data'], ['din', 'data'],
+    ['i_clk', 'clock'], ['aclk', 'clock'], ['clk_100m', 'clock'],
+    ['i_rst_n', 'reset'], ['rstn', 'reset'], ['tc_nap_rstn', 'reset'], ['reset_n', 'reset'],
+    ['o_cfg_valid', 'config'], ['cfg_run_start', 'config'], ['cfg_token_total', 'config'],
+    ['mode_sel', 'config'], ['threshold_lo', 'config'], ['param_w', 'config'], ['wr_addr', 'config'],
+    ['o_act_valid', 'handshake'], ['i_ready', 'handshake'], ['act_sof', 'handshake'],
+    ['act_eof', 'handshake'], ['act_token_id', 'handshake'], ['qmask_we', 'handshake'],
+    ['foobar', 'other'],
+  ]
+  const wrong = cases.filter(([n, want]) => classifySignalRole(n) !== want)
+    .map(([n, want]) => `${n}: 期望 ${want} 得到 ${classifySignalRole(n)}`)
+  check(`信号角色按名字判定正确（${cases.length} 个用例：data/clock/reset/config/handshake/other）`,
+    wrong.length === 0, wrong.join('；'))
+  check('配置里带 data 的不会被误判成主线（如 cfg_data_width）',
+    classifySignalRole('cfg_data_width') === 'config', classifySignalRole('cfg_data_width'))
+  check('复位里带 data 的不会被误判（如 rst_data_n）',
+    classifySignalRole('rst_data_n') === 'reset', classifySignalRole('rst_data_n'))
+
+  // ② 真实工程的那 4 级链：给同样的 4 个实例与 3 条数据边，应得到 level 0/1/2/3
+  const inst = ['i_ep_msg_demux', 'i_ep_act_ingress', 'i_tc_quad', 'i_ep_up_result', 'i_ep_cfg_regs']
+  const mk = (from: string, to: string, signal: string, kind: 'data' | 'other' = 'data'): ConnectionEdge =>
+    ({ fromInstance: from, fromPort: `o_${signal}`, toInstance: to, toPort: `i_${signal}`, signal, kind })
+  const edges: ConnectionEdge[] = [
+    mk('i_ep_msg_demux', 'i_ep_act_ingress', 'act_data'),
+    mk('i_ep_act_ingress', 'i_tc_quad', 'x_wr_data'),
+    mk('i_tc_quad', 'i_ep_up_result', 'ur_ye_wdata'),
+    mk('i_ep_cfg_regs', 'i_ep_act_ingress', 'cfg_run_start', 'other'),
+    mk('i_ep_msg_demux', 'i_ep_act_ingress', 'act_valid', 'other'),
+  ]
+  const ord = orderInstancesByMainline(inst, edges)
+  const lv = (n: string) => ord.level.get(n)
+  check('主线按数据流分层：demux(0) → act_ingress(1) → tc_quad(2) → up_result(3)',
+    lv('i_ep_msg_demux') === 0 && lv('i_ep_act_ingress') === 1
+      && lv('i_tc_quad') === 2 && lv('i_ep_up_result') === 3 && ord.maxLevel === 3,
+    JSON.stringify([...ord.level]))
+  check('不在主线上的实例（配置寄存器）不带层号，单独归入 rest 排在后面',
+    !ord.level.has('i_ep_cfg_regs') && ord.rest.includes('i_ep_cfg_regs'), JSON.stringify(ord.rest))
+  check('主线顺序严格从左到右（level 递增）',
+    ord.mainline.map(n => ord.level.get(n)).join(',') === '0,1,2,3', ord.mainline.join(' → '))
+  check('配置/握手边不进主线（只留 3 条数据边）',
+    splitEdgesByRole(edges).mainline.length === 3 && splitEdgesByRole(edges).secondary.length === 2,
+    JSON.stringify({ m: splitEdgesByRole(edges).mainline.length, s: splitEdgesByRole(edges).secondary.length }))
+
+  // ③ 最长路径语义：A→C 与 A→B→C 同时存在时，C 必须在 B 右边
+  const diamond: ConnectionEdge[] = [
+    mk('a', 'c', 'data_direct'), mk('a', 'b', 'data_ab'), mk('b', 'c', 'data_bc'),
+  ]
+  const d = orderInstancesByMainline(['a', 'b', 'c'], diamond)
+  check('有跨级捷径时仍取最长路径（c 在 b 后面，不会与 b 同列）',
+    (d.level.get('c') ?? 0) > (d.level.get('b') ?? 0), JSON.stringify([...d.level]))
+
+  // ④ 鲁棒性：自环 / 菱形 / 反馈环不死循环
+  const cyclic: ConnectionEdge[] = [mk('x', 'x', 'data_self'), mk('y', 'z', 'data_yz'), mk('z', 'y', 'data_zy')]
+  const cy = orderInstancesByMainline(['x', 'y', 'z'], cyclic)
+  check('自环与反馈环不会死循环（仍能给出层号）',
+    cy.level.has('y') && cy.level.has('z') && !cy.level.has('x'), JSON.stringify([...cy.level]))
+}
+
 function structureConnectionChecks() {
   console.log('== 结构框图的实例间连线（R23） ==')
   const src = [
@@ -2632,6 +2707,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  mainlineChecks()
   structureConnectionChecks()
   functionAnalysisChecks()
   agentToolChecks()
