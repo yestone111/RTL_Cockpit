@@ -18,7 +18,9 @@ import {
   buildProjectSearchContext, extractSearchTerms, searchProject,
   type ProjectSearchResult,
 } from '../../core/projectSearch'
-import { AGENT_TOOL_SCHEMAS, runAgentTool, type AgentToolResult } from '../../core/agentTools'
+import {
+  AGENT_TOOL_SCHEMAS, duplicateCallNotice, runAgentTool, toolCallKey, type AgentToolResult,
+} from '../../core/agentTools'
 import type { Project } from '../../core/project'
 import type { VibeToolCall } from '../../core/vibeRequest'
 
@@ -81,6 +83,10 @@ export default function VibeChat(p: Props) {
   // 初始先用离线占位，health 检查完成后自动切换为真实后端。
   // DSH 重启/网络瞬断时探测可能失败，因此离线状态下自动重试（退避），
   // 也可点击状态灯手动立即重连 —— 避免一次失败就永久锁死“离线演示”。
+/** 到顶收尾时附给模型的一句话（实测有效：不带工具 + 明确要求作答 → 会给出带出处的结论） */
+const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工具，直接基于上面已经读到的内容给出结论与依据；'
+  + '如信息不足请明确说明还缺什么。）'
+
   const [provider, setProvider] = useState<ChatProvider>(() => OfflineChatProvider)
   const [connecting, setConnecting] = useState(false)
   const reconnectAttempt = useRef(0)
@@ -129,6 +135,8 @@ export default function VibeChat(p: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(p.projectRoot))
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
+  /** 「停止」：中止本轮（含 agent 循环里在飞的请求）。R29 新增 —— 长循环以前只能干等 */
+  const abortRef = useRef<AbortController | null>(null)
   /** 本轮已等待秒数（等待指示必须能看出"还在动"，否则用户分不清卡死还是在回复） */
   const [elapsed, setElapsed] = useState(0)
   /**
@@ -249,22 +257,39 @@ export default function VibeChat(p: Props) {
     }
 
     /**
-     * 原生工具 + agent 循环（2026-10-01）。
+     * 原生工具 + agent 循环（2026-10-01；步数上限与收尾见 R29）。
      *
      * 每一"步"= 一次模型调用：模型要么直接回答（没有工具调用 → 退出循环），
      * 要么请求若干工具 → 我们**在本地执行**（工程文件在内存里，写操作走既有围栏）
      * → 把 assistant(带 toolCalls) 与 tool(结果) 追加进 `extra` 后再问一次。
-     * 步数上限由配置决定（默认 6），达到上限就在气泡里如实说明。
+     *
+     * 三条保护（用户报"已达工具步数上限（6 步）"之后加的，实测很有必要：
+     * 真实模型面对稍宽的问题会连续 6–8 步**只调工具、一个字都不输出**）：
+     *   ① 上限默认 12（配置可调），
+     *   ② **到顶后强制收尾**：不再下发工具、并明确要求"直接作答"，保证用户一定拿到答复
+     *      （而不是只看到一个"已达上限"的提示）；
+     *   ③ 同一工具 + 同参数的**重复调用短路**，不白烧一步。
+     * 另外提供「停止」：`abortRef` 中断在飞的请求，循环在下一次迭代前退出。
      */
     const useTools = vc.agentTools === true
-    const maxSteps = Math.max(1, Math.min(20, vc.agentMaxSteps ?? 6))
+    const maxSteps = Math.max(1, Math.min(20, vc.agentMaxSteps ?? 12))
     const extra: ToolRound[] = []
+    const seenCalls = new Map<string, string>()
+    const abort = new AbortController()
+    abortRef.current = abort
     toolLogRef.current = []
     setToolLog([])
     try {
+      let stepsUsed = 0
+      let stopNoted = false
+      /** 循环退出时**模型是否仍在要工具**（= 因达上限或用户停止而退出，而不是自己答完了） */
+      let pendingTools = false
       for (let step = 1; step <= maxSteps; step++) {
+        if (abort.signal.aborted) break
+        stepsUsed = step
         const roundReq = {
           ...req,
+          signal: abort.signal,
           tools: useTools ? AGENT_TOOL_SCHEMAS : undefined,
           extraMessages: extra.length > 0 ? extra : undefined,
         }
@@ -289,13 +314,19 @@ export default function VibeChat(p: Props) {
               setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, meta: chunk.meta } : m))
             }
           } else if (chunk.type === 'error') {
-            setMessages(prev => prev.map(m =>
-              m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
+            // 用户点了「停止」时，provider 会把 fetch 的 AbortError 转成 error 帧
+            // （message 形如 "signal is aborted without reason"）—— 这不是失败，不写 ⚠️，
+            // 循环结束后统一写"已停止"（R29 实测踩到）。
+            if (!abort.signal.aborted) {
+              setMessages(prev => prev.map(m =>
+                m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
+            }
           }
         }
-        // 没有工具调用 → 模型直接给了答案，循环结束
-        if (calls.length === 0) break
-        if (!useTools) break
+        // 没有工具调用 → 模型直接给了答案，循环结束（**不需要**收尾请求）
+        if (calls.length === 0) { pendingTools = false; break }
+        if (!useTools) { pendingTools = false; break }
+        pendingTools = true
         // 记下这一轮的 assistant（含工具调用），下一轮必须原样带回（模型要对上 call id）
         extra.push({ role: 'assistant', content: roundText, toolCalls: calls })
         for (const c of calls) {
@@ -304,37 +335,82 @@ export default function VibeChat(p: Props) {
             step, name: c.name, args: c.arguments, preview: '', running: true,
           }]
           setToolLog(toolLogRef.current)
+          const callKey = toolCallKey(c.name, c.arguments)
+          const cached = seenCalls.get(callKey)
           let result: AgentToolResult
           try {
-            result = await runAgentTool(c.name, c.arguments, {
-              files: p.projectFiles,
-              project: p.project ?? undefined,
-              activeFile: p.activeFile || undefined,
-              root: p.projectRoot,
-              writable: p.writable,
-              createFile: p.onCreateFile,
-            })
+            result = cached !== undefined
+              ? { text: `${duplicateCallNotice(c.name)}\n\n${cached}` }
+              : await runAgentTool(c.name, c.arguments, {
+                files: p.projectFiles,
+                project: p.project ?? undefined,
+                activeFile: p.activeFile || undefined,
+                root: p.projectRoot,
+                writable: p.writable,
+                createFile: p.onCreateFile,
+              })
           } catch (e) {
             result = { text: `工具执行异常：${e instanceof Error ? e.message : String(e)}`, isError: true }
           }
+          if (cached === undefined && !result.isError) seenCalls.set(callKey, result.text)
           extra.push({ role: 'tool', content: result.text, toolCallId: c.id, isError: result.isError })
           const preview = result.text.replace(/\s+/g, ' ').slice(0, 160)
           toolLogRef.current = toolLogRef.current.map((t, i) =>
             i === logIdx ? { ...t, preview, isError: result.isError, running: false } : t)
           setToolLog(toolLogRef.current)
         }
-        if (step === maxSteps) {
-          setMessages(prev => prev.map(m => m.id === assistantId
-            ? { ...m, content: m.content + `\n\n⚠️ 已达工具步数上限（${maxSteps} 步），如需继续请再问一句。` }
-            : m))
+      }
+      // ---- 强制收尾（R29）：**因达上限而退出**（模型仍在要工具）时，
+      // 再问一次"不带工具、直接作答"，保证用户一定拿到答复 ----
+      if (useTools && pendingTools && !abort.signal.aborted) {
+        setCtxBrief(prev => `${prev}${prev ? ' · ' : ''}收尾作答（不再调用工具）`)
+        const wrapReq = {
+          ...req,
+          signal: abort.signal,
+          tools: undefined,
+          extraMessages: [...extra, { role: 'user' as const, content: WRAP_UP_NOTE }],
         }
+        for await (const chunk of provider.stream(wrapReq)) {
+          if (chunk.type === 'delta') {
+            setMessages(prev => prev.map(m =>
+              m.id === assistantId ? { ...m, content: m.content + chunk.text } : m))
+          } else if (chunk.type === 'usage') {
+            const u = chunk.usage
+            setMessages(prev => prev.map(m => m.id === assistantId
+              ? { ...m, tokens: { input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadTokens, estimated: false } }
+              : m))
+          } else if (chunk.type === 'error') {
+            if (!abort.signal.aborted) {
+              setMessages(prev => prev.map(m =>
+                m.id === assistantId ? { ...m, content: m.content + `\n⚠️ ${chunk.message}` } : m))
+            }
+          }
+        }
+        setMessages(prev => prev.map(m => m.id === assistantId
+          ? { ...m, content: m.content + `\n\nℹ️ 本轮已用 ${stepsUsed} 步工具（达上限 ${maxSteps} 步）`
+            + '，以上答复基于已读到的内容。想继续深挖可以再问一句，或在配置页把「工具最大步数」调大。' }
+          : m))
+      }
+      if (abort.signal.aborted && !stopNoted) {
+        stopNoted = true
+        setMessages(prev => prev.map(m => m.id === assistantId
+          ? { ...m, content: m.content + '\n\n（已按你的要求停止本轮。）' }
+          : m))
       }
     } catch (e) {
-      // 2026-10-01：provider.stream 抛异常以前会直接冒出去（未捕获）——
-      // 气泡永远空着、也没有任何提示，用户只能猜"是不是死了"。现在如实写进气泡。
-      const msg = e instanceof Error ? e.message : String(e)
-      setMessages(prev => prev.map(m => m.id === assistantId
-        ? { ...m, content: m.content + `\n⚠️ 请求失败：${msg}` } : m))
+      // 用户点了「停止」→ fetch 被 abort，异常是 AbortError（message 常是
+      // "signal is aborted without reason"）。这**不是失败**，要如实说成"已停止"，
+      // 否则用户会看到一个莫名其妙的报错（R29 实测踩到）。
+      if (abort.signal.aborted) {
+        setMessages(prev => prev.map(m => m.id === assistantId
+          ? { ...m, content: m.content + '\n\n（已按你的要求停止本轮。）' } : m))
+      } else {
+        // 2026-10-01：provider.stream 抛异常以前会直接冒出去（未捕获）——
+        // 气泡永远空着、也没有任何提示，用户只能猜"是不是死了"。现在如实写进气泡。
+        const msg = e instanceof Error ? e.message : String(e)
+        setMessages(prev => prev.map(m => m.id === assistantId
+          ? { ...m, content: m.content + `\n⚠️ 请求失败：${msg}` } : m))
+      }
     } finally {
       setMessages(prev => prev.map(m => {
         if (m.id !== assistantId) return m
@@ -350,6 +426,7 @@ export default function VibeChat(p: Props) {
             : { input: m.tokens?.input, output: estimateTokens(m.content), estimated: true },
         }
       }))
+      abortRef.current = null
       setSending(false)
     }
   }
@@ -621,6 +698,11 @@ export default function VibeChat(p: Props) {
                 }
               }}
             />
+            {sending && (
+              <button className="mini-btn" data-testid="vibe-stop"
+                      title="停止本轮（含正在进行的工具步骤）"
+                      onClick={() => abortRef.current?.abort()}>停止</button>
+            )}
             <button className="mini-btn primary" disabled={sending || !input.trim()} onClick={() => void send()}>
               {sending ? '生成中…' : '发送'}
             </button>

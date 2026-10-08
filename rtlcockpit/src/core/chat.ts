@@ -84,11 +84,13 @@ export interface ChatTurnRequest {
    * 两条链路（估算/离线的 wire 与进程内真实请求）都要带上，估算才准。
    */
   extraMessages?: {
-    role: 'assistant' | 'tool'
+    role: 'assistant' | 'tool' | 'user'
     content: string
     toolCalls?: { id: string; name: string; arguments: string }[]
     toolCallId?: string
   }[]
+  /** 中止信号（仅客户端用：不进请求体，用于「停止」按钮中断本轮循环） */
+  signal?: AbortSignal
 }
 
 export type ChatStreamChunk =

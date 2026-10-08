@@ -27,7 +27,9 @@ import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlo
 import {
   buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
 } from '../src/core/projectSearch'
-import { AGENT_TOOL_SCHEMAS, runAgentTool } from '../src/core/agentTools'
+import {
+  AGENT_TOOL_SCHEMAS, duplicateCallNotice, runAgentTool, toolCallKey,
+} from '../src/core/agentTools'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, parseAnalysisResponse, parseStoredFunctions,
 } from '../src/core/functionAnalysis'
@@ -533,6 +535,14 @@ function configMigrationChecks() {
   check('用户手改过的 off 不被迁移（尊重显式选择）', loadConfig().vibeChat.includeFileMode === 'off')
   store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.0', vibeChat: { includeFileMode: 'cursor' } }))
   check('当前版本自选 cursor 不再被迁移', loadConfig().vibeChat.includeFileMode === 'cursor')
+
+  // ---- 1.7.2（2026-10-01）：原生工具步数默认 6 → 12（用户报"已达工具步数上限（6 步）"） ----
+  // 实测（真实模型 + 真实工程）：稍宽的问题会让模型连续 6–8 步只调工具、0 字输出，6 步不够。
+  check('默认配置工具步数为 12（1.7.2+）', defaultConfig().vibeChat.agentMaxSteps === 12)
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.1', vibeChat: { agentMaxSteps: 6 } }))
+  check('1.7.1 的旧默认步数 6 → 迁移为 12', loadConfig().vibeChat.agentMaxSteps === 12)
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.1', vibeChat: { agentMaxSteps: 20 } }))
+  check('用户手改过的步数（20）不被迁移覆盖', loadConfig().vibeChat.agentMaxSteps === 20)
 
   // ---- 1.7.1（2026-10-01）：上下文预算默认 12000 → 64000（用户报"看不到代码"） ----
   check('默认配置上下文预算为 64000（1.7.1+）', defaultConfig().vibeChat.maxContextTokens === 64000)
@@ -2258,6 +2268,34 @@ function functionAnalysisChecks() {
   check('缺 text 的条目被丢弃', Object.keys(parseStoredFunctions(JSON.stringify({ k: { at: 1 } }))).length === 0)
 }
 
+/**
+ * 工具循环的三条保护（2026-10-01，R29）。
+ *
+ * 用户报："vibe coding 问问题，弹出 ⚠️ 已达工具步数上限（6 步）"。
+ * 实测（真实模型 + 真实工程）：一个稍宽的问题会让模型连续 6–8 步**只调工具、一个字都不输出**，
+ * 6 步不够；而到顶后只是提示一句，模型**没有机会作答**。修法：默认步数 6→12、
+ * 到顶后强制收尾（不下发工具 + 明确要求作答）、同一调用重复则短路。
+ */
+function agentCapChecks() {
+  console.log('== 工具循环保护：重复调用短路 / 步数上限迁移（R29） ==')
+  // ① 重复调用指纹：同名同参 → 同一个键（键序不同也算同一次）
+  check('同一工具 + 同一参数（键序不同）视为重复调用',
+    toolCallKey('read_file', '{"path":"a.v","start":1,"end":9}')
+      === toolCallKey('read_file', '{"end":9,"start":1,"path":"a.v"}'),
+    `${toolCallKey('read_file', '{"path":"a.v","start":1}')} vs ${toolCallKey('read_file', '{"start":1,"path":"a.v"}')}`)
+  check('参数不同 → 不是重复调用',
+    toolCallKey('read_file', '{"path":"a.v"}') !== toolCallKey('read_file', '{"path":"b.v"}'))
+  check('工具名不同 → 不是重复调用（即使参数一样）',
+    toolCallKey('read_file', '{"q":"x"}') !== toolCallKey('search_project', '{"q":"x"}'))
+  check('非法 JSON 参数退化成原文比较（不抛异常）',
+    toolCallKey('x', 'not-json') === toolCallKey('x', 'not-json')
+      && toolCallKey('x', undefined) === toolCallKey('x', null))
+  check('重复调用给出的是"跳过重复执行"的提示（而不是静默或再执行一次）',
+    duplicateCallNotice('read_file').includes('已跳过重复执行')
+      && duplicateCallNotice('read_file').includes('read_file'))
+
+}
+
 function agentToolChecks() {
   console.log('== 原生工具（agent）：schema / 执行 / 边界 / 协议 ==')
   const files: Record<string, string> = {
@@ -2802,6 +2840,7 @@ async function main() {
   flowViewChecks()
   mainlineChecks()
   functionAnalysisChecks()
+  agentCapChecks()
   agentToolChecks()
   attachScopeChecks()
   portSnippetChecks()

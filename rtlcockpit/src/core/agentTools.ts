@@ -142,6 +142,34 @@ function parseArgs(raw: string): { ok: true; args: Record<string, unknown> } | {
 }
 
 /** 路径规范化 + 安全校验：只允许工程内相对路径 */
+/**
+ * 工具调用的"指纹"（2026-10-01，R29）：同名 + 同参数视为**重复调用**。
+ *
+ * 背景：agent 循环里模型有时会重复要同一份内容（尤其在上限附近），白烧一步。
+ * 参数按 **键排序** 后序列化 —— 模型偶尔会换个键序发同样的参数。
+ */
+export function toolCallKey(name: string, rawArgs: string | undefined | null): string {
+  let normalized = (rawArgs ?? '').trim()
+  try {
+    const parsed = JSON.parse(normalized) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const kv = Object.entries(parsed as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([k, v]) => [k, v] as const)
+      normalized = JSON.stringify(Object.fromEntries(kv))
+    }
+  } catch {
+    // 参数不是合法 JSON（模型偶发）：退化成原文比较
+  }
+  return `${name}::${normalized}`
+}
+
+/** 重复调用时给模型的提示（而不是再执行一次） */
+export function duplicateCallNotice(name: string): string {
+  return `（本次 ${name} 的调用与此前完全相同，已跳过重复执行；结果同上。`
+    + '如果信息已足够，请直接给出结论。）'
+}
+
 export function normalizeProjectPath(raw: unknown): { ok: true; path: string } | { ok: false; error: string } {
   const p = typeof raw === 'string' ? raw.trim().replace(/^\.\//, '') : ''
   if (!p) return { ok: false, error: '缺少 path 参数' }

@@ -157,7 +157,9 @@ const readScopeUi = () => {
 
 /** 读取 Vibe 对话的等待/生成状态（RT-N14 用） */
 const readVibeUi = () => {
-  const btn = document.querySelector('.vibe-input .mini-btn')
+  // 注意：2026-10-01（R29）起生成中会在发送按钮**前面**多一个「停止」按钮，
+  // 所以必须按 `.primary` 取发送按钮，不能取第一个 `.mini-btn`。
+  const btn = document.querySelector('.vibe-input .mini-btn.primary')
   return {
     thinking: !!document.querySelector('.vibe-thinking'),
     role: document.querySelector('.vibe-thinking')?.getAttribute('role') ?? null,
@@ -744,6 +746,12 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       ;(w.badge || '').includes('等待') && (w.sendBtn || '').includes('生成中') && w.sendDisabled === true
         ? ok(`等待中同时给出计时徽标「${w.badge}」并把发送按钮置为「${w.sendBtn}」`)
         : bad(`等待中的辅助指示不完整（徽标=${w.badge} 按钮=${w.sendBtn} 禁用=${w.sendDisabled}）`)
+      // R29：等待期间还必须能「停止」（长工具循环以前只能干等）
+      const stopBtn = await page.evaluate(() =>
+        document.querySelector('[data-testid=vibe-stop]')?.textContent?.trim() ?? null)
+      stopBtn === '停止'
+        ? ok('等待期间提供「停止」按钮（长循环可随时中断）')
+        : bad(`等待期间没有「停止」按钮（${stopBtn}）`)
 
       // ② 收到回复：指示消失、正文上屏、按钮回到「发送」
       //    注意不能用"按钮是否禁用"判断回合结束——发送后输入框被清空，按钮本就该禁用
@@ -1765,6 +1773,126 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N26 执行异常：${e.message}`, '检查浏览历史前后切换或视图状态保存')
     try { fs.rmSync(tmpNav, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N27 工具循环：到顶强制收尾作答 + 重复调用短路 + 停止（2026-10-01 新增） ==')
+  // 用户报："vibe coding 问问题，弹出 ⚠️ 已达工具步数上限（6 步），如需继续请再问一句。"
+  // 实测：真实模型面对稍宽的问题会连续 6–8 步只调工具、0 字输出；到顶后只是提示 → 用户拿不到答复。
+  // 修法：默认 12 步 + **到顶强制收尾**（不下发工具 + 明确要求作答）+ 重复调用短路 + 停止按钮。
+  const tmpCap = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-cap-'))
+  try {
+    fs.writeFileSync(path.join(tmpCap, 'only.v'),
+      'module only (input wire i_clk, output wire o_ok);\n  wire w_x;\n  assign w_x = i_clk;\n  assign o_ok = w_x;\nendmodule\n')
+    // 步数上限压到 2，快速逼近上限；打开原生工具
+    await loadProject(tmpCap, 2000)
+    const cfgKey = Object.keys(await page.evaluate(() => Object.keys(localStorage)))
+      .find(k => k.includes('rtlcockpit') && k.includes('config')) || 'rtlcockpit.config'
+    await page.evaluate(([k]) => {
+      const raw = localStorage.getItem(k)
+      const v = raw ? JSON.parse(raw) : {}
+      v.vibeChat = { ...(v.vibeChat || {}), agentTools: true, agentMaxSteps: 2, projectSearch: false }
+      localStorage.setItem(k, JSON.stringify(v))
+    }, [cfgKey])
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+
+    const bodies = []
+    let slowMs = 0
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      let body = null
+      try { body = route.request().postDataJSON() } catch { /* ignore */ }
+      bodies.push(body)
+      if (slowMs > 0) await new Promise(r => setTimeout(r, slowMs))
+      const hasTools = !!body && Array.isArray(body.tools) && body.tools.length > 0
+      if (hasTools) {
+        // 有工具面 → **永远只回工具调用**（模拟"只调工具不输出文本"的真实行为）
+        const frames = [{
+          type: 'tool-call', id: `c${bodies.length}`, name: 'read_file',
+          arguments: JSON.stringify({ path: 'only.v', start: 1, end: 5 }),
+        }, { type: 'done' }]
+        await route.fulfill({
+          status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+          body: ndjsonFrames(frames),
+        })
+        return
+      }
+      // 收尾请求（不下发工具）→ 给正文
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '结论：这是收发一体的最小模块（桩收尾答复）。' }, { type: 'done' }]),
+      })
+    })
+    const ask = async (q) => {
+      await page.fill('.vibe-input textarea', q)
+      await page.click('.vibe-input .mini-btn.primary')
+      await page.waitForFunction(() => {
+        const b = document.querySelector('.vibe-input .mini-btn.primary')
+        return b && b.textContent.includes('发送')
+      }, null, { timeout: 60000 })
+      await page.waitForTimeout(600)
+    }
+    const bubble = () => page.evaluate(() => {
+      const nodes = Array.from(document.querySelectorAll('.vibe-msg'))
+      const last = nodes[nodes.length - 1]
+      return {
+        text: last ? last.textContent : '',
+        toolRows: document.querySelectorAll('.vibe-tool-row').length,
+      }
+    })
+
+    await ask('这个模块干什么？')
+    const withTools = bodies.filter(b => b && Array.isArray(b.tools) && b.tools.length > 0)
+    const noTools = bodies.filter(b => b && (!b.tools || b.tools.length === 0))
+    withTools.length === 2
+      ? ok(`按配置的上限跑满工具步数（${withTools.length} 步，每步都申请工具）`)
+      : bad(`工具步数不对（${withTools.length}，期望 2）`)
+    noTools.length === 1
+      ? ok(`到顶后**自动追加一次不带工具的收尾请求**（bodies=${bodies.length}：${withTools.length} 带工具 + 1 收尾）`)
+      : bad(`没有发出收尾请求（不带工具的请求数=${noTools.length}，总请求=${bodies.length}）`)
+    const wrapMsgs = JSON.stringify(noTools[0]?.messages ?? [])
+    wrapMsgs.includes('不要再调用任何工具')
+      ? ok('收尾请求里明确写了"不要再调用任何工具，直接作答"')
+      : bad('收尾请求缺少"直接作答"的指示')
+    const b1 = await bubble()
+    b1.text.includes('桩收尾答复')
+      ? ok('收尾作答的正文进了气泡（用户拿到的是答复，不是干巴巴的上限警告）')
+      : bad(`气泡里没有收尾答复（${b1.text.slice(-120)}）`)
+    b1.text.includes('本轮已用 2 步工具')
+      ? ok('气泡尾部如实说明用了多少步工具、并指向配置项')
+      : bad(`气泡尾部没有步数说明（${b1.text.slice(-160)}）`)
+    b1.text.includes('已跳过重复执行')
+      ? ok('同一步骤里的重复调用被短路（工具结果里带"已跳过重复执行"提示，不白烧一步）')
+      : bad(`重复调用没有被短路（${b1.text.slice(-200)}）`)
+
+    // ---- 停止按钮：慢桩流下点「停止」，循环应立刻收手 ----
+    bodies.length = 0
+    slowMs = 800
+    await page.fill('.vibe-input textarea', '再问一次（测停止）')
+    await page.click('.vibe-input .mini-btn.primary')
+    await page.waitForSelector('[data-testid=vibe-stop]', { timeout: 10000 })
+    await page.waitForTimeout(1200)
+    const stopVisible = await page.evaluate(() => !!document.querySelector('[data-testid=vibe-stop]'))
+    stopVisible ? ok('生成期间出现「停止」按钮') : bad('生成期间没有「停止」按钮')
+    await page.click('[data-testid=vibe-stop]')
+    await page.waitForTimeout(2500)
+    const afterStop = bodies.length
+    await page.waitForTimeout(2500)
+    const stillGrowing = bodies.length > afterStop
+    const b2 = await bubble()
+    !stillGrowing && b2.text.includes('已按你的要求停止本轮')
+      ? ok('点「停止」后循环立刻收手（不再发新请求，气泡写明已停止）')
+      : bad(`停止没有生效（请求 ${afterStop} → ${bodies.length}，气泡=${b2.text.slice(-120)}）`)
+    await page.unroute(fnPattern)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpCap, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N27 执行异常：${e.message}`, '检查工具循环收尾/短路/停止')
+    try { fs.rmSync(tmpCap, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
