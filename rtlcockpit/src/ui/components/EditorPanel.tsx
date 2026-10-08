@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { setupMonaco, languageOfFile, monaco } from '../monaco/setup'
+import { DEFINITION_HINT, type DefinitionTarget } from '../../core/definition'
 
 /** 保存状态（按钮旁的状态文字用它） */
 export interface SaveStatus {
@@ -26,6 +27,10 @@ interface Props {
   canNext: boolean
   /** 历史位置（第几个 / 共几个），显示成 `3/12` */
   navPos: { index: number; total: number }
+  /** 跳转到定义（例化模块 / `include 文件 / 信号声明）；纯解析在 core/definition.ts */
+  resolveDefinition: (q: { file: string; line: number; token: string }) => DefinitionTarget[]
+  /** 跳到某个文件的某一行（与框图跳转共用通路） */
+  onReveal: (file: string, line: number) => void
   /** 最近打开的文件（按打开时间倒序） */
   recentFiles: string[]
   onChange: (f: string, content: string) => void
@@ -47,6 +52,15 @@ export default function EditorPanel(p: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelsRef = useRef(new Map<string, monaco.editor.ITextModel>())
+  /**
+   * model 的 URI 里编码工程路径 —— 跳转定义时要根据 model 反查"这是哪个文件"。
+   * 用自定义 scheme，避免与真实 file:// 或 Monaco 的默认内存模型混淆。
+   */
+  const uriOf = (file: string) => monaco.Uri.parse(`inmemory://rtl/${encodeURIComponent(file)}`)
+  const fileOfUri = (uri: monaco.Uri) => {
+    const m = /^\/?(.*)$/.exec(uri.path)
+    try { return decodeURIComponent(m?.[1] ?? '') } catch { return m?.[1] ?? '' }
+  }
   /** 每个文件上次的视图状态（滚动 + 光标）：切回来还停在原来看的那一行（R28） */
   const viewStatesRef = useRef(new Map<string, monaco.editor.ICodeEditorViewState | null>())
   const lastFileRef = useRef<string>('')
@@ -57,6 +71,11 @@ export default function EditorPanel(p: Props) {
   // Ctrl/Cmd+S：编辑器只初始化一次，用 ref 取最新的保存回调
   const saveRef = useRef(p.onSave)
   saveRef.current = p.onSave
+  // 跳转定义同理：编辑器只创建一次，用 ref 拿最新的解析器与 reveal 回调
+  const resolveDefRef = useRef(p.resolveDefinition)
+  resolveDefRef.current = p.resolveDefinition
+  const revealRef = useRef(p.onReveal)
+  revealRef.current = p.onReveal
   // 「🕘 最近」下拉
   const recentRef = useRef<HTMLDivElement>(null)
   const [recentOpen, setRecentOpen] = useState(false)
@@ -87,6 +106,50 @@ export default function EditorPanel(p: Props) {
     // Ctrl/Cmd+S → 保存当前文件（浏览器默认的"保存网页"由 App 里的全局监听拦掉）
     ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveRef.current())
 
+    /**
+     * 跳转到定义（2026-10-01，R30）：把光标处的词交给 core/definition.ts 解析，
+     * 命中就切文件 + 落到目标行（走 App 既有的 reveal 通路）。
+     * 用 F12 与 Ctrl/Cmd+点击两种触发方式（对齐常见 IDE 手感）。
+     */
+    const jumpToDefinition = (position: monaco.Position | null) => {
+      const cur = editorRef.current
+      const model = cur?.getModel()
+      if (!cur || !model || !position) return
+      /**
+       * 取光标处的词。两个真实场景要照顾（都实测踩到）：
+       *  · 用查找框跳过去时 Monaco 会**选中**匹配串，而 `getPosition()` 给的是选区**末尾**
+       *    （`w_mid[0]` 的末尾是 `]` 之后）→ 取不到词。有选区时按选区**起点**取（IDE 习惯）；
+       *  · 光标停在词**后面**（词尾）时，回退一个字符再取。
+       */
+      const sel = cur.getSelection()
+      const wordPos = sel && !sel.isEmpty() ? sel.getStartPosition() : position
+      const token = model.getWordAtPosition(wordPos)?.word
+        ?? (wordPos.column > 1
+          ? model.getWordAtPosition(new monaco.Position(wordPos.lineNumber, wordPos.column - 1))?.word
+          : undefined)
+        ?? ''
+      if (!token) return
+      const targets = resolveDefRef.current({
+        file: fileOfUri(model.uri), line: position.lineNumber, token,
+      })
+      const t = targets[0]
+      if (!t) return
+      revealRef.current(t.file, t.line)
+    }
+    ed.addAction({
+      id: 'rtlcockpit.gotoDefinition',
+      label: '跳转到定义（实例 / include / 信号）',
+      keybindings: [monaco.KeyCode.F12],
+      run: () => jumpToDefinition(editorRef.current?.getPosition() ?? null),
+    })
+    ed.onMouseDown(e => {
+      if (!(e.event.ctrlKey || e.event.metaKey)) return
+      const pos = e.target.position
+      if (!pos) return
+      e.event.preventDefault()
+      jumpToDefinition(pos)
+    })
+
     ed.onDidChangeCursorPosition(e => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
       debounceRef.current = setTimeout(() => {
@@ -114,7 +177,7 @@ export default function EditorPanel(p: Props) {
     lastFileRef.current = p.activeFile
     let model = modelsRef.current.get(p.activeFile)
     if (!model) {
-      model = monaco.editor.createModel(p.content, languageOfFile(p.activeFile))
+      model = monaco.editor.createModel(p.content, languageOfFile(p.activeFile), uriOf(p.activeFile))
       modelsRef.current.set(p.activeFile, model)
     }
     if (ed.getModel() !== model) ed.setModel(model)
@@ -200,6 +263,9 @@ export default function EditorPanel(p: Props) {
               {p.navPos.index}/{p.navPos.total}
             </span>
           )}
+          <span className="file-nav-hint" data-testid="def-hint" title={DEFINITION_HINT}>
+            F12 跳定义
+          </span>
         </div>
         <div className="file-tabs-actions">
           {p.hiddenDirty > 0 && (

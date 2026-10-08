@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
+import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
   parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
@@ -87,6 +88,8 @@ export default function App() {
   activeFileRef.current = activeFile
   const navRef = useRef(nav)
   navRef.current = nav
+  /** openFile 的 ref：onReveal 需要在 openFile 之前定义（避免声明顺序依赖） */
+  const openFileRef = useRef<((path: string) => void) | null>(null)
 
   // 框图视图：框架结构 / 信号流向 / 时钟树 / 复位树（原“跟随”模式已取消）
   const [diagramView, setDiagramView] = useState<DiagramView>('structure')
@@ -505,6 +508,22 @@ export default function App() {
     setReveal({ file: node.file, line: node.lineRange[0], nonce: Date.now() })
   }, [])
 
+  /**
+   * 编辑器内"跳转到定义"（2026-10-01，R30）：例化模块名 / `include 文件名 / 信号名。
+   * 解析在 `core/definition.ts`（纯逻辑，可冒烟），这里只提供工程数据。
+   */
+  const resolveDefinition = useCallback(
+    (q: { file: string; line: number; token: string }): DefinitionTarget[] =>
+      resolveDefinitionAt({ project, files, ...q }),
+    [project, files],
+  )
+
+  /** 跳到某个文件的某一行（与框图跳转共用 reveal 通路：切文件 + 居中显示 + 落光标） */
+  const onReveal = useCallback((file: string, line: number) => {
+    setReveal({ file, line, nonce: Date.now() })
+    openFileRef.current?.(file)
+  }, [])
+
   const onFindMe = useCallback(() => {
     if (!current || !project) return
     // 修 17：合并语义展开到当前模块路径
@@ -577,6 +596,7 @@ export default function App() {
     setRecentFiles(prev => [path, ...prev.filter(x => x !== path)].slice(0, 15))
     activateFile(path)
   }, [activateFile, pushNav])
+  openFileRef.current = openFile
 
   // Vibe Coding：AI 代码块写回当前编辑器文件（替换 / 追加）
   // AI 代码块按钮：不直接落盘，而是产生待审修改，代码区立即显示红绿 diff
@@ -765,6 +785,8 @@ export default function App() {
                   saveStatus={saveStatus}
                   recentFiles={recentFiles}
                   hiddenDirty={[...dirtyFiles].filter(f => f !== activeFile).length}
+                  resolveDefinition={resolveDefinition}
+                  onReveal={onReveal}
                 />
               )}
           </div>

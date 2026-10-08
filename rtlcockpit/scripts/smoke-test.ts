@@ -37,6 +37,7 @@ import {
   classifySignalRole, orderInstancesByMainline, splitEdgesByRole, splitSignalsByRole, type SignalRole,
 } from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
+import { DEFINITION_HINT, resolveDefinitionAt } from '../src/core/definition'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -2074,6 +2075,74 @@ function mainlineChecks() {
  *
  * 索引不变量：**每个节点都能用它的 `file` 在 `nodesByFile` 里找到自己**。
  */
+/**
+ * 编辑器内"跳转到定义"（2026-10-01，R30）。
+ *
+ * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
+ */
+function definitionChecks() {
+  console.log('== 跳转到定义：例化模块 / `include / 信号（R30） ==')
+  const files: Record<string, string> = {
+    'top.v': [
+      '`include "inc_defs.vh"',
+      'module top (input wire i_clk, output wire o_q);',
+      '  wire [7:0] w_mid;',
+      '  wire w_unused;',
+      '  child u_child (.i_clk(i_clk), .o_data(w_mid));',
+      '  assign w_unused = w_mid[0];',
+      '  assign o_q = w_unused;',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'child.v': [
+      'module child (input wire i_clk, input wire [7:0] i_data, output wire o_data);',
+      '  assign o_data = i_data;',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'inc_defs.vh': '`define W 8\n',
+  }
+  const project = buildProject(files)
+  const at = (line: number, token: string) =>
+    resolveDefinitionAt({ project, files, file: 'top.v', line, token })
+
+  // ① 例化的模块名 → 定义文件里 `module child` 那一行
+  const inst = at(5, 'child')
+  check('点例化模块名 → 跳到它的定义文件与 module 行',
+    inst.length === 1 && inst[0].file === 'child.v' && inst[0].line === 1
+      && inst[0].label === 'module child', JSON.stringify(inst))
+  const instName = at(5, 'u_child')
+  check('点实例名（u_child）同样跳到模块定义',
+    instName.length === 1 && instName[0].file === 'child.v', JSON.stringify(instName))
+
+  // ② `include 后的文件名 → 已载入的那个文件
+  const incFull = at(1, 'inc_defs.vh')
+  const incPart = at(1, 'inc_defs')
+  check('点 `include 的文件名 → 跳到被包含文件（token 是完整名或前缀都行）',
+    incFull.length === 1 && incFull[0].file === 'inc_defs.vh' && incFull[0].line === 1
+      && incFull[0].label.includes('include')
+      && incPart.length === 1 && incPart[0].file === 'inc_defs.vh',
+    `${JSON.stringify(incFull)} | ${JSON.stringify(incPart)}`)
+  const incMissing = resolveDefinitionAt({
+    project, files: { 'top.v': files['top.v'] }, file: 'top.v', line: 1, token: 'inc_defs.vh',
+  })
+  check('被包含文件没载入 → 无可跳目标（不误跳）', incMissing.length === 0, JSON.stringify(incMissing))
+
+  // ③ 信号名 → 声明行
+  const sig = at(6, 'w_unused')
+  check('点信号名 → 跳到它的声明行',
+    sig.length === 1 && sig[0].file === 'top.v' && sig[0].line === 4 && sig[0].label.includes('w_unused'),
+    JSON.stringify(sig))
+
+  // ④ 无关词 / 空词 → 不跳
+  check('无关词不产生跳转目标', at(3, 'wire').length === 0, JSON.stringify(at(3, 'wire')))
+  check('没取到词（空 token）→ 不跳', at(3, '').length === 0)
+  check('工程为空时仍能跳 `include（它只依赖已载入文件）',
+    resolveDefinitionAt({ project: null, files, file: 'top.v', line: 1, token: 'inc_defs.vh' }).length === 1)
+  check('提示文案写明用法（F12 / Ctrl+点击）',
+    DEFINITION_HINT.includes('F12') && DEFINITION_HINT.includes('include'))
+}
+
 function projectIndexChecks() {
   console.log('== 工程索引自洽：nodesByFile 必须与 node.file 同期（R27） ==')
   // 跨文件例化：top.v 例化 child.v / leaf.v 里定义的模块
@@ -2836,6 +2905,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  definitionChecks()
   projectIndexChecks()
   flowViewChecks()
   mainlineChecks()

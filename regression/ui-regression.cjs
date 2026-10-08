@@ -1895,6 +1895,150 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpCap, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N28 编辑器内跳转到定义：例化模块 / `include / 信号（2026-10-01 新增） ==')
+  // 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
+  const tmpDef = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-def-'))
+  try {
+    fs.writeFileSync(path.join(tmpDef, 'top.v'), [
+      '`include "inc_defs.vh"',
+      'module top (input wire i_clk, output wire o_q);',
+      '  wire [7:0] w_mid;',
+      '  child u_child (.i_clk(i_clk), .o_data(w_mid));',
+      '  assign o_q = w_mid[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpDef, 'child.v'),
+      'module child (input wire i_clk, input wire [7:0] i_data, output wire o_data);\n'
+      + '  assign o_data = i_data;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpDef, 'inc_defs.vh'), '`define RT_N28_W 8\n')
+    await loadProject(tmpDef, 2500)
+    const where = () => page.evaluate(() => ({
+      file: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
+      line: document.querySelector('.monaco-editor .active-line-number')?.textContent ?? null,
+    }))
+    const hint = await page.evaluate(() =>
+      document.querySelector('[data-testid=def-hint]')?.textContent?.trim() ?? null)
+    hint === 'F12 跳定义'
+      ? ok(`编辑区标出跳转用法（「${hint}」）`)
+      : bad(`没有跳转提示（${hint}）`)
+
+    // 用 Ctrl+F 把光标放到指定词的第 N 处（Monaco 的查找会移动光标），Escape 回到编辑器
+    const gotoToken = async (word, nth = 1) => {
+      await page.click('.editor-host')
+      await page.keyboard.press('Control+Home')
+      await page.waitForTimeout(150)
+      await page.keyboard.press('Control+f')
+      await page.waitForTimeout(250)
+      await page.keyboard.type(word)
+      await page.waitForTimeout(250)
+      for (let i = 0; i < nth; i++) { await page.keyboard.press('Enter'); await page.waitForTimeout(200) }
+      await page.keyboard.press('Escape')
+      await page.waitForTimeout(300)
+    }
+    const f12 = async () => { await page.keyboard.press('F12'); await page.waitForTimeout(900) }
+
+    // ① 例化模块名 → child.v 的 module 行（**必须在 top.v 里点**，否则"原地不动"会假通过）
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(800)
+    }
+    await openTree('top.v')
+    await gotoToken('child')
+    const before1 = await where()
+    await f12()
+    const after1 = await where()
+    before1.file === 'top.v' && after1.file === 'child.v' && after1.line === '1'
+      ? ok(`F12 点例化模块名 → 跳到定义（${before1.file}:${before1.line} → ${after1.file}:${after1.line}）`)
+      : bad(`例化模块名没有跳对（${JSON.stringify({ before1, after1 })}）`)
+
+    // ② `include 文件名 → 被包含文件
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    await gotoToken('inc_defs')
+    await f12()
+    const after2 = await where()
+    after2.file === 'inc_defs.vh' && after2.line === '1'
+      ? ok(`F12 点 \`include 的文件名 → 跳到被包含文件（${after2.file}:${after2.line}）`)
+      : bad(`include 没有跳对（${JSON.stringify(after2)}）`)
+
+    // ③ 信号名（在**使用处**）→ 声明行
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(800)
+    // 用唯一串 `w_mid[0]`（只出现在使用行）定位光标，避免依赖查找框的循环次数
+    await gotoToken('w_mid[0]')
+    const before3 = await where()
+    await f12()
+    const after3 = await where()
+    before3.line === '5' && after3.file === 'top.v' && after3.line === '3'
+      ? ok(`F12 点信号使用处（第 ${before3.line} 行）→ 跳到声明行 ${after3.line}`)
+      : bad(`信号没有跳到声明行（${JSON.stringify({ before3, after3 })}）`)
+
+    // ④ 无关词不跳
+    await gotoToken('endmodule')
+    const before4 = await where()
+    await f12()
+    const after4 = await where()
+    after4.file === before4.file && after4.line === before4.line
+      ? ok('无关词按 F12 不跳（保持原地）')
+      : bad(`无关词发生了跳转（${JSON.stringify({ before4, after4 })}）`)
+
+    // ⑤ Ctrl+点击等价（把鼠标放到 `child` 这个词的 span 上）
+    await gotoToken('child')
+    const spot = await page.evaluate(() => {
+      // ⚠ Monaco 行内的空格是不换行空格（&nbsp;），字符串匹配前必须归一化
+      const norm = (t) => t.replace(/\u00a0/g, ' ')
+      const lineEl = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+        .find(l => norm(l.textContent).includes('child u_child'))
+      if (!lineEl) return null
+      const spans = Array.from(lineEl.querySelectorAll('span'))
+      // Monaco 的 token span 可能把空白/相邻 token 并进来，这里按"最贴近 child 的最小 span"兜底
+      const span = spans.find(sp => norm(sp.textContent).trim() === 'child')
+        ?? spans.filter(sp => norm(sp.textContent).includes('child'))
+          .sort((a, b) => a.textContent.length - b.textContent.length)[0]
+      const el = span ?? lineEl
+      const r = el.getBoundingClientRect()
+      // ⚠ span 可能带前导空格（实测拿到的是 "  child "）；必须把点落在**词本身**上，
+      // 否则 Monaco 取到的是空白处的列 → 取不到词 → 不跳转。
+      const raw = el.textContent
+      const lead = raw.length - raw.replace(/^[\s\u00a0]+/, '').length
+      const charW = r.width / Math.max(1, raw.length)
+      return { x: r.x + (lead + 1) * charW, y: r.y + r.height / 2, text: norm(raw) }
+    })
+    if (!spot) {
+      bad('找不到 `child` 词的 DOM 位置（Ctrl+点击用例）')
+    } else {
+      await page.keyboard.down('Control')
+      await page.mouse.click(spot.x, spot.y)
+      await page.keyboard.up('Control')
+      await page.waitForTimeout(900)
+      const after5 = await where()
+      after5.file === 'child.v'
+        ? ok(`Ctrl+点击例化模块名同样跳转（→ ${after5.file}:${after5.line}）`)
+        : bad(`Ctrl+点击没有跳转（${JSON.stringify(after5)}）`)
+    }
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpDef, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N28 执行异常：${e.message}`, '检查 F12 动作注册或 definition 解析')
+    try { fs.rmSync(tmpDef, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)
