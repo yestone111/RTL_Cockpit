@@ -1289,150 +1289,122 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   }
 
 
-  console.log('\n== RT-N21 结构框图的实例间连线（2026-10-01 新增） ==')
-  // 用户问："ep_msg_demux 输出 o_act_data 不是连接了 ep_act_ingress 么？怎么结构框图中没有显示这个关系"。
-  // 数据早有（analyzeModuleConnections），但结构视图只画层次 —— 现在展开的模块内会画 data 连线。
-  const tmpConn = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-conn-'))
+
+  console.log('\n== RT-N23 信号流向：模块清单列全部模块 + 信号按主线分组（2026-10-01 新增） ==')
+  // 用户报："信号流向中的 module 数量发现不是很足。没有找到 ep_msg_demux 和 ep_act_ingress。"
+  // 旧口径只列"实例间有 data 连线的模块"，叶子模块（0 子实例）永远进不来。
+  const tmpFlow = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-flowmods-'))
   try {
-    fs.writeFileSync(path.join(tmpConn, 'top.v'), [
-      'module top (input wire clk, output wire q);',
-      '  wire [7:0] mid;',
-      '  producer u_prod (.o_data(mid), .i_clk(clk));',
-      '  consumer u_cons (.i_data(mid), .i_clk(clk));',
-      '  assign q = mid[0];',
-      'endmodule',
-      '',
-    ].join('\n'))
-    fs.writeFileSync(path.join(tmpConn, 'producer.v'),
-      'module producer (input wire i_clk, output wire [7:0] o_data);\n  assign o_data = 8\'d0;\nendmodule\n')
-    fs.writeFileSync(path.join(tmpConn, 'consumer.v'),
-      'module consumer (input wire i_clk, input wire [7:0] i_data);\n  wire [7:0] x;\n  assign x = i_data;\nendmodule\n')
-    await loadProject(tmpConn, 2500)
-    // 展开 top
-    await page.evaluate(() => {
-      const g = Array.from(document.querySelectorAll('.diagram-svg g.node'))
-        .find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'top')
-      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === '+')
-        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-    })
-    await page.waitForTimeout(1200)
-    const conns = await page.evaluate(() => Array.from(document.querySelectorAll('g.struct-conn'))
-      .map(g => g.querySelector('title')?.textContent ?? ''))
-    conns.some(t => t.includes('mid') && t.includes('u_prod') && t.includes('u_cons'))
-      ? ok(`结构框图画出了实例间连线（${conns.find(t => t.includes('mid'))}）`)
-      : bad(`结构框图没有画实例间连线（${JSON.stringify(conns)}）`)
-    const toggle = await page.evaluate(() => document.querySelector('[data-testid=toggle-conns]')?.textContent?.trim() ?? null)
-    ;(toggle || '').includes('实例连线')
-      ? ok(`工具条上有「⇄ 实例连线」开关与条数（「${toggle}」）`)
-      : bad(`工具条没有连线开关（${toggle}）`)
-
-    // 悬停某个实例 → 只强调它的连线并显示信号名（回答"这个实例连到谁"）
-    await page.evaluate(() => {
-      const g = Array.from(document.querySelectorAll('.diagram-svg g.node'))
-        .find(x => (x.querySelector('text')?.textContent.trim() ?? '').startsWith('u_prod'))
-      g?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-      g?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))
-    })
-    await page.waitForTimeout(600)
-    const hot = await page.evaluate(() => ({
-      n: document.querySelectorAll('g.struct-conn.hot').length,
-      labels: Array.from(document.querySelectorAll('g.struct-conn text')).map(t => t.textContent),
-    }))
-    hot.n > 0 && hot.labels.includes('mid')
-      ? ok(`悬停实例时高亮它的连线并显示信号名（hot=${hot.n}，标签=${JSON.stringify(hot.labels)}）`)
-      : bad(`悬停没有高亮连线（hot=${hot.n} 标签=${JSON.stringify(hot.labels)}）`)
-
-    // 关掉开关 → 连线全部消失
-    await page.click('[data-testid=toggle-conns]')
-    await page.waitForTimeout(600)
-    const off = await page.evaluate(() => document.querySelectorAll('g.struct-conn').length)
-    off === 0 ? ok('关掉开关后连线不再绘制（可随时清屏）') : bad(`关掉开关仍有 ${off} 条连线`)
-    await page.reload({ waitUntil: 'domcontentloaded' })
-    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
-    await page.waitForTimeout(2000)
-    fs.rmSync(tmpConn, { recursive: true, force: true })
-  } catch (e) {
-    bad(`RT-N21 执行异常：${e.message}`, '检查结构视图连线渲染或开关')
-    try { fs.rmSync(tmpConn, { recursive: true, force: true }) } catch { /* ignore */ }
-  }
-
-
-  console.log('\n== RT-N22 以数据流为主线：主线左右排布 + 配置淡显（2026-10-01 新增） ==')
-  // 用户要求："以数据流为主线，ep_msg_demux 输出的 o_act_data 是主线，后面连接 ep_act_ingress……
-  // 根据数据名称判定哪些是主线（一般带 data）、哪些是配置，用左右的位置关系体现主线流向。"
-  const tmpMain = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-main-'))
-  try {
-    fs.writeFileSync(path.join(tmpMain, 'top.v'), [
+    fs.writeFileSync(path.join(tmpFlow, 'top.v'), [
       'module top (input wire clk, output wire q);',
       '  wire [7:0] a_data;',
-      '  wire [7:0] b_data;',
-      '  wire cfg_mode;',
       '  stage_a u_a (.o_data(a_data), .i_clk(clk));',
-      '  stage_b u_b (.i_data(a_data), .o_data(b_data), .i_mode(cfg_mode), .i_clk(clk));',
-      '  stage_c u_c (.i_data(b_data), .i_clk(clk));',
-      '  cfg_reg u_cfg (.o_mode(cfg_mode), .i_clk(clk));',
-      '  assign q = b_data[0];',
+      '  stage_b u_b (.i_data(a_data), .i_clk(clk));',
+      '  assign q = a_data[0];',
       'endmodule',
       '',
     ].join('\n'))
-    const child = (n, extra) => `module ${n} (input wire i_clk, output wire q${extra});\n  assign q = 1'b0;\nendmodule\n`
-    fs.writeFileSync(path.join(tmpMain, 'a.v'), child('stage_a', ', output wire [7:0] o_data'))
-    fs.writeFileSync(path.join(tmpMain, 'b.v'), child('stage_b', ', input wire [7:0] i_data, output wire [7:0] o_data, input wire i_mode'))
-    fs.writeFileSync(path.join(tmpMain, 'c.v'), child('stage_c', ', input wire [7:0] i_data'))
-    fs.writeFileSync(path.join(tmpMain, 'cfg.v'), child('cfg_reg', ', output wire o_mode'))
-    await loadProject(tmpMain, 2500)
+    const stage = (n, extra) => `module ${n} (input wire i_clk, output wire q${extra});\n  assign q = 1'b0;\nendmodule\n`
+    fs.writeFileSync(path.join(tmpFlow, 'a.v'), stage('stage_a', ', output wire [7:0] o_data'))
+    fs.writeFileSync(path.join(tmpFlow, 'b.v'), stage('stage_b', ', input wire [7:0] i_data'))
+    // 叶子模块：没有任何子实例 → 旧口径的模块清单里永远不会出现
+    fs.writeFileSync(path.join(tmpFlow, 'leaf.v'), [
+      'module leaf_mux (input wire i_clk, input wire [7:0] i_act_data,',
+      "               input wire i_cfg_mode, output wire [7:0] o_x_wr_data);",
+      '  assign o_x_wr_data = i_act_data;',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpFlow, 2500)
+    // 结构视图应已完全回退：不再画实例间连线
+    const structBack = await page.evaluate(() => ({
+      conns: document.querySelectorAll('g.struct-conn').length,
+      toggle: !!document.querySelector('[data-testid=toggle-conns]'),
+    }))
+    structBack.conns === 0 && !structBack.toggle
+      ? ok('代码框架已回退到纯层次树（实例间连线与连线开关都不再存在）')
+      : bad(`代码框架没有回退干净（${JSON.stringify(structBack)}）`)
+
+    // 切到信号流向
     await page.evaluate(() => {
-      const g = Array.from(document.querySelectorAll('.diagram-svg g.node'))
-        .find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'top')
-      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === '+')
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
         ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
-    await page.waitForTimeout(1500)
-    const info = await page.evaluate(() => {
-      const svg = document.querySelector('.diagram-svg')
-      const nodeOf = (label) => {
-        const g = Array.from(svg.querySelectorAll('g.node'))
-          .find(x => (x.querySelector('text')?.textContent.trim() ?? '').startsWith(label))
-        if (!g) return null
-        const m = /translate\(([-\d.]+),\s*([-\d.]+)\)/.exec(g.getAttribute('transform') ?? '')
-        return m ? { x: Number(m[1]), y: Number(m[2]) } : null
-      }
+    await page.waitForTimeout(800)
+    const opts = await page.$$eval('select option', els => els.map(e => e.textContent.trim()).filter(Boolean))
+    const modCount = opts.filter(o => o !== '— 请选择模块 —').length
+    modCount === 4
+      ? ok(`模块下拉列出**全部模块**（4 个，含没有实例间连线的叶子模块）`)
+      : bad(`模块下拉数量不对（${modCount}：${JSON.stringify(opts)}）`)
+    opts.some(o => o.startsWith('leaf_mux（主线信号 2'))
+      ? ok(`叶子模块出现在下拉里（「${opts.find(o => o.startsWith('leaf_mux'))}」）`)
+      : bad(`叶子模块不在下拉里（${JSON.stringify(opts)}）`)
+    opts.some(o => o.startsWith('top（1 条连接'))
+      ? ok(`有内部连线的模块仍标注连接数（「${opts.find(o => o.startsWith('top'))}」）`)
+      : bad(`有连接的模块文案不对（${JSON.stringify(opts)}）`)
+
+    // 选中叶子模块 → 信号列表按主线分组
+    await page.selectOption('select', { label: opts.find(o => o.startsWith('leaf_mux')) })
+    await page.waitForTimeout(1200)
+    const sig = await page.evaluate(() => {
+      const main = document.querySelector('[data-testid=sig-group-mainline]')?.textContent?.trim() ?? null
+      const others = document.querySelector('[data-testid=sig-group-others]')?.textContent?.trim() ?? null
+      const chips = Array.from(document.querySelectorAll('.flow-sig-list .signal-chip'))
       return {
-        a: nodeOf('u_a'), b: nodeOf('u_b'), c: nodeOf('u_c'), cfg: nodeOf('u_cfg'),
-        mainline: Array.from(svg.querySelectorAll('g.struct-conn.mainline'))
-          .map(g => ({ title: g.querySelector('title')?.textContent ?? '', arrow: !!g.querySelector('path[marker-end]') })),
-        secondary: svg.querySelectorAll('g.struct-conn:not(.mainline)').length,
-        dashedLinks: svg.querySelectorAll('path[stroke-dasharray="4 4"]').length,
+        main, others,
+        names: chips.map(c => c.textContent.trim()),
+        mainNames: chips.filter(c => c.classList.contains('mainline')).map(c => c.textContent.trim()),
+        roles: chips.filter(c => c.classList.contains('mainline')).map(c => c.getAttribute('data-role')),
       }
     })
-    const chain = info.a && info.b && info.c
-      ? info.a.x < info.b.x && info.b.x < info.c.x : false
-    chain
-      ? ok(`主线实例按数据流**从左到右**排开（u_a ${info.a.x} < u_b ${info.b.x} < u_c ${info.c.x}）`)
-      : bad(`主线没有按左右排布（${JSON.stringify({ a: info.a, b: info.b, c: info.c })}）`)
-    info.mainline.length === 2 && info.mainline.every(m => m.arrow)
-      ? ok(`主线画成**实线箭头**且有 ${info.mainline.length} 条（${info.mainline.map(m => m.title.split(':')[0]).join('、')}）`)
-      : bad(`主线连线不对（${JSON.stringify(info.mainline)}）`)
-    info.secondary > 0
-      ? ok(`配置/握手类连线单独淡显（${info.secondary} 条，不抢主线）`)
-      : bad('配置类连线一条都没有（应存在但淡显）')
-    info.dashedLinks > 0
-      ? ok('父模块与子模块的**包含关系画成虚线**（按你的口径）')
-      : bad('包含关系没有画成虚线')
-    info.cfg && info.a && info.cfg.y > info.a.y
-      ? ok('非主线实例（配置寄存器）排在主线**下方**，不占主干')
-      : bad(`配置实例位置不对（cfg=${JSON.stringify(info.cfg)} a=${JSON.stringify(info.a)}）`)
-    await page.click('[data-testid=toggle-conns]')
+    sig.main === '数据主线（2）' && sig.others !== null
+      ? ok(`信号列表分成「${sig.main}」与「${sig.others}」两组`)
+      : bad(`信号分组不对（${JSON.stringify({ main: sig.main, others: sig.others })}）`)
+    sig.mainNames.join(',') === 'i_act_data,o_x_wr_data'
+      ? ok(`主线信号排在**最前**（${sig.mainNames.join('、')}）`)
+      : bad(`主线信号没有排在最前（${JSON.stringify(sig.mainNames)}）`)
+    sig.names[0] === 'i_act_data' && sig.names[1] === 'o_x_wr_data'
+      ? ok('主线分组确实在其它信号之前渲染（不是只加了个标题）')
+      : bad(`分组顺序不对（${JSON.stringify(sig.names.slice(0, 3))}）`)
+    sig.roles.every(r => r === 'data')
+      ? ok('主线 chip 带 `data-role=data` 标记（可被样式与测试区分）')
+      : bad(`主线 chip 的角色标记不对（${JSON.stringify(sig.roles)}）`)
+    sig.names.includes('i_cfg_mode') && !sig.mainNames.includes('i_cfg_mode')
+      ? ok('配置信号不会混进主线（i_cfg_mode 在「其它信号」里）')
+      : bad(`配置信号混进了主线（${JSON.stringify(sig.names)}）`)
+
+    // 筛选框对两组都生效；选信号进入链路模式
+    await page.fill('input[placeholder*="筛选信号"]', 'data')
     await page.waitForTimeout(600)
-    const off = await page.evaluate(() => document.querySelectorAll('g.struct-conn').length)
-    off === 0 ? ok('关掉连线开关后主线也一起隐藏（可清屏）') : bad(`关掉后仍有 ${off} 条`)
+    const filtered = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
+    filtered.join(',') === 'i_act_data,o_x_wr_data'
+      ? ok(`筛选对分组后的列表生效（筛 "data" → ${filtered.join('、')}）`)
+      : bad(`筛选结果不对（${JSON.stringify(filtered)}）`)
+    await page.fill('input[placeholder*="筛选信号"]', '')
+    await page.waitForTimeout(400)
+    await page.click('[data-testid=signal-chip-i_act_data]')
+    await page.waitForTimeout(800)
+    const picked = await page.evaluate(() => ({
+      active: document.querySelector('[data-testid=signal-chip-i_act_data]')?.classList.contains('active') ?? false,
+      back: !!Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('返回模块总览')),
+    }))
+    picked.active && picked.back
+      ? ok('点主线信号进入链路模式（chip 高亮 + 出现「返回模块总览」）')
+      : bad(`选信号后状态不对（${JSON.stringify(picked)}）`)
+    // 换模块 → 信号列表跟着换
+    await page.selectOption('select', { label: opts.find(o => o.startsWith('top')) })
+    await page.waitForTimeout(1000)
+    const after = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
+    !after.includes('i_act_data') && after.length > 0
+      ? ok(`换模块后信号列表随之更新（不再出现上个模块的信号）`)
+      : bad(`换模块后信号列表没更新（${JSON.stringify(after)}）`)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.diagram-svg', { timeout: 30000 })
     await page.waitForTimeout(1500)
-    fs.rmSync(tmpMain, { recursive: true, force: true })
+    fs.rmSync(tmpFlow, { recursive: true, force: true })
   } catch (e) {
-    bad(`RT-N22 执行异常：${e.message}`, '检查主线布局或连线样式')
-    try { fs.rmSync(tmpMain, { recursive: true, force: true }) } catch { /* ignore */ }
+    bad(`RT-N23 执行异常：${e.message}`, '检查信号流向的模块清单或信号分组')
+    try { fs.rmSync(tmpFlow, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })

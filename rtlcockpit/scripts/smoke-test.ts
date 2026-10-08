@@ -23,9 +23,7 @@ import {
   applyStatementEdits, buildSignalIndex, locateStatement, splitBySignal,
   sliceStatements, moduleBody, blankComments,
 } from '../src/core/signalIndex'
-import {
-  analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlowGraph, visibleConnectionEdges,
-} from '../src/core/signalFlow'
+import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlowGraph } from '../src/core/signalFlow'
 import {
   buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
 } from '../src/core/projectSearch'
@@ -34,9 +32,10 @@ import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, parseAnalysisResponse, parseStoredFunctions,
 } from '../src/core/functionAnalysis'
 import {
-  classifySignalRole, orderInstancesByMainline, splitEdgesByRole, type SignalRole,
+  classifySignalRole, orderInstancesByMainline, splitEdgesByRole, splitSignalsByRole, type SignalRole,
 } from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
+import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
 import { diffLines } from '../src/core/diff'
@@ -1976,13 +1975,6 @@ function statementSliceChecks() {
  * 要求加"全局功能分析"（分析整个工程）与详情页内的"功能分析"（只更新当前模块）。
  */
 /**
- * 结构框图里的实例间连线（2026-10-01，R23）。
- *
- * 用户问："ep_msg_demux 输出 o_act_data 不是连接了 ep_act_ingress 么？怎么结构框图中没有显示这个关系"。
- * 事实：`analyzeModuleConnections` 早算出了这条边，但只被"信号流向"视图用（还要三个条件才画）；
- * 结构视图只画层次。现在结构视图也对"已展开、两端都可见"的实例画 data 连线。
- */
-/**
  * 数据主线判定与分层（2026-10-01，R24）。
  *
  * 用户要求："以数据流为主线……根据数据名称判定哪些是主线（一般带 data）、哪些是配置，
@@ -2054,55 +2046,81 @@ function mainlineChecks() {
     cy.level.has('y') && cy.level.has('z') && !cy.level.has('x'), JSON.stringify([...cy.level]))
 }
 
-function structureConnectionChecks() {
-  console.log('== 结构框图的实例间连线（R23） ==')
-  const src = [
+/**
+ * 信号流向：模块清单补齐 + 信号按主线分组（2026-10-01，R25）。
+ *
+ * 用户报："信号流向中的 module 数量发现不是很足。没有找到 ep_msg_demux 和 ep_act_ingress。"
+ * 旧口径只列"实例间有 data 连线的模块"（真实工程 66 → 14），叶子模块（0 个子实例）
+ * 永远进不了那张表。现在列**全部模块**，并把信号按主线（带 data/din/dout/…）分组。
+ */
+function flowViewChecks() {
+  console.log('== 信号流向：模块清单列出全部模块 + 信号按主线分组（R25） ==')
+  // 工程：一个"有内部连线"的父模块 + 一个**叶子模块**（无子实例，旧口径永远列不出来）
+  const topSrc = [
     'module top (input wire clk, output wire q);',
-    '  wire [7:0] mid;',
-    '  wire [7:0] mid2;',
-    '  wire rst;',
-    '  sub_a u_a (.o_data(mid), .o_rst(rst), .i_clk(clk));',
-    '  sub_b u_b (.i_data(mid), .o_data(mid2), .i_clk(clk));',
-    '  sub_c u_c (.i_data(mid2), .i_rst(rst));',
-    '  assign q = mid[0];',
+    '  wire [7:0] a_data;',
+    '  stage_a u_a (.o_data(a_data), .i_clk(clk));',
+    '  stage_b u_b (.i_data(a_data), .i_clk(clk));',
+    '  assign q = a_data[0];',
     'endmodule',
   ].join('\n')
-  const childSrc = (name: string) => [
-    `module ${name} (input wire i_clk, input wire i_data, input wire i_rst, output wire [7:0] o_data, output wire o_rst);`,
-    '  assign o_data = 8\'d0;',
-    '  assign o_rst = 1\'b0;',
+  const leafSrc = [
+    'module leaf_mux (input wire i_clk, input wire [7:0] i_act_data,',
+    '               input wire i_cfg_mode, output wire [7:0] o_x_wr_data);',
+    '  assign o_x_wr_data = i_act_data;',
     'endmodule',
   ].join('\n')
+  const stage = (n: string, extra: string) =>
+    `module ${n} (input wire i_clk, output wire q${extra});\n  assign q = 1'b0;\nendmodule\n`
   const files: Record<string, string> = {
-    'top.v': src, 'a.v': childSrc('sub_a'), 'b.v': childSrc('sub_b'), 'c.v': childSrc('sub_c'),
+    'top.v': topSrc,
+    'leaf.v': leafSrc,
+    'a.v': stage('stage_a', ', output wire [7:0] o_data'),
+    'b.v': stage('stage_b', ', input wire [7:0] i_data'),
   }
-  // 直接用模块定义（省去工程装配）
-  const top = parseVerilog(src, 'top.v', 'systemverilog')[0]
-  const defs = new Map<string, ModuleInfo>([
-    ['sub_a', parseVerilog(childSrc('sub_a'), 'a.v', 'systemverilog')[0]],
-    ['sub_b', parseVerilog(childSrc('sub_b'), 'b.v', 'systemverilog')[0]],
-    ['sub_c', parseVerilog(childSrc('sub_c'), 'c.v', 'systemverilog')[0]],
-  ])
-  const lookup = (n: string) => defs.get(n)
-  void files
+  const proj = buildProject(files)
+  const sigNames = (mod: ModuleInfo) => buildSignalIndex(mod, files[mod.file] ?? '').signals
+  const list = listFlowModules(proj, sigNames)
 
-  const all = visibleConnectionEdges(top, lookup, ['u_a', 'u_b', 'u_c'])
-  const data = all.edges.filter(e => e.signal === 'mid')
-  check('结构视图能找到"实例到实例"的数据连线（u_a.o_data → u_b.i_data）',
-    data.length === 1 && data[0].fromInstance === 'u_a' && data[0].toInstance === 'u_b'
-      && data[0].fromPort === 'o_data' && data[0].toPort === 'i_data',
-    JSON.stringify(all.edges))
-  check('只画 data 类：时钟连线不计入（i_clk 两条边被排除）',
-    !all.edges.some(e => e.signal === 'clk'), JSON.stringify(all.edges.map(e => e.signal)))
-  check('两端都要**可见**：把 u_b 折叠掉（不在可见集合里）时该边消失',
-    visibleConnectionEdges(top, lookup, ['u_a', 'u_c']).edges.length === 0,
-    JSON.stringify(visibleConnectionEdges(top, lookup, ['u_a', 'u_c']).edges))
-  const capped = visibleConnectionEdges(top, lookup, ['u_a', 'u_b', 'u_c'], 1)
-  check('总量上限生效并标记截断（truncated=true，total 仍是真实总数）',
-    capped.edges.length === 1 && capped.truncated && capped.total >= 2,
-    JSON.stringify({ n: capped.edges.length, total: capped.total, truncated: capped.truncated }))
-  check('reset 类连线也不进结构视图（另有复位树视图）',
-    !all.edges.some(e => e.kind !== 'data'), JSON.stringify(all.edges.map(e => e.kind)))
+  check('模块清单列出**全部模块**（含没有任何实例间连线的叶子模块）',
+    list.length === proj.allModules.length && list.length === 4,
+    `${list.length} / ${proj.allModules.length}`)
+  const leaf = list.find(e => e.moduleName === 'leaf_mux')
+  check('叶子模块（0 子实例）也在清单里（旧口径只列 data 连线>0 的模块，它会永远缺席）',
+    !!leaf && leaf.dataEdges === 0 && leaf.signals > 0,
+    JSON.stringify(leaf))
+  check('清单统计每个模块的"主线信号"条数（leaf_mux：i_act_data / o_x_wr_data → 2）',
+    leaf?.mainlineSignals === 2, String(leaf?.mainlineSignals))
+  check('有内部数据流连线���模块排在前面（top 的 dataEdges=1 排第一）',
+    list[0].moduleName === 'top' && list[0].dataEdges === 1, JSON.stringify(list.map(e => [e.moduleName, e.dataEdges])))
+  check('下拉文案区分"有连接"与"叶子模块"两种（叶子显示主线信号数与信号总数）',
+    flowModuleLabel(list[0]).includes('条连接')
+      && flowModuleLabel(leaf!).includes('主线信号 2') && flowModuleLabel(leaf!).includes('共'),
+    `${flowModuleLabel(list[0])} | ${flowModuleLabel(leaf!)}`)
+
+  // 信号分组：主线在前、其它在后、顺序保持
+  const leafSigs = buildSignalIndex(proj.allModules.find(m => m.moduleName === 'leaf_mux')!, leafSrc).signals
+  const { mainline, others } = splitSignalsByRole(leafSigs)
+  check('信号按角色分组：主线（data）在前、其它在后，两组之和等于全部信号',
+    mainline.map(s => s.name).join(',') === 'i_act_data,o_x_wr_data'
+      && mainline.length + others.length === leafSigs.length,
+    `主线 ${mainline.map(s => s.name).join(',')} | 其它 ${others.length} 条`)
+  check('配置类信号不会混进主线（i_cfg_mode 在其它组里）',
+    !mainline.some(s => s.name === 'i_cfg_mode') && others.some(s => s.name === 'i_cfg_mode'),
+    JSON.stringify({ mainline: mainline.map(s => s.name), hasCfg: others.some(s => s.name === 'i_cfg_mode') }))
+  check('没有主线信号的模块也能安全分组（mainline 空、others 全量）',
+    (() => {
+      const r = splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }, { name: 'i_valid' }])
+      return r.mainline.length === 0 && r.others.length === 3
+    })(), JSON.stringify(splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }]).mainline))
+  check('模块清单对空工程安全（不抛异常，返回空数组）',
+    listFlowModules(buildProject({}), () => []).length === 0)
+  check('模块清单按"数据流丰富度"排序稳定（有连线的在前、同分按模块名）',
+    (() => {
+      const names = listFlowModules(proj, () => []).map(e => e.moduleName)
+      return names.length === 4 && names[0] === 'top'
+        && names.slice(1).join(',') === ['leaf_mux', 'stage_a', 'stage_b'].join(',')
+    })(), JSON.stringify(listFlowModules(proj, () => []).map(e => e.moduleName)))
 }
 
 function functionAnalysisChecks() {
@@ -2707,8 +2725,8 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  flowViewChecks()
   mainlineChecks()
-  structureConnectionChecks()
   functionAnalysisChecks()
   agentToolChecks()
   attachScopeChecks()
