@@ -1174,6 +1174,120 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpTool, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N20 模块功能分析：全局按钮按批分析 + 详情按钮只分析本模块（2026-10-01 新增） ==')
+  // 用户要求："详情中的功能描述只描述了接口情况……在「找到我」旁边增加「全局功能分析」按钮，
+  // 按一次分析整个 RTL 代码的各个模块功能；详情页面中也要有功能分析按钮，只更新当前 module。"
+  const tmpFn = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-func-'))
+  try {
+    // 10 个模块 → 默认每批 8 个 → 应是 2 批（顺便证明"批量"而不是逐个调）
+    for (let i = 0; i < 10; i++) {
+      fs.writeFileSync(path.join(tmpFn, `m${i}.v`),
+        `module mod_${i} (input wire clk, output reg [3:0] q);\n  always @(posedge clk) q <= q + 4'd1;\nendmodule\n`)
+    }
+    const batches = []
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      let msg = ''
+      try {
+        const body = route.request().postDataJSON()
+        msg = (body && body.messages || []).map(m => typeof m.content === 'string' ? m.content : JSON.stringify(m.content)).join('\n')
+      } catch { /* ignore */ }
+      const names = [...msg.matchAll(/### 模块 (\w+)/g)].map(m => m[1])
+      batches.push(names)
+      const obj = {}
+      for (const n of names) obj[n] = `AI 描述：${n} 是四位循环计数器（桩）。`
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '```json\n' + JSON.stringify(obj) + '\n```' }, { type: 'done' }]),
+      })
+    })
+    await loadProject(tmpFn, 2500)
+    // 分析前：详情里应是"粗略"模板 + 明确提示
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node')).find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'mod_0')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === 'i')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const before = await page.evaluate(() => ({
+      rough: !!document.querySelector('[data-testid=func-rough]'),
+      ai: !!document.querySelector('[data-testid=func-ai]'),
+      btn: document.querySelector('[data-testid=analyze-module]')?.textContent?.trim() ?? null,
+    }))
+    before.rough && !before.ai && (before.btn || '').includes('功能分析')
+      ? ok('未分析时显示结构模板，并提供「🧠 功能分析」按钮')
+      : bad(`未分析时的功能描述区不对（${JSON.stringify(before)}）`)
+
+    // 详情面板会盖住工具条 → 点详情头部的 ✕ 关掉（Esc 只对信号弹窗生效）
+    await page.evaluate(() => {
+      const panel = document.querySelector('.detail-panel, .module-detail-panel')
+      const btn = panel && Array.from(panel.querySelectorAll('button')).find(b => b.textContent.trim() === '✕')
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(400)
+    if (await page.evaluate(() => !!document.querySelector('[data-testid=func-rough]'))) {
+      throw new Error('详情面板没有关掉，会挡住工具条')
+    }
+    // 全局分析
+    await page.click('[data-testid=analyze-all]')
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid=analyze-all]')
+      return b && b.textContent.includes('全局功能分析')
+    }, null, { timeout: 30000 })
+    const totalAnalyzed = batches.reduce((a, x) => a + x.length, 0)
+    batches.length === 2 && batches[0].length === 8 && totalAnalyzed === 10
+      ? ok(`全局分析按**批**调用模型（${batches.map(x => x.length).join('+')}，覆盖 ${totalAnalyzed} 个模块）`)
+      : bad(`批次不对（${JSON.stringify(batches.map(x => x.length))}，覆盖 ${totalAnalyzed}）`)
+    // 重新打开同一个模块的详情（分析结果应已写入）
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node')).find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'mod_0')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === 'i')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const after = await page.evaluate(() => ({
+      ai: document.querySelector('[data-testid=func-ai]')?.textContent?.trim() ?? null,
+      mark: document.querySelector('.ai-mark')?.textContent?.trim() ?? null,
+      meta: document.querySelector('.detail-func-meta')?.textContent?.trim() ?? null,
+      roughOpen: !!document.querySelector('[data-testid=func-rough]'),
+    }))
+    after.ai && after.ai.includes('AI 描述') && after.mark === 'AI 分析'
+      ? ok(`详情里的功能描述被 AI 结果替换（「${after.ai.slice(0, 30)}…」+「${after.mark}」）`)
+      : bad(`详情没有显示 AI 描述（${JSON.stringify(after)}）`)
+    ;(after.meta || '').includes('分析于')
+      ? ok('AI 描述带生成时间/模型（可溯源）')
+      : bad(`AI 描述缺少时间/模型（${after.meta}）`)
+
+    // 刷新后仍在（本地持久化）
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2500)
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node')).find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'mod_0')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === 'i')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const persisted = await page.evaluate(() => document.querySelector('[data-testid=func-ai]')?.textContent ?? '')
+    persisted.includes('AI 描述')
+      ? ok('分析结果刷新后仍在（按工程持久化在本地）')
+      : bad('刷新后 AI 描述丢了')
+
+    // 详情页按钮：只分析当前模块
+    batches.length = 0
+    await page.click('[data-testid=analyze-module]')
+    await page.waitForTimeout(2000)
+    batches.length === 1 && batches[0].length === 1 && batches[0][0] === 'mod_0'
+      ? ok(`详情按钮**只分析当前模块**（本次请求只含 ${batches[0][0]}）`)
+      : bad(`详情按钮的请求范围不对（${JSON.stringify(batches)}）`)
+    await page.unroute(fnPattern)
+    fs.rmSync(tmpFn, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N20 执行异常：${e.message}`, '检查功能分析按钮或桩流')
+    try { fs.rmSync(tmpFn, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

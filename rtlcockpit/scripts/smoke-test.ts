@@ -28,6 +28,9 @@ import {
   buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
 } from '../src/core/projectSearch'
 import { AGENT_TOOL_SCHEMAS, runAgentTool } from '../src/core/agentTools'
+import {
+  buildAnalysisPrompt, chunkModules, moduleDigest, isStale, parseAnalysisResponse, parseStoredFunctions,
+} from '../src/core/functionAnalysis'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -1961,6 +1964,74 @@ function statementSliceChecks() {
  * 方案：`GenerateOptions.tools` **按调用**下发（不动宿主全局工具面），
  * 工具**在客户端执行**（工程文件在内存里），写权限边界 = **仅新建、工程根内、不覆盖**。
  */
+/**
+ * 模块**功能**分析（2026-10-01，R22）。
+ *
+ * 用户报："目前结构框图的详情中的功能描述，只描述了接口情况，没有真正描述该模块的功能"，
+ * 要求加"全局功能分析"（分析整个工程）与详情页内的"功能分析"（只更新当前模块）。
+ */
+function functionAnalysisChecks() {
+  console.log('== 模块功能分析：提示词 / 解析容错 / 缓存指纹 / 批处理 ==')
+  const src = [
+    'module demo (',
+    '  input wire clk,',
+    '  input wire rst_n,',
+    '  output reg [7:0] q',
+    ');',
+    '  always @(posedge clk) begin',
+    '    if (!rst_n) q <= 8\'d0;',
+    '    else q <= q + 8\'d1;',
+    '  end',
+    'endmodule',
+  ].join('\n')
+  const mod = parseVerilog(src, 'demo.sv', 'systemverilog')[0]
+
+  // ① 指纹：同源码稳定、源码一变就变
+  const d1 = moduleDigest(src, mod)
+  check('模块指纹稳定（同源码两次相同）', d1 === moduleDigest(src, mod) && d1.length === 8, d1)
+  const src2 = src.replace("q + 8\'d1", "q + 8\'d2")
+  check('源码变了指纹就变（缓存据此失效）', moduleDigest(src2, mod) !== d1)
+  check('没有结果 / 指纹不符都算过时',
+    isStale(undefined, d1) && isStale({ text: 'x', at: 0, digest: 'deadbeef' }, d1)
+      && !isStale({ text: 'x', at: 0, digest: d1 }, d1))
+
+  // ② 批处理：66 个模块按 8 个一批
+  check('按批分组（默认每批 8 个，用于一次请求分析多个模块）',
+    chunkModules(Array.from({ length: 66 }, (_, i) => i)).length === 9
+      && chunkModules([1, 2, 3], 2).length === 2)
+
+  // ③ 提示词：必须自带"只依据给出材料""严格 JSON""键是模块名"
+  const prompt = buildAnalysisPrompt([{ mod, source: src, roughSummary: '含 2 输入 1 输出' }])
+  check('提示词包含模块素材（端口/源码）与模块名清单',
+    prompt.text.includes('模块 demo') && prompt.text.includes('input') && prompt.text.includes('always')
+      && prompt.moduleNames.join(',') === 'demo')
+  check('提示词明确要求"只依据给出材料、不要臆造"',
+    prompt.text.includes('不要臆造') && prompt.text.includes('严格 JSON'))
+  check('提示词要求描述"做什么/数据通路/控制"，而不是复述端口',
+    prompt.text.includes('做什么') && prompt.text.includes('数据通路') && prompt.text.includes('控制'))
+
+  // ④ 解析容错：围栏 JSON / 裸 JSON / 带解释 / 多余模块名 / 逐行兜底
+  const p1 = parseAnalysisResponse('```json\n{"demo": "这是一个计数器。"}\n```', ['demo'])
+  check('解析代码围栏里的 JSON', p1.demo === '这是一个计数器。', JSON.stringify(p1))
+  const p2 = parseAnalysisResponse('好的，结果如下：\n{"demo":"计数器。"}\n以上。', ['demo'])
+  check('解析夹在正文里的裸 JSON', p2.demo === '计数器。', JSON.stringify(p2))
+  const p3 = parseAnalysisResponse('{"demo":"计数器。","不存在的模块":"忽略我"}', ['demo'])
+  check('只保留本次请求的模块（模型多写的模块名被丢弃）',
+    p3.demo === '计数器。' && p3['不存在的模块'] === undefined, JSON.stringify(p3))
+  check('JSON 残缺时退回逐行"模块名: 描述"解析',
+    parseAnalysisResponse('demo: 这是一个八位循环计数器，带异步复位。', ['demo']).demo?.includes('计数器'))
+  check('完全解析不出来时返回空对象（不抛异常）',
+    Object.keys(parseAnalysisResponse('模型今天不想说话', ['demo'])).length === 0)
+
+  // ⑤ 存储：坏数据不能把界面打挂
+  check('坏存档被安全丢弃（不会抛）',
+    Object.keys(parseStoredFunctions('{oops')).length === 0
+      && Object.keys(parseStoredFunctions(null)).length === 0)
+  const good = parseStoredFunctions(JSON.stringify({ 'demo.sv::demo': { text: '计数器', at: 1, digest: 'ab' } }))
+  check('正常存档被读回（含 digest）', good['demo.sv::demo']?.text === '计数器')
+  check('缺 text 的条目被丢弃', Object.keys(parseStoredFunctions(JSON.stringify({ k: { at: 1 } }))).length === 0)
+}
+
 function agentToolChecks() {
   console.log('== 原生工具（agent）：schema / 执行 / 边界 / 协议 ==')
   const files: Record<string, string> = {
@@ -2501,6 +2572,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  functionAnalysisChecks()
   agentToolChecks()
   attachScopeChecks()
   portSnippetChecks()
