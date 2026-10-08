@@ -2047,9 +2047,31 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
           ? { cls: el.className, deco: getComputedStyle(el).textDecorationLine }
           : null
       }
+      // 取某一"行号"上的词（同一词可能多处出现：声明处与使用处要分别看）
+      const probeAt = (w, lineNo) => {
+        const lineEl = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+          .find(l => (l.parentElement?.getAttribute('style') ?? '').includes('top:')
+            ? false : false)
+        void lineEl
+        const all = Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+        // 通过 Monaco 的行号 gutter 对齐：第 N 行 = 该 view-line 的 top 与 line-number 匹配的最近一行
+        const target = all.find(l => {
+          const r = l.getBoundingClientRect()
+          const gutters = Array.from(document.querySelectorAll('.monaco-editor .line-numbers'))
+          const g = gutters.find(x => Math.abs(x.getBoundingClientRect().top - r.top) < 3)
+          return g && Number(g.textContent) === lineNo
+        })
+        const els = Array.from(target?.querySelectorAll('span') ?? [])
+        const el = els.find(sp => norm(sp.textContent).trim() === w)
+          ?? els.filter(sp => norm(sp.textContent).includes(w))
+            .sort((a, b) => a.textContent.length - b.textContent.length)[0]
+        return el ? { cls: el.className, deco: getComputedStyle(el).textDecorationLine } : null
+      }
       return {
         jumpable: probe('child'),
         plain: probe('endmodule'),
+        declLine: probeAt('w_mid', 3),      // 声明行（不该有下划线）
+        useLine: probeAt('w_mid', 5),       // 使用行（该有）
         totalLinks: spans.filter(sp => sp.className.includes('detected-link')).length,
       }
     })
@@ -2059,6 +2081,13 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     afford.plain && !afford.plain.cls.includes('detected-link') && afford.plain.deco === 'none'
       ? ok('不可跳的词没有下划线（线索只在能跳的位置上）')
       : bad(`不可跳的词也画了下划线（${JSON.stringify(afford.plain)}）`)
+    // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要"
+    afford.useLine && afford.useLine.cls.includes('detected-link') && afford.useLine.deco === 'underline'
+      ? ok('信号**使用处**有下划线（能跳）')
+      : bad(`信号使用处没有下划线（${JSON.stringify(afford.useLine)}）`)
+    afford.declLine && !afford.declLine.cls.includes('detected-link') && afford.declLine.deco === 'none'
+      ? ok('信号**声明行**没有下划线（声明本身就是目标，点它等于原地不动）')
+      : bad(`声明行仍被画了下划线（${JSON.stringify(afford.declLine)}）`)
     // 悬停提示：Monaco 的 hover 容器是预建后复用的，必须读 textContent（innerText 会因隐藏态漏掉）
     const spotTip = await page.evaluate(() => {
       const norm = (t) => t.replace(/\u00a0/g, ' ')

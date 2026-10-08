@@ -2148,9 +2148,18 @@ function definitionChecks() {
   check('链接线索：`include 的目标文件名可跳（列号落在文件名上）',
     links.some(l => l.startLine === 1 && l.startColumn === 11 && l.tooltip.includes('inc_defs.vh')),
     JSON.stringify(links.filter(l => l.startLine === 1)))
-  check('链接线索：信号声明处可跳（第 4 行 w_unused）',
-    links.some(l => l.startLine === 4 && l.startColumn === 8 && l.tooltip.includes('w_unused')),
+  // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要" —— 声明行不画线、只画使用处
+  const declLine = (name: string, line: number) =>
+    links.some(l => l.startLine === line && l.tooltip.includes(name))
+  check('链接线索：信号的**使用处**画线（`w_mid` 声明在第 3 行、用在第 5/6 行）',
+    links.some(l => l.startLine === 5 && l.tooltip.includes('w_mid'))
+      && links.some(l => l.startLine === 6 && l.tooltip.includes('w_mid')),
+    JSON.stringify(links.filter(l => l.tooltip.includes('w_mid')).map(l => `${l.startLine}:${l.startColumn}`)))
+  check('链接线索：信号的**声明行不画线**（第 4 行 w_unused 是声明，点它等于原地不动）',
+    !declLine('w_unused', 4),
     JSON.stringify(links.filter(l => l.startLine === 4)))
+  check('链接线索：提示写明"声明在第几行"（而不是含糊的"可跳"）',
+    links.some(l => l.tooltip.includes('声明在第')), JSON.stringify(links[0]?.tooltip))
   check('链接线索不含无关行（每行的列号都落在词上，且没有 0 列）',
     links.every(l => l.startLine >= 1 && l.startColumn >= 1 && l.endColumn > l.startColumn))
   check('空文件没有链接线索（不崩）',

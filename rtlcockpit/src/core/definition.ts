@@ -37,6 +37,9 @@ export interface DefinitionQuery {
 
 const INCLUDE_LINE_RE = /^\s*`include\s+"([^"]+)"|^\s*`include\s+<([^>]+)>/
 
+/** 一个文件里最多画多少条链接线索（超出则只留结构性线索，避免满屏下划线） */
+export const MAX_LINKS = 200
+
 /** 目标文件名 → 已载入文件里的匹配（先精确/后缀匹配，再退化到同名不同目录） */
 function findIncludedFile(target: string, files: Record<string, string>): string[] {
   const norm = target.replace(/\\/g, '/').replace(/^\.\//, '')
@@ -214,18 +217,38 @@ export function listDefinitionLinks(q: {
     }
   }
 
-  // ③ 信号声明处
+  /**
+   * ③ 信号的**使用处**（2026-10-01，R32：**声明处不画线**）。
+   *
+   * 用户反馈："某些定义语句本身被加上了下划线。这个没必要" —— 声明行本身就是跳转目标，
+   * 在那儿画线等于"点了原地不动"，纯噪声。所以只给使用处画线，工具提示写明声明在第几行。
+   *
+   * 两个护栏：同名出现在别的词里不算（整词匹配）；链接总数有上限 —— 超大文件里
+   * 满屏下划线比没有线索更糟，超过上限就**只保留结构性线索**（例化 / include）。
+   */
+  const sigLinks: DefinitionLink[] = []
+  const seen = new Set<string>()
   for (const mod of mods) {
     for (const s of buildSignalIndex(mod, src).signals) {
-      const text = lines[s.line - 1] ?? ''
-      const col = colOf(text, s.name)
-      if (col <= 0) continue
-      out.push({
-        startLine: s.line, startColumn: col, endLine: s.line, endColumn: col + s.name.length,
-        tooltip: `Ctrl+点击 / F12：${s.name} 的声明（第 ${s.line} 行）`,
-        file: q.file, line: s.line,
-      })
+      const re = new RegExp(`\\b${s.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g')
+      for (let i = 0; i < lines.length; i++) {
+        if (i + 1 === s.line) continue                       // 声明行不画线
+        re.lastIndex = 0
+        let m: RegExpExecArray | null
+        while ((m = re.exec(lines[i]))) {
+          const key = `${i + 1}:${m.index + 1}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          sigLinks.push({
+            startLine: i + 1, startColumn: m.index + 1, endLine: i + 1, endColumn: m.index + 1 + s.name.length,
+            tooltip: `Ctrl+点击 / F12：${s.name} 的声明在第 ${s.line} 行`,
+            file: q.file, line: s.line,
+          })
+        }
+      }
     }
   }
+  // 上限：结构性线索（例化/include）永远保留，信号使用处超量则整体不画
+  if (out.length + sigLinks.length <= MAX_LINKS) out.push(...sigLinks)
   return out
 }
