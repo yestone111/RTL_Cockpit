@@ -2,7 +2,7 @@
 // 修 14：同层超阈值分组；修 15：跟随模式语义 + 同文件高亮；修 17：找到我合并语义
 // 修 9：时钟域三级着色；v1.0 §5.2：时钟/复位树边随展开显示
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import * as d3 from 'd3'
 import type { GenerateFrame, InstanceNode } from '../../core/types'
@@ -251,7 +251,16 @@ export default function DiagramPanel(p: Props) {
   useEffect(() => { setActiveDomain(null) }, [p.view, p.project])
 
   // 信号流向视图：用户手动选择的模块（null = 跟随光标所在模块）
-  const [flowPick, setFlowPick] = useState<string | null>(null)
+  /**
+   * 信号流向的**模块来源**（2026-10-01，R26）：不再有"选模块"下拉，
+   * 默认**跟随左侧的当前模块**（左侧文件树点开哪个文件 / 光标落在哪个 module，
+   * 右侧就切到那个 module）；点「📌 固定信号」把右侧整个冻结（module + 信号都不再跟随），
+   * 再点一次解除。
+   */
+  // 只冻结**模块**：信号本来就不会因为左侧操作被重置，固定期间用户仍可自由点别的信号
+  const [flowPinKey, setFlowPinKey] = useState<string | null>(null)
+  /** 记住最后一次"跟随到的模块"：光标离开代码区时不至于整块图消失 */
+  const [flowFollowKey, setFlowFollowKey] = useState<string | null>(null)
   // 选中的信号（点选后追踪全链路；null = 显示该模块的数据流总览）
   const [flowSignal, setFlowSignal] = useState<string | null>(null)
   // 已展开内部逻辑的模块作用域（点节点右上角 + 展开）
@@ -741,8 +750,19 @@ export default function DiagramPanel(p: Props) {
     return flowModuleList.some(m => m.key === k) ? k : null
   }, [p.current, flowModuleList])
 
-  // 规矩 1：选择模块之前什么都不显示（不自动跟随、不预选）
-  const flowKey = flowPick
+  // 规矩 1（2026-10-01 修订）：**固定时**用固定住的模块；否则跟随左侧当前模块。
+  // 还没有跟随目标（没打开文件 / 工程为空）时什么都不显示，并给出提示。
+  const flowKey = flowPinKey ?? currentModKey ?? flowFollowKey
+
+  // 跟随目标变化时记下来（固定期间不记，避免解冻后跳到别处）
+  useEffect(() => {
+    if (!flowPinKey && currentModKey) setFlowFollowKey(currentModKey)
+  }, [flowPinKey, currentModKey])
+
+  /** 固定 / 解除：固定住当前模块（左侧怎么点都不再改变右侧） */
+  const togglePin = useCallback(() => {
+    setFlowPinKey(prev => (prev ? null : flowKey))
+  }, [flowKey])
 
   // 切换模块时清空已选信号（避免信号名对不上）
   useEffect(() => { setFlowSignal(null) }, [flowKey])
@@ -751,6 +771,14 @@ export default function DiagramPanel(p: Props) {
     setExpandedScopes(new Set())
     setRevealedScopes(new Set())
   }, [flowSignal])
+
+  /** 跟随/固定目标在模块清单里的统计项（文案用；找不到时兜底成只报模块名） */
+  const flowModEntry = useMemo(() => {
+    const hit = flowModuleList.find(m => m.key === flowKey)
+    if (hit) return hit
+    const name = flowKey ? flowKey.split('::')[1] : ''
+    return { key: flowKey ?? '', moduleName: name, file: '', dataEdges: 0, signals: 0, mainlineSignals: 0 }
+  }, [flowModuleList, flowKey])
 
   /** 选中模块的定义与源码 */
   const flowMod = useMemo(
@@ -1023,14 +1051,21 @@ export default function DiagramPanel(p: Props) {
       </div>
       {p.view === 'flow' && (
         <div className="diagram-note flow-toolbar">
-          <span>模块：</span>
-          <select value={flowKey ?? ''} onChange={e => setFlowPick(e.target.value || null)}>
-            <option value="">— 请选择模块 —</option>
-            {flowModuleList.length === 0 && <option value="" disabled>（工程内没有模块）</option>}
-            {flowModuleList.map(m => (
-              <option key={m.key} value={m.key}>{flowModuleLabel(m)}</option>
-            ))}
-          </select>
+          <span className={flowPinKey ? 'flow-mod pinned' : 'flow-mod'} data-testid="flow-module">
+            {flowMod
+              ? (flowPinKey ? `📌 ${flowModuleLabel(flowModEntry)}` : `跟随左侧：${flowModuleLabel(flowModEntry)}`)
+              : '未定位模块'}
+          </span>
+          <button type="button"
+                  className={flowPinKey ? 'tab fit-tab active' : 'tab fit-tab'}
+                  data-testid="pin-flow"
+                  disabled={!flowKey}
+                  title={flowPinKey
+                    ? '解除固定：右侧重新跟随左侧的当前模块'
+                    : '固定当前模块：左侧怎么点、光标怎么移，右侧都不再变（信号仍可自由切换）'}
+                  onClick={togglePin}>
+            {flowPinKey ? '📌 已固定（点击解除）' : '📌 固定信号'}
+          </button>
           {flowView && (
             <span className="flow-stat">
               {flowView.rnodes.length} 节点 · {flowView.redges.length} 连线 · 分层 {flowView.lay.maxLayer + 1} 列
@@ -1043,13 +1078,6 @@ export default function DiagramPanel(p: Props) {
             <button type="button" className="legend-clear"
                     title="折叠所有已展开的模块内部逻辑"
                     onClick={() => setExpandedScopes(new Set())}>全部折叠</button>
-          )}
-          {flowPick === null && currentModKey && (
-            <button type="button" className="legend-clear"
-                    title={`用光标所在模块：${currentModKey.split('::')[1]}`}
-                    onClick={() => setFlowPick(currentModKey)}>
-              用光标模块
-            </button>
           )}
           <span className="flow-hint">箭头一律自左向右；回流会复制模块副本</span>
         </div>
@@ -1329,9 +1357,14 @@ export default function DiagramPanel(p: Props) {
           })()}
 
           {p.view === 'flow' && !flowKey && (
-            <text x={40} y={60} fill="#8a8a96" fontSize={13}>
-              请先在左上方选择模块；选完模块后再点选信号查看走向
-            </text>
+            <g>
+              <text x={40} y={54} fill="#8a8a96" fontSize={13}>
+                在左侧文件树点开某个模块所在的文件（或把光标放进模块里），右侧会自动跟随
+              </text>
+              <text x={40} y={78} fill="#8a8a96" fontSize={13}>
+                选中后左侧会列出该模块的信号：主线（带 data）在最前；再点「📌 固定信号」可冻结当前视图
+              </text>
+            </g>
           )}
 
           {p.view !== 'flow' && layout.links.map((l, i) => {

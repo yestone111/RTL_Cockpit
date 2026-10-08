@@ -1331,21 +1331,40 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
     await page.waitForTimeout(800)
-    const opts = await page.$$eval('select option', els => els.map(e => e.textContent.trim()).filter(Boolean))
-    const modCount = opts.filter(o => o !== '— 请选择模块 —').length
-    modCount === 4
-      ? ok(`模块下拉列出**全部模块**（4 个，含没有实例间连线的叶子模块）`)
-      : bad(`模块下拉数量不对（${modCount}：${JSON.stringify(opts)}）`)
-    opts.some(o => o.startsWith('leaf_mux（主线信号 2'))
-      ? ok(`叶子模块出现在下拉里（「${opts.find(o => o.startsWith('leaf_mux'))}」）`)
-      : bad(`叶子模块不在下拉里（${JSON.stringify(opts)}）`)
-    opts.some(o => o.startsWith('top（1 条连接'))
-      ? ok(`有内部连线的模块仍标注连接数（「${opts.find(o => o.startsWith('top'))}」）`)
-      : bad(`有连接的模块文案不对（${JSON.stringify(opts)}）`)
-
-    // 选中叶子模块 → 信号列表按主线分组
-    await page.selectOption('select', { label: opts.find(o => o.startsWith('leaf_mux')) })
-    await page.waitForTimeout(1200)
+    const modText = () => page.evaluate(() =>
+      document.querySelector('[data-testid=flow-module]')?.textContent?.trim() ?? null)
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    ;!(await page.evaluate(() => !!document.querySelector('.flow-toolbar select')))
+      ? ok('「选择模块」下拉已去掉（模块改为跟随左侧）')
+      : bad('信号流向里仍然存在选模块下拉')
+    // 逐个点左侧文件树 → 右侧模块应依次跟随（含叶子模块）
+    const followed = []
+    for (const [file, mod] of [['a.v', 'stage_a'], ['b.v', 'stage_b'], ['leaf.v', 'leaf_mux'], ['top.v', 'top']]) {
+      await openTree(file)
+      followed.push(((await modText()) || '').includes(mod))
+    }
+    followed.every(Boolean)
+      ? ok('点左侧文件树，右侧模块**依次跟随**（stage_a → stage_b → leaf_mux → top）')
+      : bad(`跟随不完整（${JSON.stringify(followed)}）`)
+    await openTree('leaf.v')
+    const leafText = await modText()
+    ;(leafText || '').includes('leaf_mux') && (leafText || '').includes('主线信号 2')
+      ? ok(`叶子模块（0 子实例）也能跟随并给出统计（「${leafText}」）`)
+      : bad(`叶子模块的跟随指示不对（${leafText}）`)
+    await openTree('top.v')
+    const topText = await modText()
+    ;(topText || '').includes('top') && (topText || '').includes('1 条连接')
+      ? ok(`有内部连线的模块跟随时会标出连接数（「${topText}」）`)
+      : bad(`有连接模块的指示不对（${topText}）`)
+    await openTree('leaf.v')
+    await page.waitForTimeout(600)
     const sig = await page.evaluate(() => {
       const main = document.querySelector('[data-testid=sig-group-mainline]')?.textContent?.trim() ?? null
       const others = document.querySelector('[data-testid=sig-group-others]')?.textContent?.trim() ?? null
@@ -1391,9 +1410,9 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     picked.active && picked.back
       ? ok('点主线信号进入链路模式（chip 高亮 + 出现「返回模块总览」）')
       : bad(`选信号后状态不对（${JSON.stringify(picked)}）`)
-    // 换模块 → 信号列表跟着换
-    await page.selectOption('select', { label: opts.find(o => o.startsWith('top')) })
-    await page.waitForTimeout(1000)
+    // 换模块（点左侧文件树）→ 信号列表跟着换
+    await openTree('top.v')
+    await page.waitForTimeout(600)
     const after = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
     !after.includes('i_act_data') && after.length > 0
       ? ok(`换模块后信号列表随之更新（不再出现上个模块的信号）`)
@@ -1405,6 +1424,102 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N23 执行异常：${e.message}`, '检查信号流向的模块清单或信号分组')
     try { fs.rmSync(tmpFlow, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N24 信号流向：模块跟随左侧 + 「固定信号」冻结（2026-10-01 新增） ==')
+  // 用户要求："信号流向中，选择模块就不需要了，直接左侧点选哪个 module，右侧跟随变动；
+  // 选择模块可以替换成一个固定信号的按钮，点选之后，左侧点选 module，右侧就不跟着改变 module 了。"
+  const tmpPin = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-pin-'))
+  try {
+    fs.writeFileSync(path.join(tmpPin, 'alpha.v'),
+      'module alpha (input wire i_clk, input wire [7:0] i_act_data, output wire [7:0] o_x_wr_data);\n'
+      + '  assign o_x_wr_data = i_act_data;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpPin, 'beta.v'),
+      'module beta (input wire i_clk, input wire [7:0] i_pay_data, output wire [7:0] o_rd_data);\n'
+      + '  assign o_rd_data = i_pay_data;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpPin, 'gamma.v'),
+      'module gamma (input wire i_clk, output wire o_ok);\n  assign o_ok = i_clk;\nendmodule\n')
+    await loadProject(tmpPin, 2500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(900)
+    const modText = () => page.evaluate(() =>
+      document.querySelector('[data-testid=flow-module]')?.textContent?.trim() ?? null)
+    const pinText = () => page.evaluate(() =>
+      document.querySelector('[data-testid=pin-flow]')?.textContent?.trim() ?? null)
+    const openTree = async (name) => {
+      await page.evaluate(n => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === n)
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, name)
+      await page.waitForTimeout(900)
+    }
+    const isFollowing = (t) => (t || '').startsWith('跟随左侧：')
+    const isPinned = (t) => (t || '').startsWith('📌')
+
+    // 未固定 → 跟随
+    await openTree('alpha.v')
+    const a1 = await modText()
+    isFollowing(a1) && a1.includes('alpha')
+      ? ok(`未固定时跟随左侧（「${a1}」）`)
+      : bad(`未固定时没有跟随（${a1}）`)
+    await openTree('beta.v')
+    const b1 = await modText()
+    isFollowing(b1) && b1.includes('beta')
+      ? ok(`左侧换文件，右侧立刻跟着换（alpha → beta）`)
+      : bad(`换文件后右侧没跟随（${b1}）`)
+    ;(await pinText()) === '📌 固定信号'
+      ? ok('工具条上有「📌 固定信号」按钮（替代原来的选模块下拉）')
+      : bad(`固定按钮文案不对（${await pinText()}）`)
+
+    // 固定 → 左侧怎么点都不变
+    await page.click('[data-testid=pin-flow]')
+    await page.waitForTimeout(500)
+    ;(await pinText()).includes('已固定')
+      ? ok('点一下按钮进入固定状态（按钮变为「📌 已固定」）')
+      : bad(`按钮没有进入固定状态（${await pinText()}）`)
+    await openTree('alpha.v')
+    const pinned1 = await modText()
+    isPinned(pinned1) && pinned1.includes('beta')
+      ? ok(`固定后左侧换文件，右侧**仍然是固定时的模块**（${pinned1.replace('📌 ', '')}）`)
+      : bad(`固定后右侧被左侧改变了（${pinned1}）`)
+    await openTree('gamma.v')
+    const pinned2 = await modText()
+    pinned2.includes('beta') && !pinned2.includes('gamma')
+      ? ok('固定期间连续切多个文件，右侧都不动（module 冻结）')
+      : bad(`固定期间右侧变了（${pinned2}）`)
+    // 固定期间信号仍可自由切换（只冻结 module）
+    const sigBefore = await page.evaluate(() => Array.from(document.querySelectorAll('.flow-sig-list .signal-chip')).map(c => c.textContent.trim()))
+    sigBefore.length > 0 && await page.click(`[data-testid=signal-chip-${sigBefore[0]}]`)
+    const sigAfter = await page.evaluate(() => ({
+      active: document.querySelector('.flow-sig-list .signal-chip.active')?.textContent?.trim() ?? null,
+      mod: document.querySelector('[data-testid=flow-module]')?.textContent?.trim() ?? '',
+    }))
+    sigAfter.active === sigBefore[0] && sigAfter.mod.includes('beta')
+      ? ok(`固定期间信号仍可自由切换（选中「${sigAfter.active}」，模块保持 beta）`)
+      : bad(`固定期间信号切换异常（${JSON.stringify(sigAfter)}）`)
+
+    // 解除 → 重新跟随
+    await page.click('[data-testid=pin-flow]')
+    await page.waitForTimeout(800)
+    const afterUnpin = await modText()
+    isFollowing(afterUnpin) && afterUnpin.includes('gamma')
+      ? ok(`再点一次解除固定，立刻回到跟随（「${afterUnpin}」）`)
+      : bad(`解除后没有恢复跟随（${afterUnpin}）`)
+    ;(await pinText()) === '📌 固定信号'
+      ? ok('解除后按钮恢复为「📌 固定信号」')
+      : bad(`解除后按钮文案不对（${await pinText()}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpPin, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N24 执行异常：${e.message}`, '检查模块跟随或固定按钮')
+    try { fs.rmSync(tmpPin, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
