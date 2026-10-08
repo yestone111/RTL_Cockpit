@@ -23,7 +23,9 @@ import {
   applyStatementEdits, buildSignalIndex, locateStatement, splitBySignal,
   sliceStatements, moduleBody, blankComments,
 } from '../src/core/signalIndex'
-import { analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlowGraph } from '../src/core/signalFlow'
+import {
+  analyzeModuleConnections, analyzeSignalFlow, emptySignalFlow, layoutFlowGraph, visibleConnectionEdges,
+} from '../src/core/signalFlow'
 import {
   buildProjectSearchContext, extractSearchTerms, searchProject, SEARCH_LIMITS,
 } from '../src/core/projectSearch'
@@ -1970,6 +1972,64 @@ function statementSliceChecks() {
  * 用户报："目前结构框图的详情中的功能描述，只描述了接口情况，没有真正描述该模块的功能"，
  * 要求加"全局功能分析"（分析整个工程）与详情页内的"功能分析"（只更新当前模块）。
  */
+/**
+ * 结构框图里的实例间连线（2026-10-01，R23）。
+ *
+ * 用户问："ep_msg_demux 输出 o_act_data 不是连接了 ep_act_ingress 么？怎么结构框图中没有显示这个关系"。
+ * 事实：`analyzeModuleConnections` 早算出了这条边，但只被"信号流向"视图用（还要三个条件才画）；
+ * 结构视图只画层次。现在结构视图也对"已展开、两端都可见"的实例画 data 连线。
+ */
+function structureConnectionChecks() {
+  console.log('== 结构框图的实例间连线（R23） ==')
+  const src = [
+    'module top (input wire clk, output wire q);',
+    '  wire [7:0] mid;',
+    '  wire [7:0] mid2;',
+    '  wire rst;',
+    '  sub_a u_a (.o_data(mid), .o_rst(rst), .i_clk(clk));',
+    '  sub_b u_b (.i_data(mid), .o_data(mid2), .i_clk(clk));',
+    '  sub_c u_c (.i_data(mid2), .i_rst(rst));',
+    '  assign q = mid[0];',
+    'endmodule',
+  ].join('\n')
+  const childSrc = (name: string) => [
+    `module ${name} (input wire i_clk, input wire i_data, input wire i_rst, output wire [7:0] o_data, output wire o_rst);`,
+    '  assign o_data = 8\'d0;',
+    '  assign o_rst = 1\'b0;',
+    'endmodule',
+  ].join('\n')
+  const files: Record<string, string> = {
+    'top.v': src, 'a.v': childSrc('sub_a'), 'b.v': childSrc('sub_b'), 'c.v': childSrc('sub_c'),
+  }
+  // 直接用模块定义（省去工程装配）
+  const top = parseVerilog(src, 'top.v', 'systemverilog')[0]
+  const defs = new Map<string, ModuleInfo>([
+    ['sub_a', parseVerilog(childSrc('sub_a'), 'a.v', 'systemverilog')[0]],
+    ['sub_b', parseVerilog(childSrc('sub_b'), 'b.v', 'systemverilog')[0]],
+    ['sub_c', parseVerilog(childSrc('sub_c'), 'c.v', 'systemverilog')[0]],
+  ])
+  const lookup = (n: string) => defs.get(n)
+  void files
+
+  const all = visibleConnectionEdges(top, lookup, ['u_a', 'u_b', 'u_c'])
+  const data = all.edges.filter(e => e.signal === 'mid')
+  check('结构视图能找到"实例到实例"的数据连线（u_a.o_data → u_b.i_data）',
+    data.length === 1 && data[0].fromInstance === 'u_a' && data[0].toInstance === 'u_b'
+      && data[0].fromPort === 'o_data' && data[0].toPort === 'i_data',
+    JSON.stringify(all.edges))
+  check('只画 data 类：时钟连线不计入（i_clk 两条边被排除）',
+    !all.edges.some(e => e.signal === 'clk'), JSON.stringify(all.edges.map(e => e.signal)))
+  check('两端都要**可见**：把 u_b 折叠掉（不在可见集合里）时该边消失',
+    visibleConnectionEdges(top, lookup, ['u_a', 'u_c']).edges.length === 0,
+    JSON.stringify(visibleConnectionEdges(top, lookup, ['u_a', 'u_c']).edges))
+  const capped = visibleConnectionEdges(top, lookup, ['u_a', 'u_b', 'u_c'], 1)
+  check('总量上限生效并标记截断（truncated=true，total 仍是真实总数）',
+    capped.edges.length === 1 && capped.truncated && capped.total >= 2,
+    JSON.stringify({ n: capped.edges.length, total: capped.total, truncated: capped.truncated }))
+  check('reset 类连线也不进结构视图（另有复位树视图）',
+    !all.edges.some(e => e.kind !== 'data'), JSON.stringify(all.edges.map(e => e.kind)))
+}
+
 function functionAnalysisChecks() {
   console.log('== 模块功能分析：提示词 / 解析容错 / 缓存指纹 / 批处理 ==')
   const src = [
@@ -2572,6 +2632,7 @@ async function main() {
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
+  structureConnectionChecks()
   functionAnalysisChecks()
   agentToolChecks()
   attachScopeChecks()

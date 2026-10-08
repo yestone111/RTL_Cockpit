@@ -1288,6 +1288,74 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpFn, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N21 结构框图的实例间连线（2026-10-01 新增） ==')
+  // 用户问："ep_msg_demux 输出 o_act_data 不是连接了 ep_act_ingress 么？怎么结构框图中没有显示这个关系"。
+  // 数据早有（analyzeModuleConnections），但结构视图只画层次 —— 现在展开的模块内会画 data 连线。
+  const tmpConn = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-conn-'))
+  try {
+    fs.writeFileSync(path.join(tmpConn, 'top.v'), [
+      'module top (input wire clk, output wire q);',
+      '  wire [7:0] mid;',
+      '  producer u_prod (.o_data(mid), .i_clk(clk));',
+      '  consumer u_cons (.i_data(mid), .i_clk(clk));',
+      '  assign q = mid[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpConn, 'producer.v'),
+      'module producer (input wire i_clk, output wire [7:0] o_data);\n  assign o_data = 8\'d0;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpConn, 'consumer.v'),
+      'module consumer (input wire i_clk, input wire [7:0] i_data);\n  wire [7:0] x;\n  assign x = i_data;\nendmodule\n')
+    await loadProject(tmpConn, 2500)
+    // 展开 top
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node'))
+        .find(x => (x.querySelector('text')?.textContent.trim() ?? '') === 'top')
+      Array.from(g?.querySelectorAll('text') ?? []).find(t => t.textContent.trim() === '+')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1200)
+    const conns = await page.evaluate(() => Array.from(document.querySelectorAll('g.struct-conn'))
+      .map(g => g.querySelector('title')?.textContent ?? ''))
+    conns.some(t => t.includes('mid') && t.includes('u_prod') && t.includes('u_cons'))
+      ? ok(`结构框图画出了实例间连线（${conns.find(t => t.includes('mid'))}）`)
+      : bad(`结构框图没有画实例间连线（${JSON.stringify(conns)}）`)
+    const toggle = await page.evaluate(() => document.querySelector('[data-testid=toggle-conns]')?.textContent?.trim() ?? null)
+    ;(toggle || '').includes('实例连线')
+      ? ok(`工具条上有「⇄ 实例连线」开关与条数（「${toggle}」）`)
+      : bad(`工具条没有连线开关（${toggle}）`)
+
+    // 悬停某个实例 → 只强调它的连线并显示信号名（回答"这个实例连到谁"）
+    await page.evaluate(() => {
+      const g = Array.from(document.querySelectorAll('.diagram-svg g.node'))
+        .find(x => (x.querySelector('text')?.textContent.trim() ?? '').startsWith('u_prod'))
+      g?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+      g?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))
+    })
+    await page.waitForTimeout(600)
+    const hot = await page.evaluate(() => ({
+      n: document.querySelectorAll('g.struct-conn.hot').length,
+      labels: Array.from(document.querySelectorAll('g.struct-conn text')).map(t => t.textContent),
+    }))
+    hot.n > 0 && hot.labels.includes('mid')
+      ? ok(`悬停实例时高亮它的连线并显示信号名（hot=${hot.n}，标签=${JSON.stringify(hot.labels)}）`)
+      : bad(`悬停没有高亮连线（hot=${hot.n} 标签=${JSON.stringify(hot.labels)}）`)
+
+    // 关掉开关 → 连线全部消失
+    await page.click('[data-testid=toggle-conns]')
+    await page.waitForTimeout(600)
+    const off = await page.evaluate(() => document.querySelectorAll('g.struct-conn').length)
+    off === 0 ? ok('关掉开关后连线不再绘制（可随时清屏）') : bad(`关掉开关仍有 ${off} 条连线`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2000)
+    fs.rmSync(tmpConn, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N21 执行异常：${e.message}`, '检查结构视图连线渲染或开关')
+    try { fs.rmSync(tmpConn, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)
