@@ -137,3 +137,16 @@ export function orderInstancesByMainline(
   onMain.sort((a, b) => (level.get(a)! - level.get(b)!) || instances.indexOf(a) - instances.indexOf(b))
   return { mainline: onMain, rest, level, maxLevel }
 }
+
+/**
+ * 把一组信号按"是不是主线"分组（主线在前，其余保持原顺序）。
+ * 信号流向视图的信号列表据此**把主线排在最前并分组标注**（2026-10-01，R25）。
+ */
+export function splitSignalsByRole<T extends { name: string }>(
+  signals: readonly T[],
+): { mainline: T[]; others: T[] } {
+  const mainline: T[] = []
+  const others: T[] = []
+  for (const s of signals) (isMainline(classifySignalRole(s.name)) ? mainline : others).push(s)
+  return { mainline, others }
+}

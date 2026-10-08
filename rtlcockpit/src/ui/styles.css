@@ -391,6 +391,14 @@ body {
 }
 .open-folder-btn:hover { border-color: #4f8ef7; color: #4f8ef7; background: #f5f9ff; }
 .explorer-live { font-size: 10px; flex: 0 0 auto; }
+/* 信号流向：主线信号分组标题 + 主线 chip 高亮 */
+.flow-sig-group {
+  width: 100%; font-size: 10.5px; font-weight: 600; color: #2f7d5a;
+  margin: 6px 0 2px; padding-bottom: 2px; border-bottom: 1px dashed #cfe6da;
+}
+.flow-sig-group + .flow-sig-group { margin-top: 8px; }
+.signal-chip.mainline { border-color: #9ccdb4; background: #f2fbf6; }
+.signal-chip.mainline.active { border-color: #2f7d5a; }
 .explorer-include {
   font-size: 10.5px; color: #3f6ea8; background: #f4f8ff;
   border-top: 1px solid #e2ecfb; border-bottom: 1px solid #e2ecfb;
