@@ -1971,21 +1971,21 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       ? ok(`F12 点 \`include 的文件名 → 跳到被包含文件（${after2.file}:${after2.line}）`)
       : bad(`include 没有跳对（${JSON.stringify(after2)}）`)
 
-    // ③ 信号名（在**使用处**）→ 声明行
+    // ③ 信号**不跳**（R33：用户要求"就 include 和例化的 module 带就可以了"；
+    //    之前把信号也纳入，`ep_rt_dispatch.sv` 里满屏端口/变量都带下划线）
     await page.evaluate(() => {
       const row = Array.from(document.querySelectorAll('.explorer-row.file'))
         .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
       row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
     await page.waitForTimeout(800)
-    // 用唯一串 `w_mid[0]`（只出现在使用行）定位光标，避免依赖查找框的循环次数
-    await gotoToken('w_mid[0]')
+    await gotoToken('w_mid[0]')          // 唯一串：只出现在信号的使用行
     const before3 = await where()
     await f12()
     const after3 = await where()
-    before3.line === '5' && after3.file === 'top.v' && after3.line === '3'
-      ? ok(`F12 点信号使用处（第 ${before3.line} 行）→ 跳到声明行 ${after3.line}`)
-      : bad(`信号没有跳到声明行（${JSON.stringify({ before3, after3 })}）`)
+    before3.line === '5' && after3.file === 'top.v' && after3.line === '5'
+      ? ok(`F12 点信号（第 ${before3.line} 行）→ **原地不动**（信号不再参与跳转）`)
+      : bad(`信号仍然发生了跳转（${JSON.stringify({ before3, after3 })}）`)
 
     // ④ 无关词不跳
     await gotoToken('endmodule')
@@ -2081,13 +2081,16 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     afford.plain && !afford.plain.cls.includes('detected-link') && afford.plain.deco === 'none'
       ? ok('不可跳的词没有下划线（线索只在能跳的位置上）')
       : bad(`不可跳的词也画了下划线（${JSON.stringify(afford.plain)}）`)
-    // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要"
-    afford.useLine && afford.useLine.cls.includes('detected-link') && afford.useLine.deco === 'underline'
-      ? ok('信号**使用处**有下划线（能跳）')
-      : bad(`信号使用处没有下划线（${JSON.stringify(afford.useLine)}）`)
+    // R33：信号一律不画线（用户："好多端口和变量还是带有下划线，可跳转……其他的不必要带下划线，不必要可跳转"）
+    afford.useLine && !afford.useLine.cls.includes('detected-link') && afford.useLine.deco === 'none'
+      ? ok('信号**使用处**没有下划线（只有 include 与例化模块带线索）')
+      : bad(`信号使用处仍被画了下划线（${JSON.stringify(afford.useLine)}）`)
     afford.declLine && !afford.declLine.cls.includes('detected-link') && afford.declLine.deco === 'none'
-      ? ok('信号**声明行**没有下划线（声明本身就是目标，点它等于原地不动）')
+      ? ok('信号**声明行**没有下划线')
       : bad(`声明行仍被画了下划线（${JSON.stringify(afford.declLine)}）`)
+    afford.totalLinks <= 3
+      ? ok(`线索总数只来自 include 与例化（共 ${afford.totalLinks} 条，不再随信号数量膨胀）`)
+      : bad(`线索里有非结构性条目（共 ${afford.totalLinks} 条）`)
     // 悬停提示：Monaco 的 hover 容器是预建后复用的，必须读 textContent（innerText 会因隐藏态漏掉）
     const spotTip = await page.evaluate(() => {
       const norm = (t) => t.replace(/\u00a0/g, ' ')

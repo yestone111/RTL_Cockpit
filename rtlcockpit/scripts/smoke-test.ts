@@ -2128,11 +2128,10 @@ function definitionChecks() {
   })
   check('被包含文件没载入 → 无可跳目标（不误跳）', incMissing.length === 0, JSON.stringify(incMissing))
 
-  // ③ 信号名 → 声明行
-  const sig = at(6, 'w_unused')
-  check('点信号名 → 跳到它的声明行',
-    sig.length === 1 && sig[0].file === 'top.v' && sig[0].line === 4 && sig[0].label.includes('w_unused'),
-    JSON.stringify(sig))
+  // ③ 信号**不参与**跳转（R33：用户要求"就 include 和例化的 module 带就可以了"）
+  check('点信号名（使用处/声明处）→ **没有**跳转目标',
+    at(6, 'w_unused').length === 0 && at(4, 'w_unused').length === 0 && at(3, 'w_mid').length === 0,
+    JSON.stringify({ use: at(6, 'w_unused'), decl: at(4, 'w_unused') }))
 
   // ④ 无关词 / 空词 → 不跳
   check('无关词不产生跳转目标', at(3, 'wire').length === 0, JSON.stringify(at(3, 'wire')))
@@ -2148,18 +2147,16 @@ function definitionChecks() {
   check('链接线索：`include 的目标文件名可跳（列号落在文件名上）',
     links.some(l => l.startLine === 1 && l.startColumn === 11 && l.tooltip.includes('inc_defs.vh')),
     JSON.stringify(links.filter(l => l.startLine === 1)))
-  // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要" —— 声明行不画线、只画使用处
-  const declLine = (name: string, line: number) =>
-    links.some(l => l.startLine === line && l.tooltip.includes(name))
-  check('链接线索：信号的**使用处**画线（`w_mid` 声明在第 3 行、用在第 5/6 行）',
-    links.some(l => l.startLine === 5 && l.tooltip.includes('w_mid'))
-      && links.some(l => l.startLine === 6 && l.tooltip.includes('w_mid')),
-    JSON.stringify(links.filter(l => l.tooltip.includes('w_mid')).map(l => `${l.startLine}:${l.startColumn}`)))
-  check('链接线索：信号的**声明行不画线**（第 4 行 w_unused 是声明，点它等于原地不动）',
-    !declLine('w_unused', 4),
-    JSON.stringify(links.filter(l => l.startLine === 4)))
-  check('链接线索：提示写明"声明在第几行"（而不是含糊的"可跳"）',
-    links.some(l => l.tooltip.includes('声明在第')), JSON.stringify(links[0]?.tooltip))
+  // R33：用户要求只保留 include 与例化模块 —— 信号**一律不画线**
+  check('链接线索：信号完全不出现在线索里（声明处与使用处都没有）',
+    !links.some(l => l.tooltip.includes('w_mid') || l.tooltip.includes('w_unused')
+      || l.tooltip.includes('i_clk') || l.tooltip.includes('o_q')),
+    JSON.stringify(links.map(l => `${l.startLine}:${l.tooltip.slice(0, 24)}`)))
+  check('链接线索总数只等于"include 1 条 + 例化 2 条"（不再随信号数量膨胀）',
+    links.length === 3, String(links.length))
+  check('链接线索里每条都属于两类之一（被包含文件 / 例化模块）',
+    links.every(l => ['被包含', 'include', 'module', '实例'].some(k => l.tooltip.includes(k))),
+    JSON.stringify(links.map(l => l.tooltip.slice(0, 24))))
   check('链接线索不含无关行（每行的列号都落在词上，且没有 0 列）',
     links.every(l => l.startLine >= 1 && l.startColumn >= 1 && l.endColumn > l.startColumn))
   check('空文件没有链接线索（不崩）',
