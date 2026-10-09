@@ -635,15 +635,6 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
                       )}
                     </div>
                   )}
-                  {/* 每条消息后面一个复制按钮（2026-10-01，R34）：一键复制这一轮的内容 */}
-                  <div className="vibe-copy-row">
-                    <button className={`vibe-copy${copied && copied.key === `msg:${m.id}` ? (copied.ok ? ' ok' : ' err') : ''}`}
-                            data-testid={`copy-msg-${m.role}`}
-                            title={m.role === 'user' ? '复制我这句话' : '复制这条回复（含代码块原文）'}
-                            onClick={() => void copyToClipboard(`msg:${m.id}`, m.content)}>
-                      {copyLabel(`msg:${m.id}`)}
-                    </button>
-                  </div>
                   {toSegments(m.content).map((seg, i) => seg.type === 'text'
                     ? <span key={i} className="vibe-text">{seg.text}{m.pending && i === 0 ? '▍' : ''}</span>
                     : (
@@ -671,6 +662,15 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
                         <pre>{seg.block.code}</pre>
                       </div>
                     ))}
+                  {/* 复制按钮放在**正文下方**（2026-10-01，R35：用户要求"放在一段话的下方比较好"） */}
+                  <div className="vibe-copy-row">
+                    <button className={`vibe-copy${copied && copied.key === `msg:${m.id}` ? (copied.ok ? ' ok' : ' err') : ''}`}
+                            data-testid={`copy-msg-${m.role}`}
+                            title={m.role === 'user' ? '复制我这句话' : '复制这条回复（含代码块原文）'}
+                            onClick={() => void copyToClipboard(`msg:${m.id}`, m.content)}>
+                      {copyLabel(`msg:${m.id}`)}
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

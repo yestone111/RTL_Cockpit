@@ -2160,6 +2160,20 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     copyBtns.includes('copy-msg-user') && copyBtns.includes('copy-msg-assistant')
       ? ok(`每条消息后面都有复制按钮（${copyBtns.join('、')}）`)
       : bad(`复制按钮缺失（${JSON.stringify(copyBtns)}）`)
+    // R35：用户要求"复制按钮放在一段话的下方" —— 用**几何位置**判定（不是 DOM 顺序）
+    const copyPos = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid=copy-msg-assistant]')
+      const content = btn?.closest('.vibe-content')
+      const code = content?.querySelector('.vibe-codeblock')
+      const last = code ?? content?.lastElementChild
+      if (!btn || !last) return null
+      const b = btn.getBoundingClientRect()
+      const l = last.getBoundingClientRect()
+      return { btnTop: b.top, lastBottom: l.bottom, below: b.top >= l.bottom - 2 }
+    })
+    copyPos && copyPos.below
+      ? ok(`复制按钮在**正文下方**（按钮 top ${Math.round(copyPos.btnTop)} ≥ 正文底 ${Math.round(copyPos.lastBottom)}）`)
+      : bad(`复制按钮位置不对（${JSON.stringify(copyPos)}）`)
 
     const readClip = () => page.evaluate(() => navigator.clipboard.readText().catch(() => ''))
     // ⚠ 剪贴板是**跨运行共享**的（OS 级）：断言前先写一个哨兵值，

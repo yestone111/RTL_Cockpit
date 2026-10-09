@@ -524,7 +524,7 @@ body {
 .vibe-scope b { color: #1f3d75; font-family: ui-monospace, Menlo, monospace; }
 /* 工具活动（2026-10-01 原生工具）：模型自己翻文件时，过程要看得见 */
 /* 每条消息的复制按钮（R34）：默认低调，悬停气泡时更明显；复制后有反馈 */
-.vibe-copy-row { display: flex; margin-top: 4px; }
+.vibe-copy-row { display: flex; justify-content: flex-end; margin-top: 2px; }
 .vibe-copy {
   font-size: 10.5px; color: #6a7280; background: transparent; border: 1px solid transparent;
   border-radius: 4px; padding: 0 6px; cursor: pointer; opacity: .55;
