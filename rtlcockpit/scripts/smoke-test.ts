@@ -38,6 +38,7 @@ import {
 } from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
+import { copyText } from '../src/core/clipboard'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -2367,6 +2368,49 @@ function functionAnalysisChecks() {
  * 6 步不够；而到顶后只是提示一句，模型**没有机会作答**。修法：默认步数 6→12、
  * 到顶后强制收尾（不下发工具 + 明确要求作答）、同一调用重复则短路。
  */
+/**
+ * 一键复制（2026-10-01，R34）。
+ *
+ * 用户要求："vibe coding 中最好在每组对话后面增加一个复制按钮，能够一键复制内容"。
+ * 两条路径（现代剪贴板 API / textarea+execCommand 兜底）都注入依赖，所以三种情况都能测。
+ */
+async function clipboardChecks() {
+  console.log('== 一键复制：两条路径 + 失败要如实（R34） ==')
+  const calls: string[] = []
+  const ok = await copyText('hello', {
+    writeText: async (t: string) => { calls.push(`clip:${t}`) },
+    execCopy: (t: string) => { calls.push(`exec:${t}`); return true },
+  })
+  check('现代剪贴板可用时走 clipboard 路径', ok.ok && ok.via === 'clipboard' && calls.length === 1,
+    JSON.stringify({ ok, calls }))
+
+  const fb = await copyText('hi', {
+    writeText: async () => { throw new Error('权限被拒') },
+    execCopy: (t: string) => { calls.push(`exec:${t}`); return true },
+  })
+  check('剪贴板 API 抛错（权限/非安全上下文）→ 自动回退到 execCommand',
+    fb.ok && fb.via === 'exec' && calls.includes('exec:hi'), JSON.stringify(fb))
+
+  const noApi = await copyText('x', { execCopy: () => true })
+  check('没有 clipboard API（老浏览器/非安全上下文）→ 直接走兜底', noApi.ok && noApi.via === 'exec')
+
+  const allFail = await copyText('y', {
+    writeText: async () => { throw new Error('denied') },
+    execCopy: () => false,
+  })
+  check('两条路径都失败 → 如实返回失败（不假装成功）', !allFail.ok && allFail.via === 'none',
+    JSON.stringify(allFail))
+
+  const empty = await copyText('', { writeText: async () => { calls.push('should-not-run') } })
+  check('空内容直接判失败（不会把"复制了个空"当成功）', !empty.ok)
+
+  const throws = await copyText('z', {
+    writeText: async () => { throw new Error('a') },
+    execCopy: () => { throw new Error('b') },
+  })
+  check('兜底本身抛异常也不外泄（调用方只看 ok）', !throws.ok)
+}
+
 function agentCapChecks() {
   console.log('== 工具循环保护：重复调用短路 / 步数上限迁移（R29） ==')
   // ① 重复调用指纹：同名同参 → 同一个键（键序不同也算同一次）
@@ -2932,6 +2976,7 @@ async function main() {
   flowViewChecks()
   mainlineChecks()
   functionAnalysisChecks()
+  await clipboardChecks()
   agentCapChecks()
   agentToolChecks()
   attachScopeChecks()

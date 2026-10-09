@@ -523,6 +523,15 @@ body {
 .vibe-scope.off { background: #f6f6f8; border-color: #e6e6ec; color: #8a8a96; }
 .vibe-scope b { color: #1f3d75; font-family: ui-monospace, Menlo, monospace; }
 /* 工具活动（2026-10-01 原生工具）：模型自己翻文件时，过程要看得见 */
+/* 每条消息的复制按钮（R34）：默认低调，悬停气泡时更明显；复制后有反馈 */
+.vibe-copy-row { display: flex; margin-top: 4px; }
+.vibe-copy {
+  font-size: 10.5px; color: #6a7280; background: transparent; border: 1px solid transparent;
+  border-radius: 4px; padding: 0 6px; cursor: pointer; opacity: .55;
+}
+.vibe-msg:hover .vibe-copy { opacity: 1; border-color: #e2e2ea; }
+.vibe-copy.ok { color: #1f7a4d; border-color: #bfe6d2; background: #eefaf3; opacity: 1; }
+.vibe-copy.err { color: #b23b3b; border-color: #f0c8c8; background: #fdf1f1; opacity: 1; }
 .vibe-tool-log {
   margin: 4px 0 2px; padding: 4px 6px; border-radius: 4px;
   background: #f6f8fc; border: 1px dashed #d3ddec;

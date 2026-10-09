@@ -772,9 +772,10 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       // 所以这里只要求"气泡里有明确告警"，不绑定具体措辞
       vibeMode = 'abort'
       const e2 = await askVibe('RT-N14 请求失败', 1200)
-      ;(e2.lastAssistant || '').startsWith('⚠️')
-        ? ok(`请求失败时给出明确告警（「${String(e2.lastAssistant).slice(0, 28)}…」）`)
-        : bad(`请求失败没有说明（气泡=${String(e2.lastAssistant).slice(0, 30)}）`)
+      // ⚠ 2026-10-01（R34）：气泡里现在还有"复制"按钮的文字，不能再用 startsWith('⚠️') 判定
+      ;(e2.lastAssistant || '').includes('⚠️')
+        ? ok(`请求失败时给出明确告警（「${String(e2.lastAssistant).replace(/^复制/, '').slice(0, 28)}…」）`)
+        : bad(`请求失败没有说明（气泡=${String(e2.lastAssistant).slice(0, 40)}）`)
 
       vibeMode = 'empty'
       const e3 = await askVibe('RT-N14 空回复', 1200)
@@ -2125,6 +2126,107 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N28 执行异常：${e.message}`, '检查 F12 动作注册或 definition 解析')
     try { fs.rmSync(tmpDef, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N29 Vibe 对话：每条消息一键复制（2026-10-01 新增） ==')
+  // 用户要求："vibe coding 中最好在每组对话后面增加一个复制按钮，能够一键复制内容"。
+  const tmpCopy = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-copy-'))
+  try {
+    fs.writeFileSync(path.join(tmpCopy, 'only.v'),
+      'module only (input wire i_clk, output wire o_ok);\n  assign o_ok = i_clk;\nendmodule\n')
+    await loadProject(tmpCopy, 2000)
+    // 剪贴板读取需要显式授权（用 page.context() 保证授权在那个 page 所属的上下文上）
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE })
+    const REPLY = '好的，这是**答复正文**。\n\n```verilog\nmodule demo;\nendmodule\n```\n'
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: REPLY }, { type: 'done' }]),
+      })
+    })
+    await page.fill('.vibe-input textarea', 'RT-N29 复制用这句话')
+    await page.click('.vibe-input .mini-btn.primary')
+    await page.waitForFunction(() => {
+      const b = document.querySelector('.vibe-input .mini-btn.primary')
+      return b && b.textContent.includes('发送')
+    }, null, { timeout: 60000 })
+    await page.waitForTimeout(600)
+
+    const copyBtns = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid^=copy-msg-]'))
+        .map(b => b.getAttribute('data-testid')))
+    copyBtns.includes('copy-msg-user') && copyBtns.includes('copy-msg-assistant')
+      ? ok(`每条消息后面都有复制按钮（${copyBtns.join('、')}）`)
+      : bad(`复制按钮缺失（${JSON.stringify(copyBtns)}）`)
+
+    const readClip = () => page.evaluate(() => navigator.clipboard.readText().catch(() => ''))
+    // ⚠ 剪贴板是**跨运行共享**的（OS 级）：断言前先写一个哨兵值，
+    // 否则"复制没生效"也可能读到上一次运行残留的内容而假通过。
+    await page.evaluate(() => navigator.clipboard.writeText('__RTL_SENTINEL__'))
+    await page.click('[data-testid=copy-msg-assistant]')
+    await page.waitForTimeout(400)
+    const afterClick = await page.evaluate(() =>
+      document.querySelector('[data-testid=copy-msg-assistant]')?.textContent?.trim() ?? null)
+    const clipA = await readClip()
+    clipA.includes('答复正文') && clipA.includes('module demo;')
+      ? ok('点助手消息的复制按钮 → 剪贴板拿到**完整回复原文**（含代码块）')
+      : bad(`剪贴板内容不对（${JSON.stringify(clipA.slice(0, 80))}）`)
+    ;(afterClick || '').includes('已复制')
+      ? ok(`复制成功给出可见反馈（「${afterClick}」）`)
+      : bad(`复制没有反馈（${afterClick}）`)
+    await page.waitForTimeout(1800)
+    const restored = await page.evaluate(() =>
+      document.querySelector('[data-testid=copy-msg-assistant]')?.textContent?.trim() ?? null)
+    restored === '复制'
+      ? ok('反馈约 1.6 秒后自动复位（不长期占位）')
+      : bad(`反馈没有复位（${restored}）`)
+
+    // 用户消息也能复制
+    await page.click('[data-testid=copy-msg-user]')
+    await page.waitForTimeout(400)
+    const clipU = await readClip()
+    clipU.includes('RT-N29 复制用这句话')
+      ? ok('点我自己的消息也能复制（内容一致）')
+      : bad(`用户消息复制不对（${JSON.stringify(clipU.slice(0, 60))}）`)
+
+    // 代码块也有复制按钮
+    // 注意：代码块按钮的 testid 用的是**段落下标**（正文段是 0、代码块可能是 1），
+    // 所以这里取"第一个代码块复制按钮"，而不是写死下标。
+    const codeBtnId = await page.evaluate(() =>
+      document.querySelector('[data-testid^=copy-code-]')?.getAttribute('data-testid') ?? null)
+    if (codeBtnId) {
+      await page.click(`[data-testid=${codeBtnId}]`)
+      await page.waitForTimeout(400)
+      const clipC = await readClip()
+      clipC.includes('module demo;') && !clipC.includes('答复正文')
+        ? ok('代码块自己的复制按钮只复制代码（不含正文）')
+        : bad(`代码块复制内容不对（${JSON.stringify(clipC.slice(0, 60))}）`)
+    } else {
+      bad('代码块没有复制按钮')
+    }
+
+    // 失败路径必须看得见（不静默）
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+      document.execCommand = () => false
+    })
+    await page.click('[data-testid=copy-msg-assistant]')
+    await page.waitForTimeout(400)
+    const failText = await page.evaluate(() =>
+      document.querySelector('[data-testid=copy-msg-assistant]')?.textContent?.trim() ?? null)
+    ;(failText || '').includes('复制失败')
+      ? ok(`两条路径都失败时如实显示「${failText}」（不静默假装成功）`)
+      : bad(`复制失败没有提示（${failText}）`)
+    await page.unroute(fnPattern)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpCopy, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N29 执行异常：${e.message}`, '检查复制按钮或剪贴板授权')
+    try { fs.rmSync(tmpCopy, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
