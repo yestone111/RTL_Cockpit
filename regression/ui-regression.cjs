@@ -2294,17 +2294,94 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       ? ok('默认未勾选时右侧没有「闸门」页签（增强模块关闭＝零占用）')
       : bad('未勾选却已经出现了闸门页签')
 
-    // ② 勾选增强模块：点状态栏的「闸门」指示灯（与 SpecLens 同一套开关）
+    // ①b 增强模块里的**论文编号**与「严格模式」位置（R37，用户要求）
+    //    · 功能名后面要带论文编号（如「结构闸门（2610.11030）」）；
+    //    · 「严格模式」是打开闸门**之后**的选项 → 要在开关**右侧同一行**，不能另起一行在正下方。
     await page.evaluate(() => {
-      const btn = Array.from(document.querySelectorAll('.status-bar .indicator'))
-        .find(b => (b.textContent || '').includes('闸门'))
-      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      const gear = document.querySelector('.status-bar .gear')
+      gear?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(600)
+    // ⚠ 配置页有分页签：「增强模块」那些行要先切到 C 页签才会渲染
+    await page.evaluate(() => {
+      const tabs = Array.from(document.querySelectorAll('.config-page button, .config-page .tab, .config-page [role=tab]'))
+      const t = tabs.find(b => (b.textContent || '').includes('增强模块'))
+      t?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(400)
+    const cfgGate = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
+        ?? rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('闸门'))
+      if (!row) return null
+      const boxes = Array.from(row.querySelectorAll('input[type=checkbox]'))
+      const enable = boxes[0]
+      const strict = boxes[1] ?? null
+      const label = row.querySelector('.cfg-label')?.textContent?.trim() ?? ''
+      const inline = !!row.querySelector('[data-testid=gate-strict-inline]')
+      const r = (el) => (el ? el.getBoundingClientRect() : null)
+      const er = r(enable)
+      const sr = r(strict)
+      return {
+        label, inline, boxes: boxes.length,
+        sameRow: !!(er && sr) && Math.abs(er.top - sr.top) < 12,
+        strictRight: !!(er && sr) && sr.left > er.left,
+        rowsWithGate: rows.filter(x => (x.querySelector('.cfg-label')?.textContent ?? '').includes('闸门')).length,
+      }
+    })
+    cfgGate && cfgGate.label.includes('2610.11030')
+      ? ok(`增强模块的功能名后带论文编号（「${cfgGate.label}」）`)
+      : bad(`增强模块没标论文编号（${JSON.stringify(cfgGate)}）`)
+    // 该行的勾选框 / 严格模式控件（先勾上闸门：严格模式是"打开之后"才出现的选项）
+    const clickGateBox = () => page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
+      const box = row?.querySelector('input[type=checkbox]')
+      box?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    const readStrict = () => page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
+      if (!row) return null
+      const boxes = Array.from(row.querySelectorAll('input[type=checkbox]'))
+      const enable = boxes[0]
+      const strict = boxes[1] ?? null
+      const er = enable?.getBoundingClientRect()
+      const sr = strict?.getBoundingClientRect()
+      return {
+        boxes: boxes.length,
+        inline: !!row.querySelector('[data-testid=gate-strict-inline]'),
+        sameRow: !!(er && sr) && Math.abs(er.top - sr.top) < 12,
+        strictRight: !!(er && sr) && sr.left > er.left,
+      }
+    })
+    await clickGateBox()            // 打开闸门
+    await page.waitForTimeout(300)
+    const onState = await readStrict()
+    onState && onState.inline && onState.sameRow && onState.strictRight && onState.boxes === 2
+      ? ok('「严格模式」在开关**右侧同一行**展开（不是另起一行在正下方）')
+      : bad(`严格模式位置不对（${JSON.stringify(onState)}）`)
+    await clickGateBox()            // 关掉闸门 → 严格模式应随之收起
+    await page.waitForTimeout(300)
+    const offState = await readStrict()
+    offState && offState.boxes === 1 && !offState.inline
+      ? ok('闸门关闭时「严格模式」收起（只在打开后出现）')
+      : bad(`闸门关闭后表现不对（${JSON.stringify(offState)}）`)
+    await clickGateBox()            // 再打开（后面的用例接着走"已勾选"这条路）
+    await page.waitForTimeout(300)
+    // 关掉配置页，回到主界面
+    await page.evaluate(() => {
+      const close = Array.from(document.querySelectorAll('.config-page button'))
+        .find(b => (b.textContent || '').trim() === '关闭')
+      close?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
     await page.waitForTimeout(500)
-    const tabAfter = await page.evaluate(() => !!document.querySelector('[data-testid=gate-tab]'))
-    tabAfter
+    // 闸门此时已是"打开"状态：直接断言页签出现（不再点状态栏指示灯，避免把它点关）
+    const tabFromCfg = await page.evaluate(() => !!document.querySelector('[data-testid=gate-tab]'))
+    tabFromCfg
       ? ok('勾选后右侧出现「闸门」页签（与 SpecLens 同一套增强模块开关）')
       : bad('勾选后没有出现闸门页签')
+
 
     // ③ 打开页签 → 点「运行闸门」
     await page.click('[data-testid=gate-tab]')

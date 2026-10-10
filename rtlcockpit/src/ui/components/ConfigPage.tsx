@@ -121,17 +121,23 @@ export default function ConfigPage(p: Props) {
         </Row>
       </>)
       case 'C': return (<>
-        <Row label="结构闸门（rtl-gate）"
-             tip="把 rtl-gate 的 15 条结构/规范检查接进来（CDC 同步、组合环、锁存器、多驱动、门控时钟…）。&#10;它管写法、STA 管结果；检查是启发式的，必须双向验收（好代码不误报、坏代码不漏报）。&#10;默认关闭，勾选后右侧出现「闸门」页签，手动点「运行闸门」。"
-             hidden={!matches('闸门') && !matches('gate') && !matches('rtl-gate')}>
-          <Bool value={c.enhancements.gate.enabled}
-                onChange={v => set('enhancements', { ...c.enhancements, gate: { ...c.enhancements.gate, enabled: v } })} />
-        </Row>
-        <Row label="闸门严格模式"
-             tip="勾选后**告警也算不合格**（默认只看 error：errors===0 即 PASS）。"
-             hidden={!c.enhancements.gate.enabled}>
-          <Bool value={c.enhancements.gate.strict}
-                onChange={v => set('enhancements', { ...c.enhancements, gate: { ...c.enhancements.gate, strict: v } })} />
+        <Row label="结构闸门（2610.11030）"
+             tip="把 rtl-gate 的 15 条结构/规范检查接进来（CDC 同步、组合环、锁存器、多驱动、门控时钟…）。&#10;灵感来自论文 arXiv 2610.11030（把书面原则编译成确定性的工具闸门）。&#10;它管写法、STA 管结果；检查是启发式的，必须双向验收（好代码不误报、坏代码不漏报）。&#10;默认关闭，勾选后右侧出现「闸门」页签，手动点「运行闸门」。"
+             hidden={!matches('闸门') && !matches('gate') && !matches('rtl-gate') && !matches('2610')}>
+          {/* 「严格模式」是打开闸门**之后**的选项 → 与开关**同一行、在右侧**展开（R37） */}
+          <span className="cfg-inline">
+            <Bool value={c.enhancements.gate.enabled}
+                  onChange={v => set('enhancements', { ...c.enhancements, gate: { ...c.enhancements.gate, enabled: v } })} />
+            {c.enhancements.gate.enabled && (
+              <span className="cfg-inline-sub" data-testid="gate-strict-inline"
+                    title="勾选后告警也算不合格（默认只看 error：errors===0 即 PASS）">
+                <span className="cfg-inline-label">严格模式</span>
+                <Bool value={c.enhancements.gate.strict}
+                      onChange={v => set('enhancements', { ...c.enhancements, gate: { ...c.enhancements.gate, strict: v } })} />
+                <span className="cfg-inline-hint">（告警也算不合格）</span>
+              </span>
+            )}
+          </span>
         </Row>
         <Row label="SpecLens" tip="spec → RTL 增强模块；关闭时零占用（v1.4）" hidden={!matches('speclens')}>
           <Bool value={c.enhancements.speclens.enabled}

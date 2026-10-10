@@ -47,7 +47,7 @@ export default function StatusBar(p: Props) {
         on={p.cfg.enhancements.gate.enabled}
         label="闸门"
         onClick={p.onToggleGate}
-        tooltip={'结构闸门（rtl-gate）：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟等 15 条启发式检查，'
+        tooltip={'结构闸门（rtl-gate，灵感来自 arXiv 2610.11030）：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟等 15 条启发式检查，'
           + '"管写法、不管时序"。当前'
           + (p.cfg.enhancements.gate.enabled ? '开启' : '关闭')
           + '，点击切换；'

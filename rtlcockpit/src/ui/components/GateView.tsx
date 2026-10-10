@@ -116,7 +116,8 @@ export default function GateView(p: Props) {
       </div>
 
       <div className="gate-foot">
-        启发式结构检查，会有误报/漏报 —— 改规则时请做**双向验收**（合规样例 0 命中、违规样例逐条命中）。
+        结构闸门（rtl-gate，灵感来自 arXiv <b>2610.11030</b>）：启发式结构检查，会有误报/漏报 ——
+        改规则时请做**双向验收**（合规样例 0 命中、违规样例逐条命中）。
       </div>
     </div>
   )
