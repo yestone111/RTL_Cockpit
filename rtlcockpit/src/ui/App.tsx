@@ -530,20 +530,36 @@ export default function App() {
    * 跑一遍结构闸门：把**当前工程已载入的 RTL 文件**交给 `evaluateGate`（纯前端、不写盘）。
    * SDC 目前不进工程模型（只加载 .v/.sv/.svh/.vh）→ 不传，规则 R5 会如实标"跳过"。
    */
+  /** 工程里可用的 SDC 文件（`.sdc` 本来就在 files 里 —— /fs/tree 返回全部文件） */
+  const sdcFiles = useMemo(
+    () => Object.keys(files).filter(f => /\.sdc$/i.test(f)).sort(),
+    [files],
+  )
+
   const runGate = useCallback(() => {
     if (gateRunning) return
     setGateRunning(true)
     // 让"检查中…"先渲染出来（纯计算是同步的，大工程可能几十毫秒）
     setTimeout(() => {
       try {
-        const only = Object.fromEntries(
+        const rtl = Object.fromEntries(
           Object.entries(files).filter(([f]) => /\.(v|sv|svh|vh)$/i.test(f)))
-        setGateReport(evaluateGate({ files: only, strict: cfg.enhancements.gate.strict }))
+        // R5 需要 SDC：用配置里选的那份，没选就取第一份；都没有则 R5 如实标"跳过"
+        const chosen = cfg.enhancements.gate.sdcFile || sdcFiles[0] || ''
+        const sdcText = chosen ? files[chosen] : undefined
+        setGateReport(evaluateGate({
+          // 把 SDC 也放进 files（键名以 .sdc 结尾）→ R5 命中里的 file 就是它的路径
+          files: sdcText ? { ...rtl, [chosen]: sdcText } : rtl,
+          sdc: sdcText,
+          strict: cfg.enhancements.gate.strict,
+          ruleOverrides: cfg.enhancements.gate.rules,
+        }))
       } finally {
         setGateRunning(false)
       }
     }, 0)
-  }, [files, gateRunning, cfg.enhancements.gate.strict])
+  }, [files, sdcFiles, gateRunning, cfg.enhancements.gate.strict,
+      cfg.enhancements.gate.rules, cfg.enhancements.gate.sdcFile])
 
   /** 跳到某个文件的某一行（与框图跳转共用 reveal 通路：切文件 + 居中显示 + 落光标） */
   const onReveal = useCallback((file: string, line: number) => {
@@ -1004,7 +1020,7 @@ export default function App() {
               running={gateRunning}
               strict={cfg.enhancements.gate.strict}
               fileCount={Object.keys(files).filter(f => /\.(v|sv|svh|vh)$/i.test(f)).length}
-              hasSdc={false}
+              hasSdc={!!(cfg.enhancements.gate.sdcFile || sdcFiles[0])}
               onRun={runGate}
               onJump={onReveal}
             />

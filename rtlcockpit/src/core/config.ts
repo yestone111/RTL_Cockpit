@@ -27,7 +27,17 @@ export interface CockpitConfig {
      * （15 条启发式规则：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟…）接进来。
      * 默认**关闭**（像 SpecLens 一样需要勾选）；关闭时零占用、不跑任何检查。
      */
-    gate: { enabled: boolean; strict: boolean }
+    gate: {
+      enabled: boolean
+      strict: boolean
+      /** 选用的 SDC 文件（工程内相对路径；空串＝自动用找到的第一份） */
+      sdcFile: string
+      /**
+       * 逐条规则的**覆盖**（只存用户改过的）：`{ R1: { enabled: false, params: { max_ops: 10 } } }`。
+       * 空对象＝全部规则按内置默认值与阈值跑。
+       */
+      rules: Record<string, { enabled?: boolean; params?: Record<string, number | string> }>
+    }
   }
   diagram: {
     followHighlight: 'same-file'       // 修 15：仅同文件实例
@@ -107,7 +117,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.7.3'
+export const CONFIG_VERSION = '1.7.4'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -135,7 +145,7 @@ export function defaultConfig(): CockpitConfig {
     enhancements: {
       speclens: { enabled: false },
       tokenStats: { enabled: true },
-      gate: { enabled: false, strict: false },
+      gate: { enabled: false, strict: false, sdcFile: '', rules: {} },
     },
     diagram: {
       followHighlight: 'same-file', overviewInitial: 'top-only', nodeLimit: 400,

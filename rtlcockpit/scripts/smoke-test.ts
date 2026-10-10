@@ -2507,6 +2507,33 @@ endmodule
       && noSdc.errors === bad.errors - 1 && noSdc.warns === bad.warns,
     JSON.stringify({ skipped: r5.skipped, msg: r5.hits[0]?.msg, errors: noSdc.errors, warns: noSdc.warns }))
 
+  // R38：规则开关与阈值覆盖（增强模块设置里可改）
+  const off2 = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, ruleOverrides: { R2: { enabled: false } } })
+  check('覆盖：关掉 R2 后它不再跑、错误数相应减少（其余规则不变）',
+    !off2.results.some(r => r.id === 'R2')
+      && off2.errors === bad.errors - 1 && off2.warns === bad.warns,
+    JSON.stringify({ ids: off2.results.length, errors: off2.errors, warns: off2.warns }))
+  const loose1 = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, ruleOverrides: { R1: { params: { max_ops: 10 } } } })
+  const r1Loose = loose1.results.find(r => r.id === 'R1')!
+  check('覆盖：把 R1 的 max_ops 从 4 调到 10 → 长表达式不再报（阈值真的生效）',
+    r1Loose.hits.length === 0 && loose1.warns === bad.warns - 1,
+    JSON.stringify({ r1: r1Loose.hits.length, warns: loose1.warns }))
+  const tight1 = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, ruleOverrides: { R1: { params: { max_ops: 2 } } } })
+  check('覆盖：把阈值调**紧**（max_ops=2）→ 同一份代码报得更多（不是只能放宽）',
+    (tight1.results.find(r => r.id === 'R1')!.hits.length) >= 1,
+    JSON.stringify({ r1: tight1.results.find(r => r.id === 'R1')!.hits.length }))
+  check('覆盖不影响其它规则（只改 R1 时其余命中数不变）',
+    ['R2', 'R9', 'R14'].every(id =>
+      tight1.results.find(r => r.id === id)!.hits.length === bad.results.find(r => r.id === id)!.hits.length))
+  // SDC 通过 files 键传入时，R5 命中里的 file 就是那个键名（R38：闸门选用的 SDC）
+  const withKey = evaluateGate({
+    files: { 'bad_all.sv': BAD, 'ace/ioring_design/x.sdc': SDC }, sdc: SDC,
+  })
+  const r5Key = withKey.results.find(r => r.id === 'R5')!
+  check('SDC 以 files 键传入时 R5 的 file 就是该路径（界面选 SDC 后 R5 才能指到具体文件）',
+    r5Key.hits.length === 1 && r5Key.hits[0].file === 'ace/ioring_design/x.sdc' && !r5Key.skipped,
+    JSON.stringify(r5Key.hits))
+
   // --only 与 --strict 语义（与 CLI 一致）
   const only = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, only: ['R2'] })
   check('only=[R2] 时只跑这一条规则', only.results.length === 1 && only.results[0].id === 'R2',

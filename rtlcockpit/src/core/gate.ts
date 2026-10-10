@@ -666,10 +666,22 @@ export function evaluateGate(input: {
   sdc?: string
   only?: string[]
   strict?: boolean
+  /** 逐条规则的开关与阈值覆盖（R38） */
+  ruleOverrides?: Record<string, { enabled?: boolean; params?: Record<string, number | string> }>
 }): GateReport {
   const { files, sdc, only, strict } = input
 
   let rules: ReadonlyArray<GateRule> = GATE_RULES
+  /**
+   * 规则覆盖（2026-10-01，R38）：用户可在增强模块设置里逐条开关 + 调阈值。
+   * `{ R1: { enabled: false } }` / `{ R1: { params: { max_ops: 10 } } }`
+   */
+  const overrides = input.ruleOverrides ?? {}
+  rules = rules
+    .filter((r) => overrides[r.id]?.enabled !== false)
+    .map((r) => (overrides[r.id]?.params
+      ? { ...r, params: { ...(r.params ?? {}), ...overrides[r.id]!.params } }
+      : r))
   const onlyText = (only ?? []).join(',')
   if (onlyText) {
     // Python: keep = {x.strip().upper() for x in only.split(',')}

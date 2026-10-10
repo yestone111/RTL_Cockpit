@@ -2368,6 +2368,54 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       ? ok('闸门关闭时「严格模式」收起（只在打开后出现）')
       : bad(`闸门关闭后表现不对（${JSON.stringify(offState)}）`)
     await clickGateBox()            // 再打开（后面的用例接着走"已勾选"这条路）
+    await page.waitForTimeout(400)
+    // ①c 打开闸门后要**列出规则**（可逐条开关 + 调阈值）并可选 SDC（R38，用户要求）
+    const ruleRows = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      const ids = rows.map(r => (r.querySelector('.cfg-label')?.textContent ?? '').trim())
+        .filter(t => /^R\d+ /.test(t))
+        .map(t => t.split(' ')[0])
+      const head = document.querySelector('[data-testid=gate-rules-head]')?.textContent?.trim() ?? null
+      const sdcSel = !!document.querySelector('.cfg-row select')
+      const paramInputs = Array.from(document.querySelectorAll('[data-testid^=gate-param-]'))
+        .map(e => e.getAttribute('data-testid'))
+      return { ids, head, sdcSel, paramInputs }
+    })
+    ruleRows.ids.length === 15
+      ? ok(`打开闸门后列出全部 15 条规则（${ruleRows.ids[0]}…${ruleRows.ids[14]}）`)
+      : bad(`规则列表不完整（${JSON.stringify(ruleRows.ids)}）`)
+    ruleRows.sdcSel && (ruleRows.head || '').includes('闸门规则')
+      ? ok('同一处提供 SDC 选用下拉与规则小节标题（R5 的数据来源可见）')
+      : bad(`缺 SDC 选用或规则标题（${JSON.stringify({ sdcSel: ruleRows.sdcSel, head: ruleRows.head })}）`)
+    ruleRows.paramInputs.length >= 3
+      ? ok(`带阈值的规则给出可编辑输入框（${ruleRows.paramInputs.join('、')}）`)
+      : bad(`没有阈值输入框（${JSON.stringify(ruleRows.paramInputs)}）`)
+    // 改一个阈值 → 配置里应立刻生效（读 localStorage 里的配置）
+    await page.evaluate(() => {
+      const inp = document.querySelector('[data-testid=gate-param-R1-max_ops]')
+      if (!inp) return
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+      setter?.call(inp, '9')
+      inp.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await page.waitForTimeout(400)
+    const savedParam = await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      if (!key) return null
+      const cfg = JSON.parse(localStorage.getItem(key) || '{}')
+      return cfg?.enhancements?.gate?.rules?.R1?.params?.max_ops ?? null
+    })
+    savedParam === 9
+      ? ok(`阈值改动落进配置（R1 max_ops = ${savedParam}）`)
+      : bad(`阈值没有落进配置（${JSON.stringify(savedParam)}）`)
+    // 改回默认值 4（否则 R1 在后面的用例里根本不会命中，点不到它的命中项）
+    await page.evaluate(() => {
+      const inp = document.querySelector('[data-testid=gate-param-R1-max_ops]')
+      if (!inp) return
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+      setter?.call(inp, '4')
+      inp.dispatchEvent(new Event('input', { bubbles: true }))
+    })
     await page.waitForTimeout(300)
     // 关掉配置页，回到主界面
     await page.evaluate(() => {
