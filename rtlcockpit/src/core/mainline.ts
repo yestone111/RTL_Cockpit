@@ -142,11 +142,43 @@ export function orderInstancesByMainline(
  * 把一组信号按"是不是主线"分组（主线在前，其余保持原顺序）。
  * 信号流向视图的信号列表据此**把主线排在最前并分组标注**（2026-10-01，R25）。
  */
-export function splitSignalsByRole<T extends { name: string }>(
+/**
+ * "一捆信号"（2026-10-01，R41）：声明类型是**用户自定义类型**（结构体/typedef）而不是
+ * 内建类型或位宽向量 —— 例如 `input t_ffn_pl_route i_rt_pl`（按 `i_rt_pl.token_id` 这样按字段访问）。
+ * 用户口径："像这种一捆信号，也单独成组"。
+ *
+ * 判据用**声明里的类型名**：`wire/reg/logic/bit/int/…` 与纯位宽（`[255:0]`）都不算，
+ * 只有出现其它标识符（typedef 名）才算 —— 这样 `i_act_data [255:0]` 仍留在"数据主线"，
+ * 不会被误归到捆里。
+ */
+const BUILTIN_TYPE = /^(wire|reg|logic|bit|byte|shortint|int|longint|integer|time|real|real|signed|unsigned|var|input|output|inout|const|static|automatic|packed|struct|union|enum)$/i
+
+export function isBundleSignal(typeText?: string | null): boolean {
+  const t = (typeText ?? '').trim()
+  if (!t) return false
+  // 形如 `[255:0]` / `wire [7:0]` 的位宽向量不算"捆"
+  const stripped = t.replace(/\[[^\]]*\]/g, ' ').replace(/\b(wire|reg|logic|bit|var)\b/gi, ' ')
+  return stripped.split(/[^A-Za-z0-9_$]+/).some(tok => tok && !BUILTIN_TYPE.test(tok))
+}
+
+export function splitSignalsByRole<T extends { name: string; typeText?: string | null; decl?: string }>(
   signals: readonly T[],
-): { mainline: T[]; others: T[] } {
+): { clock: T[]; reset: T[]; bundle: T[]; mainline: T[]; others: T[] } {
+  const clock: T[] = []
+  const reset: T[] = []
+  const bundle: T[] = []
   const mainline: T[] = []
   const others: T[] = []
-  for (const s of signals) (isMainline(classifySignalRole(s.name)) ? mainline : others).push(s)
-  return { mainline, others }
+  for (const s of signals) {
+    const role = classifySignalRole(s.name)
+    // 顺序：时钟 → 复位 → 捆（自定义类型）→ 数据主线 → 其它（同一根信号只进一组）
+    if (role === 'clock') clock.push(s)
+    else if (role === 'reset') reset.push(s)
+    // ⚠ 只用声明的**类型**判断，不能拿整条声明兜底：`decl` 里含信号名自己，
+    //    会把每个 1-bit 的 wire 都判成"自定义类型"（R41 实测踩到：8 个普通信号被归进捆里）
+    else if (isBundleSignal(s.typeText)) bundle.push(s)
+    else if (isMainline(role)) mainline.push(s)
+    else others.push(s)
+  }
+  return { clock, reset, bundle, mainline, others }
 }

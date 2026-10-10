@@ -1175,21 +1175,26 @@ export default function DiagramPanel(p: Props) {
                   return one.map(chip)
                 }
                 if (flowSignalsShown.length === 0) return <p className="detail-muted">无匹配信号</p>
-                const { mainline, others } = splitSignalsByRole(flowSignalsShown)
+                // 分组（R41 起五组）：时钟 / 复位 / 捆（自定义类型，如 `t_ffn_pl_route i_rt_pl`）/
+                // 数据主线 / 其它 —— 每组一个标题，只显示非空组
+                const { clock, reset, bundle, mainline, others } = splitSignalsByRole(flowSignalsShown)
+                const group = (key: string, label: string, list: typeof clock) => (
+                  list.length > 0 ? (
+                    <div key={key}>
+                      <div className="flow-sig-group" data-testid={`sig-group-${key}`}>
+                        {label}（{list.length}）
+                      </div>
+                      {list.map(chip)}
+                    </div>
+                  ) : null
+                )
                 return (
                   <>
-                    {mainline.length > 0 && (
-                      <div className="flow-sig-group" data-testid="sig-group-mainline">
-                        数据主线（{mainline.length}）
-                      </div>
-                    )}
-                    {mainline.map(chip)}
-                    {others.length > 0 && (
-                      <div className="flow-sig-group" data-testid="sig-group-others">
-                        其它信号（{others.length}）
-                      </div>
-                    )}
-                    {others.map(chip)}
+                    {group('clock', '时钟', clock)}
+                    {group('reset', '复位', reset)}
+                    {group('bundle', '捆信号（自定义类型）', bundle)}
+                    {group('mainline', '数据主线', mainline)}
+                    {group('others', '其它信号', others)}
                   </>
                 )
               })()}

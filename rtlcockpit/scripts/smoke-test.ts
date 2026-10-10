@@ -39,6 +39,7 @@ import {
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
 import { copyText } from '../src/core/clipboard'
+import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
 import { evaluateGate, GATE_RULES } from '../src/core/gate'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
@@ -2276,18 +2277,19 @@ function flowViewChecks() {
 
   // 信号分组：主线在前、其它在后、顺序保持
   const leafSigs = buildSignalIndex(proj.allModules.find(m => m.moduleName === 'leaf_mux')!, leafSrc).signals
-  const { mainline, others } = splitSignalsByRole(leafSigs)
-  check('信号按角色分组：主线（data）在前、其它在后，两组之和等于全部信号',
+  // 五组（R41）：时钟 / 复位 / 捆 / 主线 / 其它
+  const { clock, reset, bundle, mainline, others } = splitSignalsByRole(leafSigs)
+  check('信号按角色分组：主线（data）在前、其它在后，五组之和等于全部信号',
     mainline.map(s => s.name).join(',') === 'i_act_data,o_x_wr_data'
-      && mainline.length + others.length === leafSigs.length,
+      && clock.length + reset.length + bundle.length + mainline.length + others.length === leafSigs.length,
     `主线 ${mainline.map(s => s.name).join(',')} | 其它 ${others.length} 条`)
   check('配置类信号不会混进主线（i_cfg_mode 在其它组里）',
     !mainline.some(s => s.name === 'i_cfg_mode') && others.some(s => s.name === 'i_cfg_mode'),
     JSON.stringify({ mainline: mainline.map(s => s.name), hasCfg: others.some(s => s.name === 'i_cfg_mode') }))
-  check('没有主线信号的模块也能安全分组（mainline 空、others 全量）',
+  check('没有主线信号的模块也能安全分组（mainline 空，时钟/配置各归其组）',
     (() => {
       const r = splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }, { name: 'i_valid' }])
-      return r.mainline.length === 0 && r.others.length === 3
+      return r.mainline.length === 0 && r.clock.length === 1 && r.others.length === 2
     })(), JSON.stringify(splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }]).mainline))
   check('模块清单对空工程安全（不抛异常，返回空数组）',
     listFlowModules(buildProject({}), () => []).length === 0)
@@ -2546,6 +2548,45 @@ endmodule
     loose.ok && loose.errors === 0 && loose.warns >= 1 && !tight.ok,
     JSON.stringify({ loose: { ok: loose.ok, e: loose.errors, w: loose.warns },
       tight: { ok: tight.ok, e: tight.errors, w: tight.warns } }))
+}
+
+/**
+ * 信号流向的分组（2026-10-01，R41）。
+ * 用户要求：① 时钟/复位单独成组；② 像 `input t_ffn_pl_route i_rt_pl` 这种**一捆信号**也单独成组。
+ */
+function signalGroupChecks() {
+  console.log('== 信号流向分组：时钟 / 复位 / 捆（自定义类型）/ 主线 / 其它（R41） ==')
+  const sigs = [
+    { name: 'i_clk', typeText: 'wire' },
+    { name: 'clk_div2', typeText: 'wire' },
+    { name: 'i_rstn', typeText: 'wire' },
+    { name: 'rst_sync_n', typeText: 'wire' },
+    { name: 'i_rt_pl', typeText: 't_ffn_pl_route' },      // 一捆（自定义类型）
+    { name: 'i_act_data', typeText: '[255:0]' },           // 位宽向量 → 数据主线，不是捆
+    { name: 'o_rt_ready', typeText: 'wire' },              // 其它
+    { name: 'state', typeText: 'state_t' },                // 自定义类型 → 捆
+  ]
+  const g = splitSignalsByRole(sigs)
+  check('时钟单独成组（i_clk / clk_div2）',
+    g.clock.map(s => s.name).join(',') === 'i_clk,clk_div2', JSON.stringify(g.clock.map(s => s.name)))
+  check('复位单独成组（i_rstn / rst_sync_n）',
+    g.reset.map(s => s.name).join(',') === 'i_rstn,rst_sync_n', JSON.stringify(g.reset.map(s => s.name)))
+  check('"一捆信号"（声明类型是**用户自定义类型**，如 t_ffn_pl_route / state_t）单独成组',
+    g.bundle.map(s => s.name).join(',') === 'i_rt_pl,state', JSON.stringify(g.bundle.map(s => s.name)))
+  check('位宽向量不算"捆"：i_act_data[255:0] 仍在数据主线里',
+    g.mainline.some(s => s.name === 'i_act_data') && !g.bundle.some(s => s.name === 'i_act_data'),
+    JSON.stringify({ mainline: g.mainline.map(s => s.name), bundle: g.bundle.map(s => s.name) }))
+  check('五组互斥且不丢信号（每组之和 = 输入数）',
+    g.clock.length + g.reset.length + g.bundle.length + g.mainline.length + g.others.length === sigs.length
+      && g.others.some(s => s.name === 'o_rt_ready'),
+    JSON.stringify({ c: g.clock.length, r: g.reset.length, b: g.bundle.length, m: g.mainline.length, o: g.others.length }))
+  // ⚠ 只用 typeText 判断：拿整条声明兜底会把每个普通 wire 都当"自定义类型"（本轮实测踩到）
+  const noType = splitSignalsByRole([{ name: 'i_plain', decl: 'input wire i_plain' }])
+  check('没有类型信息时不误判为"捆"（拿 decl 兜底会把信号名自己当类型名）',
+    noType.bundle.length === 0 && noType.others.length === 1, JSON.stringify({ b: noType.bundle.length }))
+  check('isBundleSignal 判据：[255:0] / wire / reg 都不算，typedef 名才算',
+    !isBundleSignal('[255:0]') && !isBundleSignal('wire') && !isBundleSignal('reg [7:0]')
+      && isBundleSignal('t_ffn_pl_route') && isBundleSignal('state_t'))
 }
 
 async function clipboardChecks() {
@@ -3151,6 +3192,7 @@ async function main() {
   mainlineChecks()
   functionAnalysisChecks()
   gateChecks()
+  signalGroupChecks()
   await clipboardChecks()
   agentCapChecks()
   agentToolChecks()

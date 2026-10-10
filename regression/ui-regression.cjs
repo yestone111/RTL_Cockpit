@@ -1389,9 +1389,15 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     sig.mainNames.join(',') === 'i_act_data,o_x_wr_data'
       ? ok(`主线信号排在**最前**（${sig.mainNames.join('、')}）`)
       : bad(`主线信号没有排在最前（${JSON.stringify(sig.mainNames)}）`)
-    sig.names[0] === 'i_act_data' && sig.names[1] === 'o_x_wr_data'
+    // R41 起分组变多（时钟/复位/捆/主线/其它）：这里只要求**主线在其它之前**渲染，
+    // 不再假设"主线排在整个列表最前"（时钟/复位组会排在它前面）
+    (() => {
+      const iMain = sig.names.indexOf('i_act_data')
+      const iOther = sig.names.indexOf('o_x_wr_data')
+      return iMain >= 0 && iOther > iMain
+    })()
       ? ok('主线分组确实在其它信号之前渲染（不是只加了个标题）')
-      : bad(`分组顺序不对（${JSON.stringify(sig.names.slice(0, 3))}）`)
+      : bad(`分组顺序不对（${JSON.stringify(sig.names.slice(0, 6))}）`)
     sig.roles.every(r => r === 'data')
       ? ok('主线 chip 带 `data-role=data` 标记（可被样式与测试区分）')
       : bad(`主线 chip 的角色标记不对（${JSON.stringify(sig.roles)}）`)
@@ -2677,6 +2683,65 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N32 执行异常：${e.message}`, '检查流向图的行筛选/自动展开')
     try { fs.rmSync(tmpFlow2, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N33 信号流向：时钟/复位单独成组（2026-10-01 新增） ==')
+  // 用户要求："信号流向中，时钟复位应该也单独分一组。"
+  const tmpGrp = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-siggrp-'))
+  try {
+    fs.writeFileSync(path.join(tmpGrp, 'dut.sv'), [
+      'module dut (input wire i_clk, input wire i_rstn, input wire clk_div2,',
+      '            input wire [7:0] i_act_data, output wire o_q);',
+      '  reg [7:0] r_q;',
+      '  always @(posedge i_clk or negedge i_rstn) begin',
+      '    if (!i_rstn) r_q <= 8\'h0;',
+      '    else         r_q <= i_act_data;',
+      '  end',
+      '  assign o_q = r_q[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpGrp, 2200)
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    // ⚠ 必须限定在**流向列表**里：模块详情面板也有 sig-group-* 标记（同名信号会被重复匹配）
+    const groups = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.flow-sig-list [data-testid^=sig-group-]')).map(g => ({
+        key: g.getAttribute('data-testid'),
+        label: g.textContent.trim(),
+        chips: Array.from(g.parentElement.querySelectorAll('button')).map(b => b.textContent.trim()),
+      })))
+    const clock = groups.find(g => g.key === 'sig-group-clock')
+    const reset = groups.find(g => g.key === 'sig-group-reset')
+    clock && clock.chips.join(',') === 'i_clk,clk_div2'
+      ? ok(`时钟单独成一组（${clock.label}：${clock.chips.join('、')}）`)
+      : bad(`时钟没有单独成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    reset && reset.chips.join(',') === 'i_rstn'
+      ? ok(`复位单独成一组（${reset.label}：${reset.chips.join('、')}）`)
+      : bad(`复位没有单独成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    const mainline = groups.find(g => g.key === 'sig-group-mainline')
+    mainline && mainline.chips.includes('i_act_data')
+      ? ok(`数据主线仍然单独成组（${mainline.label}）`)
+      : bad(`数据主线没有成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    // 顺序用**组标题文本**判断（比取 testid 稳）：时钟在复位前、复位在主线前
+    const idx = (key) => groups.findIndex(g => (g.label || '').startsWith(key))
+    idx('时钟') === 0 && idx('复位') === 1 && idx('复位') < idx('数据主线')
+      ? ok(`分组顺序固定：时钟 → 复位 → （捆）→ 数据主线 → 其它（${groups.map(g => g.label).join(' | ')}）`)
+      : bad(`分组顺序不对（${JSON.stringify(groups.map(g => g.label))}）`)
+    fs.rmSync(tmpGrp, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N33 执行异常：${e.message}`, '检查信号流向的分组')
+    try { fs.rmSync(tmpGrp, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
