@@ -2584,6 +2584,37 @@ function signalGroupChecks() {
   const noType = splitSignalsByRole([{ name: 'i_plain', decl: 'input wire i_plain' }])
   check('没有类型信息时不误判为"捆"（拿 decl 兜底会把信号名自己当类型名）',
     noType.bundle.length === 0 && noType.others.length === 1, JSON.stringify({ b: noType.bundle.length }))
+  // R42：端口解析要认"用户自定义类型端口"（`input t_ffn_pl_route i_rt_pl`）
+  {
+    const src = [
+      'module m (input wire i_clk, input wire [6:0] i_ep_base,',
+      '          input t_ffn_pl_route i_rt_pl, input wire i_en,',
+      '          output wire [3:0] o_q);',
+      'endmodule',
+      '',
+    ].join('\n')
+    const pr = buildProject({ 'm.sv': src })
+    const mod = pr.allModules.find(x => x.moduleName === 'm')!
+    const by = (n: string) => mod.ports.find(p => p.name === n)
+    check('端口解析：用户自定义类型端口不再被丢掉（i_rt_pl 存在，type=t_ffn_pl_route）',
+      !!by('i_rt_pl') && by('i_rt_pl')!.type === 't_ffn_pl_route' && !by('i_rt_pl')!.width,
+      JSON.stringify(by('i_rt_pl')))
+    check('端口解析：加了"类型档"之后普通端口不受影响（i_ep_base 位宽仍是 [6:0]）',
+      by('i_ep_base')?.width === '[6:0]' && !by('i_ep_base')?.type
+        && by('i_en')?.width === undefined && by('i_clk')?.width === undefined
+        && by('o_q')?.width === '[3:0]',
+      JSON.stringify({ base: by('i_ep_base'), en: by('i_en'), q: by('o_q') }))
+    const idx2 = buildSignalIndex(mod, src).signals
+    check('信号索引：自定义类型端口的 typeText 用它自己的类型（→ 进"捆"组）',
+      idx2.find(x => x.name === 'i_rt_pl')?.typeText === 't_ffn_pl_route'
+        && isBundleSignal(idx2.find(x => x.name === 'i_rt_pl')?.typeText),
+      JSON.stringify(idx2.find(x => x.name === 'i_rt_pl')))
+    check('信号索引：位宽端口仍用位宽当 typeText，且不算"捆"',
+      idx2.find(x => x.name === 'i_ep_base')?.typeText === '[6:0]'
+        && !isBundleSignal(idx2.find(x => x.name === 'i_ep_base')?.typeText),
+      JSON.stringify(idx2.find(x => x.name === 'i_ep_base')))
+  }
+
   check('isBundleSignal 判据：[255:0] / wire / reg 都不算，typedef 名才算',
     !isBundleSignal('[255:0]') && !isBundleSignal('wire') && !isBundleSignal('reg [7:0]')
       && isBundleSignal('t_ffn_pl_route') && isBundleSignal('state_t'))

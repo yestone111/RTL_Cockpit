@@ -136,7 +136,8 @@ function extractVerilogSignals(clean: string, mod: ModuleInfo): SignalDef[] {
       origin: p.dir === 'input' ? 'input' : p.dir === 'output' ? 'output' : 'inout',
       line: mod.lineRange[0],
       decl: `port ${p.dir} ${p.width ?? ''} ${p.name}`.replace(/\s+/g, ' ').trim(),
-      typeText: p.width,
+      // 自定义类型优先（`t_ffn_pl_route i_rt_pl`）：它才是"一捆信号"的判据（R42）
+      typeText: p.type ?? p.width,
     })
   }
 

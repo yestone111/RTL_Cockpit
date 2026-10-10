@@ -2691,8 +2691,10 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   const tmpGrp = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-siggrp-'))
   try {
     fs.writeFileSync(path.join(tmpGrp, 'dut.sv'), [
+      'typedef struct packed { logic [7:0] token_id; logic [3:0] expert_cnt; } t_ffn_pl_route;',
       'module dut (input wire i_clk, input wire i_rstn, input wire clk_div2,',
-      '            input wire [7:0] i_act_data, output wire o_q);',
+      '            input wire [7:0] i_act_data, input t_ffn_pl_route i_rt_pl,',
+      '            output wire o_q);',
       '  reg [7:0] r_q;',
       '  always @(posedge i_clk or negedge i_rstn) begin',
       '    if (!i_rstn) r_q <= 8\'h0;',
@@ -2733,6 +2735,14 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     mainline && mainline.chips.includes('i_act_data')
       ? ok(`数据主线仍然单独成组（${mainline.label}）`)
       : bad(`数据主线没有成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    // R42：用户自定义类型端口（一捆信号）要单独成组，且**宽向量不算捆**
+    const bundle = groups.find(g => g.key === 'sig-group-bundle')
+    bundle && bundle.chips.includes('i_rt_pl')
+      ? ok(`"一捆信号"（自定义类型 i_rt_pl）单独成组（${bundle.label}：${bundle.chips.join('、')}）`)
+      : bad(`自定义类型端口没有进"捆"组（${JSON.stringify(groups.map(g => g.label))}）`)
+    bundle && !bundle.chips.includes('i_act_data') && mainline && mainline.chips.includes('i_act_data')
+      ? ok('宽向量（i_act_data[7:0]）不算"捆"，仍在数据主线组')
+      : bad(`宽向量被误归到"捆"（bundle=${JSON.stringify(bundle?.chips)}）`)
     // 顺序用**组标题文本**判断（比取 testid 稳）：时钟在复位前、复位在主线前
     const idx = (key) => groups.findIndex(g => (g.label || '').startsWith(key))
     idx('时钟') === 0 && idx('复位') === 1 && idx('复位') < idx('数据主线')
