@@ -772,9 +772,10 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       // 所以这里只要求"气泡里有明确告警"，不绑定具体措辞
       vibeMode = 'abort'
       const e2 = await askVibe('RT-N14 请求失败', 1200)
-      ;(e2.lastAssistant || '').startsWith('⚠️')
-        ? ok(`请求失败时给出明确告警（「${String(e2.lastAssistant).slice(0, 28)}…」）`)
-        : bad(`请求失败没有说明（气泡=${String(e2.lastAssistant).slice(0, 30)}）`)
+      // ⚠ 2026-10-01（R34）：气泡里现在还有"复制"按钮的文字，不能再用 startsWith('⚠️') 判定
+      ;(e2.lastAssistant || '').includes('⚠️')
+        ? ok(`请求失败时给出明确告警（「${String(e2.lastAssistant).replace(/^复制/, '').slice(0, 28)}…」）`)
+        : bad(`请求失败没有说明（气泡=${String(e2.lastAssistant).slice(0, 40)}）`)
 
       vibeMode = 'empty'
       const e3 = await askVibe('RT-N14 空回复', 1200)
@@ -1388,9 +1389,15 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     sig.mainNames.join(',') === 'i_act_data,o_x_wr_data'
       ? ok(`主线信号排在**最前**（${sig.mainNames.join('、')}）`)
       : bad(`主线信号没有排在最前（${JSON.stringify(sig.mainNames)}）`)
-    sig.names[0] === 'i_act_data' && sig.names[1] === 'o_x_wr_data'
+    // R41 起分组变多（时钟/复位/捆/主线/其它）：这里只要求**主线在其它之前**渲染，
+    // 不再假设"主线排在整个列表最前"（时钟/复位组会排在它前面）
+    (() => {
+      const iMain = sig.names.indexOf('i_act_data')
+      const iOther = sig.names.indexOf('o_x_wr_data')
+      return iMain >= 0 && iOther > iMain
+    })()
       ? ok('主线分组确实在其它信号之前渲染（不是只加了个标题）')
-      : bad(`分组顺序不对（${JSON.stringify(sig.names.slice(0, 3))}）`)
+      : bad(`分组顺序不对（${JSON.stringify(sig.names.slice(0, 6))}）`)
     sig.roles.every(r => r === 'data')
       ? ok('主线 chip 带 `data-role=data` 标记（可被样式与测试区分）')
       : bad(`主线 chip 的角色标记不对（${JSON.stringify(sig.roles)}）`)
@@ -1971,21 +1978,21 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       ? ok(`F12 点 \`include 的文件名 → 跳到被包含文件（${after2.file}:${after2.line}）`)
       : bad(`include 没有跳对（${JSON.stringify(after2)}）`)
 
-    // ③ 信号名（在**使用处**）→ 声明行
+    // ③ 信号**不跳**（R33：用户要求"就 include 和例化的 module 带就可以了"；
+    //    之前把信号也纳入，`ep_rt_dispatch.sv` 里满屏端口/变量都带下划线）
     await page.evaluate(() => {
       const row = Array.from(document.querySelectorAll('.explorer-row.file'))
         .find(r => (r.querySelector('.explorer-name')?.textContent.trim() ?? '') === 'top.v')
       row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
     await page.waitForTimeout(800)
-    // 用唯一串 `w_mid[0]`（只出现在使用行）定位光标，避免依赖查找框的循环次数
-    await gotoToken('w_mid[0]')
+    await gotoToken('w_mid[0]')          // 唯一串：只出现在信号的使用行
     const before3 = await where()
     await f12()
     const after3 = await where()
-    before3.line === '5' && after3.file === 'top.v' && after3.line === '3'
-      ? ok(`F12 点信号使用处（第 ${before3.line} 行）→ 跳到声明行 ${after3.line}`)
-      : bad(`信号没有跳到声明行（${JSON.stringify({ before3, after3 })}）`)
+    before3.line === '5' && after3.file === 'top.v' && after3.line === '5'
+      ? ok(`F12 点信号（第 ${before3.line} 行）→ **原地不动**（信号不再参与跳转）`)
+      : bad(`信号仍然发生了跳转（${JSON.stringify({ before3, after3 })}）`)
 
     // ④ 无关词不跳
     await gotoToken('endmodule')
@@ -2081,13 +2088,16 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     afford.plain && !afford.plain.cls.includes('detected-link') && afford.plain.deco === 'none'
       ? ok('不可跳的词没有下划线（线索只在能跳的位置上）')
       : bad(`不可跳的词也画了下划线（${JSON.stringify(afford.plain)}）`)
-    // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要"
-    afford.useLine && afford.useLine.cls.includes('detected-link') && afford.useLine.deco === 'underline'
-      ? ok('信号**使用处**有下划线（能跳）')
-      : bad(`信号使用处没有下划线（${JSON.stringify(afford.useLine)}）`)
+    // R33：信号一律不画线（用户："好多端口和变量还是带有下划线，可跳转……其他的不必要带下划线，不必要可跳转"）
+    afford.useLine && !afford.useLine.cls.includes('detected-link') && afford.useLine.deco === 'none'
+      ? ok('信号**使用处**没有下划线（只有 include 与例化模块带线索）')
+      : bad(`信号使用处仍被画了下划线（${JSON.stringify(afford.useLine)}）`)
     afford.declLine && !afford.declLine.cls.includes('detected-link') && afford.declLine.deco === 'none'
-      ? ok('信号**声明行**没有下划线（声明本身就是目标，点它等于原地不动）')
+      ? ok('信号**声明行**没有下划线')
       : bad(`声明行仍被画了下划线（${JSON.stringify(afford.declLine)}）`)
+    afford.totalLinks <= 3
+      ? ok(`线索总数只来自 include 与例化（共 ${afford.totalLinks} 条，不再随信号数量膨胀）`)
+      : bad(`线索里有非结构性条目（共 ${afford.totalLinks} 条）`)
     // 悬停提示：Monaco 的 hover 容器是预建后复用的，必须读 textContent（innerText 会因隐藏态漏掉）
     const spotTip = await page.evaluate(() => {
       const norm = (t) => t.replace(/\u00a0/g, ' ')
@@ -2122,6 +2132,634 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   } catch (e) {
     bad(`RT-N28 执行异常：${e.message}`, '检查 F12 动作注册或 definition 解析')
     try { fs.rmSync(tmpDef, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N29 Vibe 对话：每条消息一键复制（2026-10-01 新增） ==')
+  // 用户要求："vibe coding 中最好在每组对话后面增加一个复制按钮，能够一键复制内容"。
+  const tmpCopy = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-copy-'))
+  try {
+    fs.writeFileSync(path.join(tmpCopy, 'only.v'),
+      'module only (input wire i_clk, output wire o_ok);\n  assign o_ok = i_clk;\nendmodule\n')
+    await loadProject(tmpCopy, 2000)
+    // 剪贴板读取需要显式授权（用 page.context() 保证授权在那个 page 所属的上下文上）
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: BASE })
+    const REPLY = '好的，这是**答复正文**。\n\n```verilog\nmodule demo;\nendmodule\n```\n'
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: REPLY }, { type: 'done' }]),
+      })
+    })
+    await page.fill('.vibe-input textarea', 'RT-N29 复制用这句话')
+    await page.click('.vibe-input .mini-btn.primary')
+    await page.waitForFunction(() => {
+      const b = document.querySelector('.vibe-input .mini-btn.primary')
+      return b && b.textContent.includes('发送')
+    }, null, { timeout: 60000 })
+    await page.waitForTimeout(600)
+
+    const copyBtns = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid^=copy-msg-]'))
+        .map(b => b.getAttribute('data-testid')))
+    copyBtns.includes('copy-msg-user') && copyBtns.includes('copy-msg-assistant')
+      ? ok(`每条消息后面都有复制按钮（${copyBtns.join('、')}）`)
+      : bad(`复制按钮缺失（${JSON.stringify(copyBtns)}）`)
+    // R35：用户要求"复制按钮放在一段话的下方" —— 用**几何位置**判定（不是 DOM 顺序）
+    const copyPos = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid=copy-msg-assistant]')
+      const content = btn?.closest('.vibe-content')
+      const code = content?.querySelector('.vibe-codeblock')
+      const last = code ?? content?.lastElementChild
+      if (!btn || !last) return null
+      const b = btn.getBoundingClientRect()
+      const l = last.getBoundingClientRect()
+      return { btnTop: b.top, lastBottom: l.bottom, below: b.top >= l.bottom - 2 }
+    })
+    copyPos && copyPos.below
+      ? ok(`复制按钮在**正文下方**（按钮 top ${Math.round(copyPos.btnTop)} ≥ 正文底 ${Math.round(copyPos.lastBottom)}）`)
+      : bad(`复制按钮位置不对（${JSON.stringify(copyPos)}）`)
+
+    const readClip = () => page.evaluate(() => navigator.clipboard.readText().catch(() => ''))
+    // ⚠ 剪贴板是**跨运行共享**的（OS 级）：断言前先写一个哨兵值，
+    // 否则"复制没生效"也可能读到上一次运行残留的内容而假通过。
+    await page.evaluate(() => navigator.clipboard.writeText('__RTL_SENTINEL__'))
+    await page.click('[data-testid=copy-msg-assistant]')
+    await page.waitForTimeout(400)
+    const afterClick = await page.evaluate(() =>
+      document.querySelector('[data-testid=copy-msg-assistant]')?.textContent?.trim() ?? null)
+    const clipA = await readClip()
+    clipA.includes('答复正文') && clipA.includes('module demo;')
+      ? ok('点助手消息的复制按钮 → 剪贴板拿到**完整回复原文**（含代码块）')
+      : bad(`剪贴板内容不对（${JSON.stringify(clipA.slice(0, 80))}）`)
+    ;(afterClick || '').includes('已复制')
+      ? ok(`复制成功给出可见反馈（「${afterClick}」）`)
+      : bad(`复制没有反馈（${afterClick}）`)
+    await page.waitForTimeout(1800)
+    const restored = await page.evaluate(() =>
+      document.querySelector('[data-testid=copy-msg-assistant]')?.textContent?.trim() ?? null)
+    restored === '复制'
+      ? ok('反馈约 1.6 秒后自动复位（不长期占位）')
+      : bad(`反馈没有复位（${restored}）`)
+
+    // 用户消息也能复制
+    await page.click('[data-testid=copy-msg-user]')
+    await page.waitForTimeout(400)
+    const clipU = await readClip()
+    clipU.includes('RT-N29 复制用这句话')
+      ? ok('点我自己的消息也能复制（内容一致）')
+      : bad(`用户消息复制不对（${JSON.stringify(clipU.slice(0, 60))}）`)
+
+    // 代码块也有复制按钮
+    // 注意：代码块按钮的 testid 用的是**段落下标**（正文段是 0、代码块可能是 1），
+    // 所以这里取"第一个代码块复制按钮"，而不是写死下标。
+    const codeBtnId = await page.evaluate(() =>
+      document.querySelector('[data-testid^=copy-code-]')?.getAttribute('data-testid') ?? null)
+    if (codeBtnId) {
+      await page.click(`[data-testid=${codeBtnId}]`)
+      await page.waitForTimeout(400)
+      const clipC = await readClip()
+      clipC.includes('module demo;') && !clipC.includes('答复正文')
+        ? ok('代码块自己的复制按钮只复制代码（不含正文）')
+        : bad(`代码块复制内容不对（${JSON.stringify(clipC.slice(0, 60))}）`)
+    } else {
+      bad('代码块没有复制按钮')
+    }
+
+    // 失败路径必须看得见（不静默）
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+      document.execCommand = () => false
+    })
+    await page.click('[data-testid=copy-msg-assistant]')
+    await page.waitForTimeout(400)
+    const failText = await page.evaluate(() =>
+      document.querySelector('[data-testid=copy-msg-assistant]')?.textContent?.trim() ?? null)
+    ;(failText || '').includes('复制失败')
+      ? ok(`两条路径都失败时如实显示「${failText}」（不静默假装成功）`)
+      : bad(`复制失败没有提示（${failText}）`)
+    await page.unroute(fnPattern)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpCopy, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N29 执行异常：${e.message}`, '检查复制按钮或剪贴板授权')
+    try { fs.rmSync(tmpCopy, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N30 闸门 = AI 输出前的约束（审核面板内嵌 + 全工程体检浮层） ==')
+  // 用户口径：闸门是"vibe coding 过程中输出前增加的一个约束"，**不占右侧框图位置**；
+  // 严格模式下要**真的拦住**「同意修改」；检查范围＝这份改动（含它 include 的头文件）。
+  const tmpGate = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-gate-'))
+  try {
+    fs.writeFileSync(path.join(tmpGate, 'inc_defs.vh'), '`define RT_N30_W 8\n')
+    fs.writeFileSync(path.join(tmpGate, 'bad_all.sv'), [
+      'module bad_all_wrong_name (input logic clk_a, input logic en, output logic gated);',
+      '  assign gated = clk_a & en;',
+      'endmodule',
+      '',
+    ].join('\n'))
+    const VIOLATING = [
+      '`include "inc_defs.vh"',
+      'module ai_new (input logic clk, input logic en, input logic [7:0] d8, output logic gated);',
+      '  assign gated = clk & en;',
+      '  assign y = d8[0] + d8[1] + d8[2] + d8[3] + d8[4] + d8[5];',
+      'endmodule',
+      '',
+    ].join('\n')
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '```verilog\n' + VIOLATING + '```\n' }, { type: 'done' }]),
+      })
+    })
+    await loadProject(tmpGate, 2000)
+    const tabCount = () => page.evaluate(() => document.querySelectorAll('[data-testid=gate-tab]').length)
+    const diagramShown = () => page.evaluate(() => !!document.querySelector('.diagram-svg'))
+    const setGate = (on) => page.evaluate((want) => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+      cfg.enhancements = cfg.enhancements || {}
+      cfg.enhancements.gate = { ...(cfg.enhancements.gate || {}), enabled: want, strict: want }
+      localStorage.setItem(key || 'rtlcockpit.config', JSON.stringify(cfg))
+    }, on)
+    const proposeChange = async () => {
+      await page.fill('.vibe-input textarea', 'RT-N30 给我一份新代码')
+      await page.click('.vibe-input .mini-btn.primary')
+      await page.waitForFunction(() => {
+        const b = document.querySelector('.vibe-input .mini-btn.primary')
+        return b && b.textContent.includes('发送')
+      }, null, { timeout: 60000 })
+      await page.waitForTimeout(500)
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.code-mini'))
+          .find(b => (b.textContent || '').includes('替换当前文件'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(900)
+    }
+    const dismissReview = async (label) => {
+      await page.evaluate((txt) => {
+        Array.from(document.querySelectorAll('.review-header button'))
+          .find(b => (b.textContent || '').includes(txt))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, label)
+      await page.waitForTimeout(500)
+    }
+
+    // ① 闸门关闭：审核面板里没有闸门块（零占用），右侧始终是框图
+    await proposeChange()
+    const offBlock = await page.evaluate(() => !!document.querySelector('[data-testid=review-gate]'))
+    !offBlock && (await diagramShown()) && (await tabCount()) === 0
+      ? ok('未开启闸门：审核面板无闸门块，右侧就是框图（零占用）')
+      : bad(`未开启闸门却出现闸门痕迹（block=${offBlock}）`)
+    await dismissReview('不同意')
+
+    // ② 开启闸门（同时开严格模式）：AI 改动被闸门拦下 → 列出具体规则
+    await setGate(true)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2000)
+    await proposeChange()
+    const onBlock = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid=review-gate]')
+      return {
+        present: !!el,
+        head: document.querySelector('[data-testid=gate-compact-head]')?.textContent?.trim() ?? null,
+        rules: Array.from(document.querySelectorAll('[data-testid^=gate-rule-]')).map(e => e.getAttribute('data-testid')),
+        approveDisabled: document.querySelector('[data-testid=review-approve]')?.disabled ?? null,
+      }
+    })
+    onBlock.present && /错误级/.test(onBlock.head || '')
+      ? ok(`AI 改动先过闸门并说明问题（「${onBlock.head}」）`)
+      : bad(`审核面板里没有闸门结果（${JSON.stringify(onBlock)}）`)
+    onBlock.rules.includes('gate-rule-R14') && onBlock.rules.includes('gate-rule-R1')
+      ? ok(`闸门指出具体规则（${onBlock.rules.length} 条，含 R14 门控时钟与 R1 长表达式）`)
+      : bad(`闸门没有列出具体规则（${JSON.stringify(onBlock.rules)}）`)
+    onBlock.approveDisabled === true
+      ? ok('严格模式下闸门**真的拦住**：有 error 级问题时「同意修改」被禁用')
+      : bad(`严格模式下没有拦住采纳（disabled=${onBlock.approveDisabled}）`)
+    ;(await tabCount()) === 0 && (await diagramShown())
+      ? ok('闸门检查期间右侧**仍是框图**（不占页签、不影响框图）')
+      : bad('闸门占用了右侧位置')
+    // 关掉严格模式 → 只提示、不拦（同一份改动）
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = JSON.parse(localStorage.getItem(key) || '{}')
+      cfg.enhancements.gate.strict = false
+      localStorage.setItem(key, JSON.stringify(cfg))
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2000)
+    await proposeChange()
+    const looseBlock = await page.evaluate(() => ({
+      present: !!document.querySelector('[data-testid=review-gate]'),
+      approveDisabled: document.querySelector('[data-testid=review-approve]')?.disabled ?? null,
+    }))
+    looseBlock.present && looseBlock.approveDisabled === false
+      ? ok('关掉严格模式后：仍然提示问题，但**不再拦住**采纳（判断权留给用户）')
+      : bad(`非严格模式下表现不对（${JSON.stringify(looseBlock)}）`)
+    await dismissReview('不同意')
+
+    // ③ 全工程体检是**浮层**：能开、能关，关掉后框图还在
+    //    入口在**状态栏**（R39：不放在右侧页签行 —— 那行会因 SpecLens 开关而走不同分支）
+    // ⚠ 状态栏在 Vibe 面板**内部**：前面的用例可能把面板折叠了（折叠后状态栏不渲染），
+    //   这里先把面板恢复成展开（uiState 是持久化的，改完刷新即可）。
+    const collapsed = await page.evaluate(() => !document.querySelector('.status-bar'))
+    if (collapsed) {
+      await page.evaluate(() => {
+        const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('ui'))
+        const st = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+        st.vibeCollapsed = false
+        if (key) localStorage.setItem(key, JSON.stringify(st))
+      })
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+      await page.waitForTimeout(1800)
+    }
+    const gateState = await page.evaluate(() => {
+      const ind = Array.from(document.querySelectorAll('.status-bar .indicator'))
+        .find(b => (b.textContent || '').includes('闸门'))
+      return {
+        text: ind?.textContent?.trim() ?? null,
+        hasOpen: !!document.querySelector('[data-testid=gate-open]'),
+      }
+    })
+    if (!gateState.hasOpen && (gateState.text || '').includes('已关闭')) {
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.status-bar .indicator'))
+          .find(b => (b.textContent || '').includes('闸门'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(700)
+    }
+    const entryOk = await page.evaluate(() => !!document.querySelector('[data-testid=gate-open]'))
+    entryOk
+      ? ok('闸门开启后状态栏出现「体检」入口（不依赖右侧页签行）')
+      : bad(`状态栏没有体检入口（${JSON.stringify(gateState)}）`)
+    await page.evaluate(() => {
+      document.querySelector('[data-testid=gate-open]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1800)
+    const overlay = await page.evaluate(() => ({
+      open: !!document.querySelector('[data-testid=gate-overlay]'),
+      verdict: document.querySelector('[data-testid=gate-verdict]')?.textContent?.trim() ?? null,
+      counts: document.querySelector('[data-testid=gate-counts]')?.textContent?.trim() ?? null,
+    }))
+    overlay.open && overlay.verdict
+      ? ok(`「🧱 闸门体检」打开浮层并给出全工程结论（${overlay.verdict}｜${overlay.counts}）`)
+      : bad(`闸门体检浮层没有打开（${JSON.stringify(overlay)}）`)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('.gate-overlay-head button'))
+        .find(b => (b.textContent || '').includes('关闭'))
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(600)
+    const closed = await page.evaluate(() => ({
+      overlay: !!document.querySelector('[data-testid=gate-overlay]'),
+      diagram: !!document.querySelector('.diagram-svg'),
+    }))
+    !closed.overlay && closed.diagram
+      ? ok('浮层关闭后右侧回到框图（体检结果不常驻、不抢位置）')
+      : bad(`浮层关闭后表现不对（${JSON.stringify(closed)}）`)
+    await page.unroute(fnPattern)
+    fs.rmSync(tmpGate, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N30 执行异常：${e.message}`, '检查闸门审核面板/浮层/严格拦截')
+    try { fs.rmSync(tmpGate, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N31 闸门增强模块的设置页（论文编号 / 严格模式 / 15 条规则 / SDC） ==')
+  const tmpGateCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-gatecfg-'))
+  try {
+    // 自带工程（RT-N30 结束时会删掉它自己的临时工程，这里不能复用）
+    fs.writeFileSync(path.join(tmpGateCfg, 'dut.sv'),
+      'module dut (input logic clk, output logic q);\n  always @(posedge clk) q <= 1\'b0;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpGateCfg, 'timing.sdc'),
+      'create_clock -name clk -period 10.000 [get_ports clk]\n')
+    await loadProject(tmpGateCfg, 2000)
+    // 先把闸门关掉并刷新，保证从"未勾选"的干净状态开始
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+      cfg.enhancements = cfg.enhancements || {}
+      cfg.enhancements.gate = { ...(cfg.enhancements.gate || {}), enabled: false, strict: false }
+      localStorage.setItem(key || 'rtlcockpit.config', JSON.stringify(cfg))
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1800)
+    const openCfg = async () => {
+      await page.evaluate(() => {
+        document.querySelector('.status-bar .gear')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(700)
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.config-page button, .config-page [role=tab], .config-page .tab'))
+          .find(b => (b.textContent || '').includes('增强模块'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(500)
+      return page.evaluate(() => !!document.querySelector('.config-page'))
+    }
+    const closeCfg = async () => {
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.config-page button'))
+          .find(b => (b.textContent || '').trim() === '关闭')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(500)
+    }
+    const gateRow = () => page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
+      if (!row) return null
+      const boxes = Array.from(row.querySelectorAll('input[type=checkbox]'))
+      const er = boxes[0]?.getBoundingClientRect()
+      const sr = boxes[1]?.getBoundingClientRect()
+      return {
+        label: row.querySelector('.cfg-label')?.textContent?.trim() ?? null,
+        boxes: boxes.length,
+        inline: !!row.querySelector('[data-testid=gate-strict-inline]'),
+        sameRow: !!(er && sr) && Math.abs(er.top - sr.top) < 12,
+        strictRight: !!(er && sr) && sr.left > er.left,
+      }
+    })
+    const clickGate = () => page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
+      row?.querySelector('input[type=checkbox]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    const opened = await openCfg()
+    opened ? ok('配置页能打开（增强模块分页签）') : bad('配置页没有打开')
+    const r0 = await gateRow()
+    r0 && (r0.label || '').includes('2610.11030')
+      ? ok(`功能名后带论文编号（「${r0.label}」）`)
+      : bad(`功能名没标论文编号（${JSON.stringify(r0)}）`)
+    r0 && r0.boxes === 1 && !r0.inline
+      ? ok('未勾选时只有主开关（「严格模式」还没出现）')
+      : bad(`未勾选时形态不对（${JSON.stringify(r0)}）`)
+    await clickGate()
+    await page.waitForTimeout(500)
+    const r1 = await gateRow()
+    r1 && r1.inline && r1.sameRow && r1.strictRight && r1.boxes === 2
+      ? ok('勾选后「严格模式」在开关**右侧同一行**展开')
+      : bad(`严格模式位置不对（${JSON.stringify(r1)}）`)
+    const list = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      return {
+        ruleIds: rows.map(r => (r.querySelector('.cfg-label')?.textContent ?? '').trim())
+          .filter(t => /^R\d+ /.test(t)).map(t => t.split(' ')[0]),
+        sdcSel: !!document.querySelector('.cfg-row select'),
+        params: Array.from(document.querySelectorAll('[data-testid^=gate-param-]')).map(e => e.getAttribute('data-testid')),
+        head: document.querySelector('[data-testid=gate-rules-head]')?.textContent?.trim() ?? null,
+      }
+    })
+    list.ruleIds.length === 15
+      ? ok(`列出全部 15 条规则（${list.ruleIds[0]}…${list.ruleIds[14]}）`)
+      : bad(`规则列表不完整（${JSON.stringify(list.ruleIds)}）`)
+    list.sdcSel && (list.head || '').includes('闸门规则')
+      ? ok('同一处提供 SDC 选用下拉与规则小节标题（R5 的数据来源可见）')
+      : bad(`缺 SDC 选用或小节标题（${JSON.stringify(list)}）`)
+    // R45：加载侧加了"只留 RTL"过滤后，**`.sdc` 必须保留**（否则 R5 永远跳过）
+    const sdcOpts = await page.evaluate(() => {
+      const sel = document.querySelector('.cfg-row select')
+      return sel ? Array.from(sel.querySelectorAll('option')).map(o => o.textContent.trim()) : []
+    })
+    sdcOpts.some(o => o.includes('timing.sdc'))
+      ? ok(`加载过滤后 .sdc 仍在工程里（下拉里能看到 timing.sdc）`)
+      : bad(`.sdc 被过滤掉了，R5 会永远跳过（options=${JSON.stringify(sdcOpts)}）`)
+    list.params.length >= 3
+      ? ok(`带阈值的规则给出可编辑输入框（${list.params.join('、')}）`)
+      : bad(`没有阈值输入框（${JSON.stringify(list.params)}）`)
+    await page.evaluate(() => {
+      const inp = document.querySelector('[data-testid=gate-param-R1-max_ops]')
+      if (!inp) return
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
+      setter?.call(inp, '9')
+      inp.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await page.waitForTimeout(400)
+    const saved = await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+      return cfg?.enhancements?.gate?.rules?.R1?.params?.max_ops ?? null
+    })
+    saved === 9 ? ok(`阈值改动落进配置（R1 max_ops = ${saved}）`) : bad(`阈值没有落进配置（${saved}）`)
+    await closeCfg()
+    const after = await page.evaluate(() => ({
+      cfgOpen: !!document.querySelector('.config-page'),
+      vibe: !!document.querySelector('.vibe-input textarea'),
+    }))
+    !after.cfgOpen && after.vibe
+      ? ok('关闭配置页后回到主界面（浮层不残留）')
+      : bad(`配置页没有关掉（${JSON.stringify(after)}）`)
+    // 闸门仍开着 → 恢复"关掉"，避免影响后续用例
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = JSON.parse(localStorage.getItem(key) || '{}')
+      cfg.enhancements.gate.enabled = false
+      localStorage.setItem(key, JSON.stringify(cfg))
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1200)
+  } catch (e) {
+    bad(`RT-N31 执行异常：${e.message}`, '检查增强模块设置页（论文编号/规则列表/SDC）')
+    try { fs.rmSync(tmpGateCfg, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N32 信号流向：只画"该信号经过的级" + 下一级模块自动展开（2026-10-01 新增） ==')
+  // 用户报："查看 ep_act_ingress 中的 i_act_data，信号流向图没有显示 shreg 这个下一级变量"。
+  // 实地核对后 shreg 本来就在（MUX shreg），但框里把该模块**所有**内部信号都排了进去
+  // （真实工程里 1 个信号排出 16 行，重点被淹）；链路里后面的模块还要手点 + 才展开。
+  // 两条一起改：① 只排"经过的级"（分叉即停）；② 被已展示模块直接喂到的模块自动展开。
+  const tmpFlow2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-flowpath-'))
+  try {
+    // 与用户代码同构：i_act_data 经拼接进入 shreg；shreg 再进 busy（唯一后继）
+    fs.writeFileSync(path.join(tmpFlow2, 'ing.sv'), [
+      'module ing (input wire clk, input wire [7:0] i_act_data, output wire [7:0] o_x);',
+      '  reg [255:0] shreg;',
+      '  reg [9:0] fill;',
+      '  wire busy;',
+      // shreg **扇出**到 8 个内部寄存器：真实工程里"16 行"的成因就是这种扇出 ——
+      // 旧行为会沿后继一路走下去把它们全倒进框里（>6 行 → 断言变红）；
+      // 新行为"遇到分叉就停" → 框里只有 i_act_data → shreg 两级。
+      '  reg [7:0] f1, f2, f3, f4, f5, f6, f7, f8;',
+      '  always @(posedge clk) begin',
+      '    f1 <= shreg[7:0]; f2 <= shreg[7:0]; f3 <= shreg[7:0]; f4 <= shreg[7:0];',
+      '    f5 <= shreg[7:0]; f6 <= shreg[7:0]; f7 <= shreg[7:0]; f8 <= shreg[7:0];',
+      '  end',
+      '  always @(posedge clk) begin',
+      '    shreg <= {shreg[247:0], i_act_data};',
+      '    fill  <= fill + 1\'b1;',
+      '  end',
+      '  assign busy = |shreg;',
+      '  assign o_x  = shreg[7:0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    // 第二个模块：把信号继续往下传（用来验证"下一级模块自动展开"）
+    fs.writeFileSync(path.join(tmpFlow2, 'sink.sv'), [
+      'module sink (input wire clk, input wire [7:0] i_d, output wire [7:0] o_d);',
+      '  reg [7:0] r_d;',
+      '  always @(posedge clk) r_d <= i_d;',
+      '  assign o_d = r_d;',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpFlow2, 'top.sv'), [
+      'module top (input wire clk, input wire [7:0] i_data, output wire [7:0] o_data);',
+      '  wire [7:0] w_mid;',
+      '  ing u_ing (.clk(clk), .i_act_data(i_data), .o_x(w_mid));',
+      '  sink u_sink (.clk(clk), .i_d(w_mid), .o_d(o_data));',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpFlow2, 2500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1200)
+    const boxes = () => page.evaluate(() => {
+      const out = []
+      for (const bx of document.querySelectorAll('.diagram-svg g.flow-box-node')) {
+        const rows = Array.from(bx.querySelectorAll('g'))
+          .filter(g => g.querySelector('rect') && g.querySelector('text'))
+          .map(g => Array.from(g.querySelectorAll('text')).map(t => t.textContent.trim()).join(' '))
+        const head = Array.from(bx.querySelectorAll('text')).map(t => t.textContent.trim()).slice(0, 2)
+        out.push({ head, rows })
+      }
+      return out
+    })
+    // 打开 ing.sv（当前模块 = ing）→ 点它的输出 o_x（会经 top 流进 sink）
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('ing.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1600)
+    const chipId = await page.evaluate(() => {
+      const c = document.querySelector('[data-testid^=signal-chip-]')
+      const names = Array.from(document.querySelectorAll('[data-testid^=signal-chip-]'))
+        .map(e => e.getAttribute('data-testid'))
+      const pick = names.find(n => n.endsWith('-i_act_data')) ?? names[0] ?? null
+      return { pick, count: names.length, first: c?.getAttribute('data-testid') ?? null }
+    })
+    const sig = (chipId.pick || '').replace('signal-chip-', '')
+    chipId.pick
+      ? ok(`信号清单可点（共 ${chipId.count} 个，选「${sig}」）`)
+      : bad(`信号清单是空的（${JSON.stringify(chipId)}）`)
+    await page.click(`[data-testid=${chipId.pick}]`)
+    await page.waitForTimeout(2200)
+    const after = await boxes()
+    // ① 只排"经过的级"：行数收敛（改前真实工程里一个信号排 16 行）
+    const maxRows = Math.max(0, ...after.map(b => b.rows.length))
+    maxRows <= 6 && after.some(b => b.rows.length > 0)
+      ? ok(`框内只排"该信号经过的级"（最多 ${maxRows} 行）`)
+      : bad(`框内行数没有收敛（maxRows=${maxRows}）`)
+    // ② 起点框第一行 = 被点信号本身
+    const originBox = after.find(b => b.rows.some(r => r.includes(sig)))
+    originBox && (originBox.rows[0] || '').includes(sig)
+      ? ok(`起点框第一行是被点信号本身（「${originBox.rows[0]}」）`)
+      : bad(`起点框没有以被点信号开头（${JSON.stringify(originBox)}）`)
+    // ③ 下一级模块"自动展开"：点「→」把下一个模块引出来之后，它的内部行**直接就在**
+    //    （以前要再手点框上的 +，用户很容易以为"没有下一级"）
+    const arrow = await page.evaluate(() => {
+      const b = document.querySelector('.flow-arrow-btn')
+      if (!b) return false
+      b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      return true
+    })
+    await page.waitForTimeout(1800)
+    const revealed = await boxes()
+    const nonOriginWithRows = revealed.filter(b => b.rows.length > 0
+      && !b.rows.some(r => r.includes(sig)))
+    arrow && nonOriginWithRows.length > 0
+      ? ok(`引出下一级后该模块**自动展开**并列出内部级（${JSON.stringify(nonOriginWithRows[0].rows.slice(0, 3))}）`)
+      : bad(`下一级模块没有自动展开（arrow=${arrow}，boxes=${JSON.stringify(revealed).slice(0, 240)}）`)
+    fs.rmSync(tmpFlow2, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N32 执行异常：${e.message}`, '检查流向图的行筛选/自动展开')
+    try { fs.rmSync(tmpFlow2, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+
+  console.log('\n== RT-N33 信号流向：时钟/复位单独成组（2026-10-01 新增） ==')
+  // 用户要求："信号流向中，时钟复位应该也单独分一组。"
+  const tmpGrp = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-siggrp-'))
+  try {
+    fs.writeFileSync(path.join(tmpGrp, 'dut.sv'), [
+      'typedef struct packed { logic [7:0] token_id; logic [3:0] expert_cnt; } t_ffn_pl_route;',
+      'module dut (input wire i_clk, input wire i_rstn, input wire clk_div2,',
+      '            input wire [7:0] i_act_data, input t_ffn_pl_route i_rt_pl,',
+      '            output wire o_q);',
+      '  reg [7:0] r_q;',
+      '  always @(posedge i_clk or negedge i_rstn) begin',
+      '    if (!i_rstn) r_q <= 8\'h0;',
+      '    else         r_q <= i_act_data;',
+      '  end',
+      '  assign o_q = r_q[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpGrp, 2200)
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    // ⚠ 必须限定在**流向列表**里：模块详情面板也有 sig-group-* 标记（同名信号会被重复匹配）
+    const groups = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.flow-sig-list [data-testid^=sig-group-]')).map(g => ({
+        key: g.getAttribute('data-testid'),
+        label: g.textContent.trim(),
+        chips: Array.from(g.parentElement.querySelectorAll('button')).map(b => b.textContent.trim()),
+      })))
+    const clock = groups.find(g => g.key === 'sig-group-clock')
+    const reset = groups.find(g => g.key === 'sig-group-reset')
+    clock && clock.chips.join(',') === 'i_clk,clk_div2'
+      ? ok(`时钟单独成一组（${clock.label}：${clock.chips.join('、')}）`)
+      : bad(`时钟没有单独成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    reset && reset.chips.join(',') === 'i_rstn'
+      ? ok(`复位单独成一组（${reset.label}：${reset.chips.join('、')}）`)
+      : bad(`复位没有单独成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    const mainline = groups.find(g => g.key === 'sig-group-mainline')
+    mainline && mainline.chips.includes('i_act_data')
+      ? ok(`数据主线仍然单独成组（${mainline.label}）`)
+      : bad(`数据主线没有成组（${JSON.stringify(groups.map(g => g.label))}）`)
+    // R42：用户自定义类型端口（一捆信号）要单独成组，且**宽向量不算捆**
+    const bundle = groups.find(g => g.key === 'sig-group-bundle')
+    bundle && bundle.chips.includes('i_rt_pl')
+      ? ok(`"一捆信号"（自定义类型 i_rt_pl）单独成组（${bundle.label}：${bundle.chips.join('、')}）`)
+      : bad(`自定义类型端口没有进"捆"组（${JSON.stringify(groups.map(g => g.label))}）`)
+    bundle && !bundle.chips.includes('i_act_data') && mainline && mainline.chips.includes('i_act_data')
+      ? ok('宽向量（i_act_data[7:0]）不算"捆"，仍在数据主线组')
+      : bad(`宽向量被误归到"捆"（bundle=${JSON.stringify(bundle?.chips)}）`)
+    // 顺序用**组标题文本**判断（比取 testid 稳）：时钟在复位前、复位在主线前
+    const idx = (key) => groups.findIndex(g => (g.label || '').startsWith(key))
+    idx('时钟') === 0 && idx('复位') === 1 && idx('复位') < idx('数据主线')
+      ? ok(`分组顺序固定：时钟 → 复位 → （捆）→ 数据主线 → 其它（${groups.map(g => g.label).join(' | ')}）`)
+      : bad(`分组顺序不对（${JSON.stringify(groups.map(g => g.label))}）`)
+    fs.rmSync(tmpGrp, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N33 执行异常：${e.message}`, '检查信号流向的分组')
+    try { fs.rmSync(tmpGrp, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })

@@ -124,11 +124,20 @@ export function fsApiPlugin(): Plugin {
             return
           }
 
-          // 读文件
+          // 读文件（与插件宿主一致：超大工具链产物不按文本读取）
           if (u.pathname === '/api/fs/file' && req.method === 'GET') {
             const fileParam = u.searchParams.get('path') ?? ''
             const abs = resolveTarget(fileParam, publicDir)
             try {
+              const st = await stat(abs)
+              if (!st.isFile()) { json(res, 400, { ok: false, error: `不是文件：${abs}` }); return }
+              if (st.size > 32 * 1024 * 1024) {
+                json(res, 400, {
+                  ok: false,
+                  error: `文件过大（${(st.size / 1048576).toFixed(1)} MB）：RTLCockpit 只读取 ≤32 MB 的文本文件，已跳过该工具链产物`,
+                })
+                return
+              }
               const content = await readFile(abs, 'utf-8')
               json(res, 200, { ok: true, path: abs, content })
             } catch (e) {

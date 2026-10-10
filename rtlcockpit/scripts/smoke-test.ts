@@ -38,6 +38,11 @@ import {
 } from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
+import { copyText } from '../src/core/clipboard'
+import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
+import { readFilesTolerant } from '../src/core/workspace'
+import { IGNORED_DIRS, isIgnoredPath, isRtlFile } from '../src/core/fileTree'
+import { evaluateGate, GATE_RULES } from '../src/core/gate'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -2012,10 +2017,14 @@ function mainlineChecks() {
     .map(([n, want]) => `${n}: 期望 ${want} 得到 ${classifySignalRole(n)}`)
   check(`信号角色按名字判定正确（${cases.length} 个用例：data/clock/reset/config/handshake/other）`,
     wrong.length === 0, wrong.join('；'))
-  check('配置里带 data 的不会被误判成主线（如 cfg_data_width）',
-    classifySignalRole('cfg_data_width') === 'config', classifySignalRole('cfg_data_width'))
-  check('复位里带 data 的不会被误判（如 rst_data_n）',
-    classifySignalRole('rst_data_n') === 'reset', classifySignalRole('rst_data_n'))
+  // 口径变更（R43，用户明确要求）：**名字含 data 的一律进数据通路**，
+  // 所以 `cfg_data_width` 这类"配置里带 data"的名字现在也归数据通路（旧断言按新口径改写）。
+  check('口径变更：含 data 的配置名（cfg_data_width）也进数据通路 —— 按用户"名字含 data 就归数据通路"',
+    classifySignalRole('cfg_data_width') === 'data', classifySignalRole('cfg_data_width'))
+  check('**不含 data** 的配置信号仍归配置（cfg_width / cfg_mode / i_sel）',
+    classifySignalRole('cfg_width') === 'config' && classifySignalRole('cfg_mode') === 'config'
+      && classifySignalRole('i_sel') === 'config',
+    JSON.stringify([classifySignalRole('cfg_width'), classifySignalRole('cfg_mode'), classifySignalRole('i_sel')]))
 
   // ② 真实工程的那 4 级链：给同样的 4 个实例与 3 条数据边，应得到 level 0/1/2/3
   const inst = ['i_ep_msg_demux', 'i_ep_act_ingress', 'i_tc_quad', 'i_ep_up_result', 'i_ep_cfg_regs']
@@ -2128,11 +2137,10 @@ function definitionChecks() {
   })
   check('被包含文件没载入 → 无可跳目标（不误跳）', incMissing.length === 0, JSON.stringify(incMissing))
 
-  // ③ 信号名 → 声明行
-  const sig = at(6, 'w_unused')
-  check('点信号名 → 跳到它的声明行',
-    sig.length === 1 && sig[0].file === 'top.v' && sig[0].line === 4 && sig[0].label.includes('w_unused'),
-    JSON.stringify(sig))
+  // ③ 信号**不参与**跳转（R33：用户要求"就 include 和例化的 module 带就可以了"）
+  check('点信号名（使用处/声明处）→ **没有**跳转目标',
+    at(6, 'w_unused').length === 0 && at(4, 'w_unused').length === 0 && at(3, 'w_mid').length === 0,
+    JSON.stringify({ use: at(6, 'w_unused'), decl: at(4, 'w_unused') }))
 
   // ④ 无关词 / 空词 → 不跳
   check('无关词不产生跳转目标', at(3, 'wire').length === 0, JSON.stringify(at(3, 'wire')))
@@ -2148,18 +2156,16 @@ function definitionChecks() {
   check('链接线索：`include 的目标文件名可跳（列号落在文件名上）',
     links.some(l => l.startLine === 1 && l.startColumn === 11 && l.tooltip.includes('inc_defs.vh')),
     JSON.stringify(links.filter(l => l.startLine === 1)))
-  // R32：用户反馈"某些定义语句本身被加上了下划线，这个没必要" —— 声明行不画线、只画使用处
-  const declLine = (name: string, line: number) =>
-    links.some(l => l.startLine === line && l.tooltip.includes(name))
-  check('链接线索：信号的**使用处**画线（`w_mid` 声明在第 3 行、用在第 5/6 行）',
-    links.some(l => l.startLine === 5 && l.tooltip.includes('w_mid'))
-      && links.some(l => l.startLine === 6 && l.tooltip.includes('w_mid')),
-    JSON.stringify(links.filter(l => l.tooltip.includes('w_mid')).map(l => `${l.startLine}:${l.startColumn}`)))
-  check('链接线索：信号的**声明行不画线**（第 4 行 w_unused 是声明，点它等于原地不动）',
-    !declLine('w_unused', 4),
-    JSON.stringify(links.filter(l => l.startLine === 4)))
-  check('链接线索：提示写明"声明在第几行"（而不是含糊的"可跳"）',
-    links.some(l => l.tooltip.includes('声明在第')), JSON.stringify(links[0]?.tooltip))
+  // R33：用户要求只保留 include 与例化模块 —— 信号**一律不画线**
+  check('链接线索：信号完全不出现在线索里（声明处与使用处都没有）',
+    !links.some(l => l.tooltip.includes('w_mid') || l.tooltip.includes('w_unused')
+      || l.tooltip.includes('i_clk') || l.tooltip.includes('o_q')),
+    JSON.stringify(links.map(l => `${l.startLine}:${l.tooltip.slice(0, 24)}`)))
+  check('链接线索总数只等于"include 1 条 + 例化 2 条"（不再随信号数量膨胀）',
+    links.length === 3, String(links.length))
+  check('链接线索里每条都属于两类之一（被包含文件 / 例化模块）',
+    links.every(l => ['被包含', 'include', 'module', '实例'].some(k => l.tooltip.includes(k))),
+    JSON.stringify(links.map(l => l.tooltip.slice(0, 24))))
   check('链接线索不含无关行（每行的列号都落在词上，且没有 0 列）',
     links.every(l => l.startLine >= 1 && l.startColumn >= 1 && l.endColumn > l.startColumn))
   check('空文件没有链接线索（不崩）',
@@ -2277,18 +2283,19 @@ function flowViewChecks() {
 
   // 信号分组：主线在前、其它在后、顺序保持
   const leafSigs = buildSignalIndex(proj.allModules.find(m => m.moduleName === 'leaf_mux')!, leafSrc).signals
-  const { mainline, others } = splitSignalsByRole(leafSigs)
-  check('信号按角色分组：主线（data）在前、其它在后，两组之和等于全部信号',
+  // 五组（R41）：时钟 / 复位 / 捆 / 主线 / 其它
+  const { clock, reset, bundle, mainline, others } = splitSignalsByRole(leafSigs)
+  check('信号按角色分组：主线（data）在前、其它在后，五组之和等于全部信号',
     mainline.map(s => s.name).join(',') === 'i_act_data,o_x_wr_data'
-      && mainline.length + others.length === leafSigs.length,
+      && clock.length + reset.length + bundle.length + mainline.length + others.length === leafSigs.length,
     `主线 ${mainline.map(s => s.name).join(',')} | 其它 ${others.length} 条`)
   check('配置类信号不会混进主线（i_cfg_mode 在其它组里）',
     !mainline.some(s => s.name === 'i_cfg_mode') && others.some(s => s.name === 'i_cfg_mode'),
     JSON.stringify({ mainline: mainline.map(s => s.name), hasCfg: others.some(s => s.name === 'i_cfg_mode') }))
-  check('没有主线信号的模块也能安全分组（mainline 空、others 全量）',
+  check('没有主线信号的模块也能安全分组（mainline 空，时钟/配置各归其组）',
     (() => {
       const r = splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }, { name: 'i_valid' }])
-      return r.mainline.length === 0 && r.others.length === 3
+      return r.mainline.length === 0 && r.clock.length === 1 && r.others.length === 2
     })(), JSON.stringify(splitSignalsByRole([{ name: 'i_clk' }, { name: 'i_cfg_mode' }]).mainline))
   check('模块清单对空工程安全（不抛异常，返回空数组）',
     listFlowModules(buildProject({}), () => []).length === 0)
@@ -2370,6 +2377,357 @@ function functionAnalysisChecks() {
  * 6 步不够；而到顶后只是提示一句，模型**没有机会作答**。修法：默认步数 6→12、
  * 到顶后强制收尾（不下发工具 + 明确要求作答）、同一调用重复则短路。
  */
+/**
+ * 一键复制（2026-10-01，R34）。
+ *
+ * 用户要求："vibe coding 中最好在每组对话后面增加一个复制按钮，能够一键复制内容"。
+ * 两条路径（现代剪贴板 API / textarea+execCommand 兜底）都注入依赖，所以三种情况都能测。
+ */
+/**
+ * 结构闸门（rtl-gate 移植版，2026-10-01，R36）。
+ *
+ * 移植自用户的 Python 项目 `rtl-gate v0.2`（15 条启发式结构检查）。
+ * 这里跑的是它自己的**双向验收**（`run_tests.py` 的口径）：
+ *   · 合规样例 `good_all.sv` → **15 条规则全部 0 命中**（不误报）；
+ *   · 违规样例 `bad_all.sv` → **每条规则都命中**（不漏报），且错误/告警数与 Python 侧一致
+ *     （python3 gate.py --json 的基准：ok=false、errors=8、warns=10）。
+ * 样例来源：rtl-gate 仓库 examples/（自写示例，无公司信息）。
+ */
+function gateChecks() {
+  console.log('== 结构闸门（rtl-gate 15 条）：双向验收对齐（R36） ==')
+  const GOOD = `// 合规样例：15 条规则全部通过（自写示例，无任何公司信息）
+module good_all (input logic clk_a, input logic clk_b, input logic rst_n,
+                 input logic din, input logic [7:0] d8,
+                 output logic captured, output logic [7:0] q8);
+  logic data_a, data_a_meta, data_a_sync;
+
+  always @(posedge clk_a or negedge rst_n) begin
+    if (!rst_n) data_a <= 1'b0;
+    else        data_a <= din;
+  end
+
+  always @(posedge clk_b or negedge rst_n) begin
+    if (!rst_n) begin
+      data_a_meta <= 1'b0;
+      data_a_sync <= 1'b0;
+    end else begin
+      data_a_meta <= data_a;      // 两级同步第 1 级
+      data_a_sync <= data_a_meta; // 两级同步第 2 级
+    end
+  end
+
+  always @(posedge clk_b or negedge rst_n) begin
+    if (!rst_n) captured <= 1'b0;
+    else        captured <= data_a_sync;
+  end
+
+  always @(posedge clk_a or negedge rst_n) begin
+    if (!rst_n) q8 <= 8'h00;
+    else        q8 <= d8;
+  end
+endmodule
+`
+  const SDC = `# 自写示例约束：只声明 clk_a / clk_b（故意不含 clk_c，用来触发覆盖率检查）
+create_clock -name clk_a -period 10.000 [get_ports clk_a]
+create_clock -name clk_b -period 20.000 [get_ports clk_b]
+`
+  const BAD = `// 违规样例：故意制造 15 类问题各一处（自写示例，无任何公司信息）
+module bad_all_wrong_name (input logic clk_a, input logic clk_b, input logic ck1, input logic en,
+                           input logic rst_n, input logic [7:0] d8, input logic [3:0] n4,
+                           output logic captured, output logic [7:0] out8, output logic gated,
+                           output logic [3:0] q4);
+  logic data_a;
+  logic unused_sig;      // R10 死信号（声明后从未使用）
+  logic nb_sig;
+
+  always @(posedge clk_a or negedge rst_n) begin       // 异步复位
+    if (!rst_n) data_a <= 1'b0;
+    else        data_a <= d8[0];
+  end
+
+  always @(posedge clk_b) begin                        // 同步复位 → R6 风格混用
+    if (!rst_n) captured <= 1'b0;
+    else        captured <= data_a;                    // R2 CDC 无两级同步
+  end
+
+  always @(posedge ck1 or negedge rst_n) begin         // R7 时钟名不规范
+    if (!rst_n) q4 = 4'h0;                             // R11 时序块内阻塞赋值
+    else        q4 = n4;
+  end
+
+  assign out8[7:0] = d8[3:0];                                     // R8 位宽不一致
+  assign y = d8[0] + d8[1] + d8[2] + d8[3] + d8[4] + d8[5];       // R1 长表达式
+  assign gated = clk_a & en;                                      // R14 门控时钟
+  assign g = h;                                                   // R3 组合环
+  assign h = g;
+  assign captured = d8[0];                                        // R9 多驱动
+
+  always @(*) begin                                    // R4 有 if 无 else ＋ R12 非阻塞赋值
+    if (d8[0]) nb_sig <= 1'b1;
+  end
+
+  always @(*) begin                                    // R13 if/else-if 链 6 级
+    if (n4 == 4'h0) q4 = 4'h1;
+    else if (n4 == 4'h1) q4 = 4'h2;
+    else if (n4 == 4'h2) q4 = 4'h3;
+    else if (n4 == 4'h3) q4 = 4'h4;
+    else if (n4 == 4'h4) q4 = 4'h5;
+    else if (n4 == 4'h5) q4 = 4'h6;
+  end
+endmodule
+`
+  const good = evaluateGate({ files: { 'good_all.sv': GOOD }, sdc: SDC })
+  check('规则表就是 15 条（R1…R15，id/severity 与 Python 侧一致）',
+    GATE_RULES.length === 15 && GATE_RULES[0].id === 'R1' && GATE_RULES[14].id === 'R15'
+      && GATE_RULES.filter(r => r.severity === 'error').length === 6,
+    JSON.stringify(GATE_RULES.map(r => `${r.id}:${r.severity}`)))
+  check('合规样例：结论 PASS，且 15 条规则全部 0 命中（不误报）',
+    good.ok && good.errors === 0 && good.warns === 0
+      && good.results.every(r => r.hits.length === 0 && !r.skipped),
+    JSON.stringify({ ok: good.ok, errors: good.errors, warns: good.warns,
+      hits: good.results.map(r => `${r.id}:${r.hits.length}`) }))
+
+  const bad = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC })
+  const hitMap = Object.fromEntries(bad.results.map(r => [r.id, r.hits.length]))
+  check('违规样例：结论 FAIL，错误/告警数与 Python 基准一致（errors=8 / warns=10）',
+    !bad.ok && bad.errors === 8 && bad.warns === 10,
+    JSON.stringify({ ok: bad.ok, errors: bad.errors, warns: bad.warns }))
+  check('违规样例：**15 条规则每条都命中**（不漏报），命中数与 Python 基准逐条一致',
+    bad.results.every(r => r.hits.length > 0)
+      && JSON.stringify(hitMap) === JSON.stringify({
+        R1: 1, R2: 1, R3: 2, R4: 1, R5: 1, R6: 1, R7: 1, R8: 1,
+        R9: 2, R10: 1, R11: 2, R12: 1, R13: 1, R14: 1, R15: 1,
+      }),
+    JSON.stringify(hitMap))
+  check('命中项带 file/line/msg（界面要能"点着跳到源码"）',
+    bad.results[0].hits[0].line > 0 && bad.results[0].hits[0].file === 'bad_all.sv'
+      && bad.results[0].hits[0].msg.length > 0,
+    JSON.stringify(bad.results[0].hits[0]))
+  check('组合环报的是"文件级"命中（line=0，界面上不可跳）',
+    bad.results.find(r => r.id === 'R3')!.hits.every(h => h.line === 0),
+    JSON.stringify(bad.results.find(r => r.id === 'R3')!.hits))
+
+  // SDC 缺失 → R5 如实标"跳过"且不计入错误数（沿用 Python 口径）
+  const noSdc = evaluateGate({ files: { 'bad_all.sv': BAD } })
+  const r5 = noSdc.results.find(r => r.id === 'R5')!
+  check('不给 SDC 时 R5 标 skipped 且不计入错误/告警（不会凭空报"时钟未约束"）',
+    r5.skipped && r5.hits[0].msg.includes('跳过')
+      && noSdc.errors === bad.errors - 1 && noSdc.warns === bad.warns,
+    JSON.stringify({ skipped: r5.skipped, msg: r5.hits[0]?.msg, errors: noSdc.errors, warns: noSdc.warns }))
+
+  // R38：规则开关与阈值覆盖（增强模块设置里可改）
+  const off2 = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, ruleOverrides: { R2: { enabled: false } } })
+  check('覆盖：关掉 R2 后它不再跑、错误数相应减少（其余规则不变）',
+    !off2.results.some(r => r.id === 'R2')
+      && off2.errors === bad.errors - 1 && off2.warns === bad.warns,
+    JSON.stringify({ ids: off2.results.length, errors: off2.errors, warns: off2.warns }))
+  const loose1 = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, ruleOverrides: { R1: { params: { max_ops: 10 } } } })
+  const r1Loose = loose1.results.find(r => r.id === 'R1')!
+  check('覆盖：把 R1 的 max_ops 从 4 调到 10 → 长表达式不再报（阈值真的生效）',
+    r1Loose.hits.length === 0 && loose1.warns === bad.warns - 1,
+    JSON.stringify({ r1: r1Loose.hits.length, warns: loose1.warns }))
+  const tight1 = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, ruleOverrides: { R1: { params: { max_ops: 2 } } } })
+  check('覆盖：把阈值调**紧**（max_ops=2）→ 同一份代码报得更多（不是只能放宽）',
+    (tight1.results.find(r => r.id === 'R1')!.hits.length) >= 1,
+    JSON.stringify({ r1: tight1.results.find(r => r.id === 'R1')!.hits.length }))
+  check('覆盖不影响其它规则（只改 R1 时其余命中数不变）',
+    ['R2', 'R9', 'R14'].every(id =>
+      tight1.results.find(r => r.id === id)!.hits.length === bad.results.find(r => r.id === id)!.hits.length))
+  // SDC 通过 files 键传入时，R5 命中里的 file 就是那个键名（R38：闸门选用的 SDC）
+  const withKey = evaluateGate({
+    files: { 'bad_all.sv': BAD, 'ace/ioring_design/x.sdc': SDC }, sdc: SDC,
+  })
+  const r5Key = withKey.results.find(r => r.id === 'R5')!
+  check('SDC 以 files 键传入时 R5 的 file 就是该路径（界面选 SDC 后 R5 才能指到具体文件）',
+    r5Key.hits.length === 1 && r5Key.hits[0].file === 'ace/ioring_design/x.sdc' && !r5Key.skipped,
+    JSON.stringify(r5Key.hits))
+
+  // --only 与 --strict 语义（与 CLI 一致）
+  const only = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, only: ['R2'] })
+  check('only=[R2] 时只跑这一条规则', only.results.length === 1 && only.results[0].id === 'R2',
+    JSON.stringify(only.results.map(r => r.id)))
+  // 只触发 R15（模块名与文件名不一致 = warn）：默认算 PASS，严格模式下算 FAIL
+  const warnOnly = { 'mismatch_name.sv': 'module another_name (input wire clk_a);\nendmodule\n' }
+  const loose = evaluateGate({ files: warnOnly, sdc: SDC })
+  const tight = evaluateGate({ files: warnOnly, sdc: SDC, strict: true })
+  check('严格模式语义：只有告警时"默认 PASS / strict FAIL"（与 CLI 的 --strict 一致）',
+    loose.ok && loose.errors === 0 && loose.warns >= 1 && !tight.ok,
+    JSON.stringify({ loose: { ok: loose.ok, e: loose.errors, w: loose.warns },
+      tight: { ok: tight.ok, e: tight.errors, w: tight.warns } }))
+}
+
+/**
+ * 信号流向的分组（2026-10-01，R41）。
+ * 用户要求：① 时钟/复位单独成组；② 像 `input t_ffn_pl_route i_rt_pl` 这种**一捆信号**也单独成组。
+ */
+/**
+ * 大工程加载修复（2026-10-01，R45）—— 合入另一分支的补丁后补的守卫。
+ * 背景：4.6 GB / 762 文件的真实工程下，`Promise.all` 批量读取遇到 3 个超大文件失败 →
+ * 整组 reject → `files` 永远建不起来 → 框图不显示。修复要点：容错读取 + 只读 RTL + 忽略 syntmp。
+ */
+async function largeProjectLoadChecks() {
+  console.log('== 大工程加载：容错读取 / 忽略综合临时目录 / 扩展名判据（R45） ==')
+  const ws = {
+    root: '/x', writable: false,
+    listFiles: async () => [],
+    readFile: async (p: string) => {
+      if (p === 'boom.sv') throw new Error('Invalid string length')
+      return `// ${p}`
+    },
+  }
+  const tol = await readFilesTolerant(ws as never, ['a.sv', 'boom.sv', 'b.sv'], 2)
+  check('容错读取：单文件失败只跳过并记录，其余照常读入（不再整组失败）',
+    Object.keys(tol.map).sort().join(',') === 'a.sv,b.sv'
+      && tol.failed.length === 1 && tol.failed[0] === 'boom.sv',
+    JSON.stringify({ map: Object.keys(tol.map), failed: tol.failed }))
+  const allBad = await readFilesTolerant(
+    { ...ws, readFile: async () => { throw new Error('x') } } as never, ['a.sv'], 2)
+  check('容错读取：全军覆没时如实返回空表 + 失败清单（调用方可报错，而不是静默空白）',
+    Object.keys(allBad.map).length === 0 && allBad.failed.length === 1,
+    JSON.stringify({ n: Object.keys(allBad.map).length, f: allBad.failed.length }))
+  check('忽略目录含 ACE 综合临时目录 syntmp（36 个生成 wrapper 的污染源）',
+    IGNORED_DIRS.includes('syntmp') && isIgnoredPath('a/impl_1/syn/rev_acx/syntmp/x.vhd'),
+    JSON.stringify(IGNORED_DIRS.slice(0, 8)))
+  check('RTL 扩展名判据覆盖 verilog/systemverilog/vhdl',
+    ['.v', '.sv', '.svh', '.vh', '.vhd', '.vhdl'].every(e => isRtlFile(`x${e}`))
+      && !isRtlFile('x.sdc') && !isRtlFile('x.txt'))
+}
+
+function signalGroupChecks() {
+  console.log('== 信号流向分组：时钟 / 复位 / 捆（自定义类型）/ 主线 / 其它（R41） ==')
+  const sigs = [
+    { name: 'i_clk', typeText: 'wire' },
+    { name: 'clk_div2', typeText: 'wire' },
+    { name: 'i_rstn', typeText: 'wire' },
+    { name: 'rst_sync_n', typeText: 'wire' },
+    { name: 'i_rt_pl', typeText: 't_ffn_pl_route' },      // 一捆（自定义类型）
+    { name: 'i_act_data', typeText: '[255:0]' },           // 位宽向量 → 数据主线，不是捆
+    { name: 'o_rt_ready', typeText: 'wire' },              // 其它
+    { name: 'state', typeText: 'state_t' },                // 自定义类型 → 捆
+    { name: 'i_rt_data', typeText: 't_rt_data_pl' },       // 捆 + 数据主线（类型名带 data）
+    { name: 'i_payload_pl', typeText: 't_ffn_pl_route' },  // 捆 + 数据主线（名字带 payload）
+  ]
+  const g = splitSignalsByRole(sigs)
+  check('时钟单独成组（i_clk / clk_div2）',
+    g.clock.map(s => s.name).join(',') === 'i_clk,clk_div2', JSON.stringify(g.clock.map(s => s.name)))
+  check('复位单独成组（i_rstn / rst_sync_n）',
+    g.reset.map(s => s.name).join(',') === 'i_rstn,rst_sync_n', JSON.stringify(g.reset.map(s => s.name)))
+  // R44 起"捆"组可能同时进数据主线，这里只要求这些自定义类型信号**都在**捆组里
+  check('"一捆信号"（声明类型是**用户自定义类型**，如 t_ffn_pl_route / state_t）单独成组',
+    ['i_rt_pl', 'state'].every(n => g.bundle.some(s => s.name === n)),
+    JSON.stringify(g.bundle.map(s => s.name)))
+  check('位宽向量不算"捆"：i_act_data[255:0] 仍在数据主线里',
+    g.mainline.some(s => s.name === 'i_act_data') && !g.bundle.some(s => s.name === 'i_act_data'),
+    JSON.stringify({ mainline: g.mainline.map(s => s.name), bundle: g.bundle.map(s => s.name) }))
+  check('每个信号至少进一组（不丢信号）',
+    sigs.every(s => [g.clock, g.reset, g.bundle, g.mainline, g.others]
+      .some(list => list.some(x => x.name === s.name)))
+      && g.others.some(s => s.name === 'o_rt_ready'),
+    JSON.stringify({ c: g.clock.length, r: g.reset.length, b: g.bundle.length, m: g.mainline.length, o: g.others.length }))
+  // R44：捆信号若带数据主线因素 → **同时**进数据主线（唯一允许的重叠）
+  check('捆信号带数据主线因素时**同时**进数据主线（名字带 payload / 类型名带 data）',
+    g.bundle.some(s => s.name === 'i_payload_pl') && g.mainline.some(s => s.name === 'i_payload_pl')
+      && g.bundle.some(s => s.name === 'i_rt_data') && g.mainline.some(s => s.name === 'i_rt_data'),
+    JSON.stringify({ bundle: g.bundle.map(s => s.name), mainline: g.mainline.map(s => s.name) }))
+  check('不带数据主线因素的捆信号**不**进数据主线（i_rt_pl / state）',
+    !g.mainline.some(s => s.name === 'i_rt_pl') && !g.mainline.some(s => s.name === 'state'),
+    JSON.stringify(g.mainline.map(s => s.name)))
+  check('重叠只发生在「捆 ∩ 数据主线」之间（时钟/复位/其它不与主线重叠）',
+    g.clock.every(s => !g.mainline.some(x => x.name === s.name))
+      && g.reset.every(s => !g.mainline.some(x => x.name === s.name))
+      && g.others.every(s => !g.mainline.some(x => x.name === s.name)))
+  // ⚠ 只用 typeText 判断：拿整条声明兜底会把每个普通 wire 都当"自定义类型"（本轮实测踩到）
+  const noType = splitSignalsByRole([{ name: 'i_plain', decl: 'input wire i_plain' }])
+  check('没有类型信息时不误判为"捆"（拿 decl 兜底会把信号名自己当类型名）',
+    noType.bundle.length === 0 && noType.others.length === 1, JSON.stringify({ b: noType.bundle.length }))
+  // R42：端口解析要认"用户自定义类型端口"（`input t_ffn_pl_route i_rt_pl`）
+  {
+    const src = [
+      'module m (input wire i_clk, input wire [6:0] i_ep_base,',
+      '          input t_ffn_pl_route i_rt_pl, input wire i_en,',
+      '          output wire [3:0] o_q);',
+      'endmodule',
+      '',
+    ].join('\n')
+    const pr = buildProject({ 'm.sv': src })
+    const mod = pr.allModules.find(x => x.moduleName === 'm')!
+    const by = (n: string) => mod.ports.find(p => p.name === n)
+    check('端口解析：用户自定义类型端口不再被丢掉（i_rt_pl 存在，type=t_ffn_pl_route）',
+      !!by('i_rt_pl') && by('i_rt_pl')!.type === 't_ffn_pl_route' && !by('i_rt_pl')!.width,
+      JSON.stringify(by('i_rt_pl')))
+    check('端口解析：加了"类型档"之后普通端口不受影响（i_ep_base 位宽仍是 [6:0]）',
+      by('i_ep_base')?.width === '[6:0]' && !by('i_ep_base')?.type
+        && by('i_en')?.width === undefined && by('i_clk')?.width === undefined
+        && by('o_q')?.width === '[3:0]',
+      JSON.stringify({ base: by('i_ep_base'), en: by('i_en'), q: by('o_q') }))
+    const idx2 = buildSignalIndex(mod, src).signals
+    check('信号索引：自定义类型端口的 typeText 用它自己的类型（→ 进"捆"组）',
+      idx2.find(x => x.name === 'i_rt_pl')?.typeText === 't_ffn_pl_route'
+        && isBundleSignal(idx2.find(x => x.name === 'i_rt_pl')?.typeText),
+      JSON.stringify(idx2.find(x => x.name === 'i_rt_pl')))
+    check('信号索引：位宽端口仍用位宽当 typeText，且不算"捆"',
+      idx2.find(x => x.name === 'i_ep_base')?.typeText === '[6:0]'
+        && !isBundleSignal(idx2.find(x => x.name === 'i_ep_base')?.typeText),
+      JSON.stringify(idx2.find(x => x.name === 'i_ep_base')))
+  }
+
+  // R43：名字含 data 的**一律**进数据通路（输入输出都算），不被配置/握手分支截走
+  {
+    const cases = ['i_act_data', 'o_x_wr_data', 'data_en', 'o_data_valid', 'i_data_n',
+      'wr_data_sel', 'data_mode', 'rdata_buf', 'wdata_q']
+    const bad = cases.filter(n => classifySignalRole(n) !== 'data')
+    check('名字含 data 的信号一律归入数据通路（含 _en/_n/valid/sel/mode 等后缀）',
+      bad.length === 0, `未归入：${bad.join(',')}`)
+    check('时钟/复位仍优先：含 data 的时钟复位不会掉进数据通路',
+      classifySignalRole('data_clk') === 'clock' && classifySignalRole('data_rst_n') === 'reset',
+      JSON.stringify({ clk: classifySignalRole('data_clk'), rst: classifySignalRole('data_rst_n') }))
+    check('没有 data 的握手/配置信号不受影响（i_valid 仍是握手、i_cfg_mode 仍是配置）',
+      classifySignalRole('i_valid') === 'handshake' && classifySignalRole('i_cfg_mode') === 'config',
+      JSON.stringify({ v: classifySignalRole('i_valid'), c: classifySignalRole('i_cfg_mode') }))
+  }
+
+  check('isBundleSignal 判据：[255:0] / wire / reg 都不算，typedef 名才算',
+    !isBundleSignal('[255:0]') && !isBundleSignal('wire') && !isBundleSignal('reg [7:0]')
+      && isBundleSignal('t_ffn_pl_route') && isBundleSignal('state_t'))
+}
+
+async function clipboardChecks() {
+  console.log('== 一键复制：两条路径 + 失败要如实（R34） ==')
+  const calls: string[] = []
+  const ok = await copyText('hello', {
+    writeText: async (t: string) => { calls.push(`clip:${t}`) },
+    execCopy: (t: string) => { calls.push(`exec:${t}`); return true },
+  })
+  check('现代剪贴板可用时走 clipboard 路径', ok.ok && ok.via === 'clipboard' && calls.length === 1,
+    JSON.stringify({ ok, calls }))
+
+  const fb = await copyText('hi', {
+    writeText: async () => { throw new Error('权限被拒') },
+    execCopy: (t: string) => { calls.push(`exec:${t}`); return true },
+  })
+  check('剪贴板 API 抛错（权限/非安全上下文）→ 自动回退到 execCommand',
+    fb.ok && fb.via === 'exec' && calls.includes('exec:hi'), JSON.stringify(fb))
+
+  const noApi = await copyText('x', { execCopy: () => true })
+  check('没有 clipboard API（老浏览器/非安全上下文）→ 直接走兜底', noApi.ok && noApi.via === 'exec')
+
+  const allFail = await copyText('y', {
+    writeText: async () => { throw new Error('denied') },
+    execCopy: () => false,
+  })
+  check('两条路径都失败 → 如实返回失败（不假装成功）', !allFail.ok && allFail.via === 'none',
+    JSON.stringify(allFail))
+
+  const empty = await copyText('', { writeText: async () => { calls.push('should-not-run') } })
+  check('空内容直接判失败（不会把"复制了个空"当成功）', !empty.ok)
+
+  const throws = await copyText('z', {
+    writeText: async () => { throw new Error('a') },
+    execCopy: () => { throw new Error('b') },
+  })
+  check('兜底本身抛异常也不外泄（调用方只看 ok）', !throws.ok)
+}
+
 function agentCapChecks() {
   console.log('== 工具循环保护：重复调用短路 / 步数上限迁移（R29） ==')
   // ① 重复调用指纹：同名同参 → 同一个键（键序不同也算同一次）
@@ -2935,6 +3293,10 @@ async function main() {
   flowViewChecks()
   mainlineChecks()
   functionAnalysisChecks()
+  gateChecks()
+  await largeProjectLoadChecks()
+  signalGroupChecks()
+  await clipboardChecks()
   agentCapChecks()
   agentToolChecks()
   attachScopeChecks()

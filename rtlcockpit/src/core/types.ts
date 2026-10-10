@@ -15,6 +15,9 @@ export interface PortDecl {
   dir: 'input' | 'output' | 'inout' | 'unknown'
   /** 位宽表达式原文，如 "[7:0]"；无则 undefined */
   width?: string
+  /** 端口声明里的**用户自定义类型**（typedef/结构体/包限定名），如 `t_ffn_pl_route`；
+   *  内建类型与纯位宽为 undefined（2026-10-01，R42） */
+  type?: string
 }
 
 /**

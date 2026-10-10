@@ -136,23 +136,43 @@ function parseAnsiPorts(inner: string): PortDecl[] {
   let lastWidth: string | undefined
   // 维度文本：连续的方括号组（可 0 个，可以是 [A][B]）
   const DIMS = '((?:\\[[^\\]]*\\]\\s*)*)'
+  /**
+   * 2026-10-01 修（R42）：端口可以声明成**用户自定义类型**（typedef / 结构体 / 包限定名），
+   * 例如 `input t_ffn_pl_route i_rt_pl`。旧正则没有"类型"这一档 → **整条匹配失败被静默丢掉**
+   * （和上面二维端口那次是同一处 `continue`）→ `i_rt_pl` 在端口表、信号清单、信号流向里都不存在。
+   * 现在按 IEEE 1800 的次序补一档：`dir? net_type? signed? user_type? packed* name unpacked*`，
+   * 并把类型名单独记下来（`PortDecl.type`），供"捆信号"分组用。
+   */
   const re = new RegExp(
-    `^(?:(input|output|inout)\\b)?\\s*(?:(?:wire|reg|logic|tri|var)\\s+)?`
-    + `(?:(?:signed|unsigned)\\s+)?${DIMS}\\s*([A-Za-z_]\\w*)?\\s*${DIMS}\\s*(?:=\\s*.*)?$`,
+    `^(?:(?<dir>input|output|inout)\\b)?\\s*(?:(?:wire|reg|logic|tri|var)\\s+)?`
+    + `(?:(?:signed|unsigned)\\s+)?`
+    + `(?:(?<utype>[A-Za-z_]\\w*(?:\\s*::\\s*[A-Za-z_]\\w*)?)\\s+)?`
+    + `(?<pdims>(?:\\[[^\\]]*\\]\\s*)*)\\s*(?<name>[A-Za-z_]\\w*)?`
+    + `\\s*(?<udims>(?:\\[[^\\]]*\\]\\s*)*)\\s*(?:=\\s*.*)?$`,
   )
   for (const part of splitTopLevel(inner)) {
     const t = part.text.trim()
     if (!t) continue
     const m = t.match(re)
-    if (!m) continue
-    if (m[1]) { lastDir = m[1] as PortDecl['dir']; lastWidth = undefined }
-    const packed = m[2]?.trim()
-    const unpacked = m[4]?.trim()
+    if (!m || !m.groups) continue
+    const g = m.groups
+    if (g.dir) { lastDir = g.dir as PortDecl['dir']; lastWidth = undefined }
+    // ⚠ 一律用**命名组**取字段：加了命名组之后位置索引会整体后移，
+    //    继续用 m[2]/m[4] 会把"类型/名字"当成位宽（R42 实测踩到）
+    const packed = g.pdims?.trim()
+    const unpacked = g.udims?.trim()
     if (packed) lastWidth = packed
-    if (!m[3]) continue
+    if (!g.name) continue
     // packed（类型自带的维度）+ unpacked（名字后面的维度）都记下来，二维才显示得全
     const width = [lastWidth, unpacked].filter(Boolean).join('')
-    ports.push({ name: m[3], dir: lastDir, width: width || undefined })
+    // ⚠ 类型档会把 `wire`/`logic` 这类 net 关键字当成"类型"吗？先看它是否已被前一档吃掉：
+    //    正则里 net_type 档在前，故 `wire [7:0] a` 走 net_type；只有真·自定义类型才会落到这里。
+    const utype = g.utype?.trim()
+    const isNetWord = !!utype && /^(wire|reg|logic|tri|var|signed|unsigned)$/.test(utype)
+    ports.push({
+      name: g.name, dir: lastDir, width: width || undefined,
+      type: utype && !isNetWord ? utype : undefined,
+    })
   }
   return ports
 }

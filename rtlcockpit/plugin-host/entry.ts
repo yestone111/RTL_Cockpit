@@ -38,6 +38,11 @@ const SAMPLE_DIR = join(PKG_ROOT, 'sample-rtl')
 const LOCAL_ICARUS_BIN = join(process.env.HOME ?? '', '.local', 'iverilog', 'usr', 'bin')
 const DSH_VIBE_PROFILE = process.env.DSH_VIBE_PROFILE ?? 'rtl'
 
+// 文本文件读取上限：真实工程目录常夹带数百 MB 的工具链产物（.db/.hex/.log 等）。
+// 无上限地 readFile(path,'utf-8') 会在主进程拼超长字符串（直接抛 "Invalid string
+// length"）并瞬间吃掉大量内存。RTL/文本文件远小于此值；超限给出明确错误。
+const MAX_TEXT_FILE_BYTES = 32 * 1024 * 1024
+
 // ---------- 通用工具 ----------
 
 
@@ -753,8 +758,17 @@ async function handleFs(req: any, res: any, pathname: string, url: URL): Promise
     const fileParam = url.searchParams.get('path') ?? ''
     const abs = resolveTarget(fileParam)
     try {
+      const st = await stat(abs)
+      if (!st.isFile()) { sendJson(res, 400, { ok: false, error: `不是文件：${abs}` }); return }
+      if (st.size > MAX_TEXT_FILE_BYTES) {
+        sendJson(res, 400, {
+          ok: false,
+          error: `文件过大（${(st.size / 1048576).toFixed(1)} MB）：RTLCockpit 只读取 ≤32 MB 的文本文件，已跳过该工具链产物`,
+        })
+        return
+      }
       const content = await readFile(abs, 'utf-8')
-      sendJson(res, 200, { ok: true, path: abs, content })
+      sendJson(res, 200, { ok:true, path: abs, content })
     } catch (e) {
       sendJson(res, 400, { ok: false, error: errMsg(e) })
     }

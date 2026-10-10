@@ -2,10 +2,13 @@
 //
 // 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
 //
-// 支持三类（都由本文件的纯函数解析，UI 只负责取词与跳转）：
-//   ① **例化的模块名**：`child u_child (...)` 里的 `child` → 跳到 `child.v` 里 `module child` 那一行；
-//   ② **`include 的文件名**：`` `include "ffn_params.svh" `` → 跳到已载入的那个文件；
-//   ③ **信号名**：跳到该信号在本模块内的声明行（`SignalDef.line`）。
+// 只支持**两类**（都由本文件的纯函数解析，UI 只负责取词与跳转）：
+//   ① **例化的模块名**：`child u_child (...)` 里的 `child`（或其实例名）→ 跳到 `child.v` 里
+//      `module child` 那一行；
+//   ② **`include 的文件名**：`` `include "ffn_params.svh" `` → 跳到已载入的那个文件。
+//
+// ⚠ 信号**不参与**（2026-10-01，R33）：用户明确要求"就 include 和例化的 module 带就可以了"。
+// 之前把信号也纳入，结果 `ep_rt_dispatch.sv` 里满屏端口/变量都带下划线且可跳 —— 噪声太大。
 //
 // 之所以自己做而不注册 Monaco 的 DefinitionProvider：Monaco 的"打开目标"走它的 model service，
 // 而本仓的 model 是**按需创建**的（没打开的文件的 model 还不存在）—— 会跳到一个空编辑器。
@@ -13,7 +16,6 @@
 
 import type { Project } from './project'
 import type { ModuleInfo } from './types'
-import { buildSignalIndex } from './signalIndex'
 
 export interface DefinitionTarget {
   /** 工程内文件路径 */
@@ -37,8 +39,6 @@ export interface DefinitionQuery {
 
 const INCLUDE_LINE_RE = /^\s*`include\s+"([^"]+)"|^\s*`include\s+<([^>]+)>/
 
-/** 一个文件里最多画多少条链接线索（超出则只留结构性线索，避免满屏下划线） */
-export const MAX_LINKS = 200
 
 /** 目标文件名 → 已载入文件里的匹配（先精确/后缀匹配，再退化到同名不同目录） */
 function findIncludedFile(target: string, files: Record<string, string>): string[] {
@@ -112,16 +112,12 @@ export function resolveDefinitionAt(q: DefinitionQuery): DefinitionTarget[] {
     }
   }
 
-  // ③ 信号名 → 声明行
-  if (mod && src) {
-    const sig = buildSignalIndex(mod, src).signals.find(s => s.name === token)
-    if (sig) out.push({ file, line: sig.line, label: `信号 ${token}` })
-  }
+  // 信号**不参与跳转**（R33：用户要求只保留 include 与例化模块）
   return out
 }
 
 /** 一行提示（编辑器里告诉用户怎么用） */
-export const DEFINITION_HINT = 'F12 或 Ctrl/Cmd+点击：跳到例化模块 / `include 文件 / 信号声明'
+export const DEFINITION_HINT = 'F12 或 Ctrl/Cmd+点击：跳到例化的 module / `include 的文件'
 
 /* ------------------------------------------------------------------ */
 /* 视觉线索：本文件里"哪些位置可以跳"                                     */
@@ -153,10 +149,10 @@ function colOf(lineText: string, word: string, from = 0): number {
  * 列出**本文件里所有可以跳的位置**（给 Monaco 的 LinkProvider 用，只做视觉线索：
  * 悬停时显示下划线 + "Ctrl+点击/F12 跳到 X" 的提示；实际跳转由 F12 / Ctrl+点击执行）。
  *
- * 含三类（与 `resolveDefinitionAt` 一致）：
+ * **只含两类**（与 `resolveDefinitionAt` 一致，R33）：
  *   · 例化语句里的**模块名**与**实例名**；
- *   · `` `include `` 的目标文件名；
- *   · 信号的**声明处**（不在每个使用处都画下划线，避免整篇都是线）。
+ *   · `` `include `` 的目标文件名。
+ * 信号一律不画线、不跳转 —— 否则大模块里满屏端口/变量都带下划线，噪声太大。
  */
 export function listDefinitionLinks(q: {
   project: Project | null
@@ -217,38 +213,6 @@ export function listDefinitionLinks(q: {
     }
   }
 
-  /**
-   * ③ 信号的**使用处**（2026-10-01，R32：**声明处不画线**）。
-   *
-   * 用户反馈："某些定义语句本身被加上了下划线。这个没必要" —— 声明行本身就是跳转目标，
-   * 在那儿画线等于"点了原地不动"，纯噪声。所以只给使用处画线，工具提示写明声明在第几行。
-   *
-   * 两个护栏：同名出现在别的词里不算（整词匹配）；链接总数有上限 —— 超大文件里
-   * 满屏下划线比没有线索更糟，超过上限就**只保留结构性线索**（例化 / include）。
-   */
-  const sigLinks: DefinitionLink[] = []
-  const seen = new Set<string>()
-  for (const mod of mods) {
-    for (const s of buildSignalIndex(mod, src).signals) {
-      const re = new RegExp(`\\b${s.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g')
-      for (let i = 0; i < lines.length; i++) {
-        if (i + 1 === s.line) continue                       // 声明行不画线
-        re.lastIndex = 0
-        let m: RegExpExecArray | null
-        while ((m = re.exec(lines[i]))) {
-          const key = `${i + 1}:${m.index + 1}`
-          if (seen.has(key)) continue
-          seen.add(key)
-          sigLinks.push({
-            startLine: i + 1, startColumn: m.index + 1, endLine: i + 1, endColumn: m.index + 1 + s.name.length,
-            tooltip: `Ctrl+点击 / F12：${s.name} 的声明在第 ${s.line} 行`,
-            file: q.file, line: s.line,
-          })
-        }
-      }
-    }
-  }
-  // 上限：结构性线索（例化/include）永远保留，信号使用处超量则整体不画
-  if (out.length + sigLinks.length <= MAX_LINKS) out.push(...sigLinks)
+  // 信号**不画下划线**（R33：只要 include 与例化模块的线索）
   return out
 }

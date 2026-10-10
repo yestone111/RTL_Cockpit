@@ -21,6 +21,7 @@ import {
 import {
   AGENT_TOOL_SCHEMAS, duplicateCallNotice, runAgentTool, toolCallKey, type AgentToolResult,
 } from '../../core/agentTools'
+import { copyText, type ClipboardDeps } from '../../core/clipboard'
 import type { Project } from '../../core/project'
 import type { VibeToolCall } from '../../core/vibeRequest'
 
@@ -65,6 +66,11 @@ interface Props {
   onProposeChange: (code: string, mode: 'replace' | 'append') => void
   onToggleSpeclens: () => void
   onToggleTokenStats: () => void
+  /** 结构闸门（rtl-gate）开关与最近一次结果 */
+  onToggleGate: () => void
+  /** 打开全工程体检浮层（R39） */
+  onOpenGatePanel?: () => void
+  gateSummary?: { errors: number; warns: number } | null
   onOpenConfig: () => void
 }
 
@@ -486,9 +492,43 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
     }
   }
 
-  const copyCode = (code: string) => {
-    void navigator.clipboard?.writeText(code)
+  /** 复制反馈：`{ 目标, 是否成功 }`，1.6 秒后自动消失 */
+  const [copied, setCopied] = useState<{ key: string; ok: boolean } | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  /** 真实剪贴板依赖（回退路径用临时 textarea + execCommand，覆盖非安全上下文） */
+  const clipboardDeps = (): ClipboardDeps => ({
+    writeText: navigator.clipboard
+      ? (t: string) => navigator.clipboard.writeText(t)
+      : undefined,
+    execCopy: (t: string) => {
+      try {
+        const ta = document.createElement('textarea')
+        ta.value = t
+        ta.setAttribute('readonly', '')
+        ta.style.position = 'fixed'
+        ta.style.opacity = '0'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+        return ok
+      } catch {
+        return false
+      }
+    },
+  })
+
+  /** 一键复制（消息正文 / 代码块都用它）：成功与失败都要**看得见** */
+  const copyToClipboard = async (key: string, text: string) => {
+    const res = await copyText(text, clipboardDeps())
+    setCopied({ key, ok: res.ok })
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => setCopied(null), 1600)
   }
+  const copyLabel = (key: string) => (copied && copied.key === key
+    ? (copied.ok ? '✓ 已复制' : '复制失败')
+    : '复制')
 
   return (
     <div className="vibe-chat">
@@ -498,6 +538,9 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
           cfg={p.fullCfg}
           onToggleSpeclens={p.onToggleSpeclens}
           onToggleTokenStats={p.onToggleTokenStats}
+          onToggleGate={p.onToggleGate}
+          onOpenGatePanel={p.onOpenGatePanel}
+          gateSummary={p.gateSummary}
           onOpenConfig={p.onOpenConfig}
         />
       )}
@@ -607,7 +650,12 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
                         <div className="vibe-code-header">
                           <span>{seg.block.language}</span>
                           <span className="spacer" />
-                          <button className="code-mini" onClick={() => copyCode(seg.block.code)}>复制</button>
+                          <button className="code-mini"
+                                  data-testid={`copy-code-${i}`}
+                                  title="复制这段代码"
+                                  onClick={() => void copyToClipboard(`code:${m.id}:${i}`, seg.block.code)}>
+                            {copyLabel(`code:${m.id}:${i}`)}
+                          </button>
                           <button className="code-mini"
                                   title="提交为修改建议：代码区立即显示红绿 diff，可同意/不同意"
                                   onClick={() => p.onProposeChange(seg.block.code, 'replace')}>
@@ -622,6 +670,15 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
                         <pre>{seg.block.code}</pre>
                       </div>
                     ))}
+                  {/* 复制按钮放在**正文下方**（2026-10-01，R35：用户要求"放在一段话的下方比较好"） */}
+                  <div className="vibe-copy-row">
+                    <button className={`vibe-copy${copied && copied.key === `msg:${m.id}` ? (copied.ok ? ' ok' : ' err') : ''}`}
+                            data-testid={`copy-msg-${m.role}`}
+                            title={m.role === 'user' ? '复制我这句话' : '复制这条回复（含代码块原文）'}
+                            onClick={() => void copyToClipboard(`msg:${m.id}`, m.content)}>
+                      {copyLabel(`msg:${m.id}`)}
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}

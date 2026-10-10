@@ -34,12 +34,22 @@ export function classifySignalRole(name: string): SignalRole {
   const isReset = /(^|_)rst|(^|_)reset|resetn/.test(s)
   if (isReset) return 'reset'
   if (isClock) return 'clock'
+  /**
+   * 数据通路**优先**（2026-10-01，R43）：用户口径 —— "信号名称中含有 data 的，不管输入还是输出，
+   * 都分到数据通路这一组"。
+   *
+   * 旧实现里这条判据排在"配置/控制"与"握手"之后，于是 `data_en`（被 `_en$` 截走）、
+   * `data_n`（被 `_n$` 截走）、`o_data_valid`（被 `valid` 截走）这些**名字里明明有 data** 的信号
+   * 都掉进了别的组，看起来像"含 data 的信号丢了"。
+   * 现在只要名字含 `data` 就归数据通路（时钟/复位仍优先，避免 `*_rstn` 被误归）。
+   */
+  if (/data/.test(s)) return 'data'
   // 配置/控制参数
   if (/(^|_)cfg|config|(^|_)mode|threshold|(^|_)param|(^|_)sel$|(^|_)en$|enable|(^|_)addr|(^|_)size|(^|_)num|_n$/.test(s)) {
     return 'config'
   }
-  // 数据主线：名字里带 data / din / dout / payload / wdata / rdata
-  if (/data|payload|(^|_)din|(^|_)dout|(^|_)wdata|(^|_)rdata/.test(s)) return 'data'
+  // 数据主线（其余常见的"数据味"命名：din / dout / payload / wdata / rdata）
+  if (/payload|(^|_)din|(^|_)dout|(^|_)wdata|(^|_)rdata/.test(s)) return 'data'
   // 握手/流控
   if (/valid|ready|(^|_)sof|(^|_)eof|(^|_)last|token|strobe|(^|_)ack|(^|_)req|(^|_)we$|(^|_)re$/.test(s)) {
     return 'handshake'
@@ -142,11 +152,56 @@ export function orderInstancesByMainline(
  * 把一组信号按"是不是主线"分组（主线在前，其余保持原顺序）。
  * 信号流向视图的信号列表据此**把主线排在最前并分组标注**（2026-10-01，R25）。
  */
-export function splitSignalsByRole<T extends { name: string }>(
+/**
+ * "一捆信号"（2026-10-01，R41）：声明类型是**用户自定义类型**（结构体/typedef）而不是
+ * 内建类型或位宽向量 —— 例如 `input t_ffn_pl_route i_rt_pl`（按 `i_rt_pl.token_id` 这样按字段访问）。
+ * 用户口径："像这种一捆信号，也单独成组"。
+ *
+ * 判据用**声明里的类型名**：`wire/reg/logic/bit/int/…` 与纯位宽（`[255:0]`）都不算，
+ * 只有出现其它标识符（typedef 名）才算 —— 这样 `i_act_data [255:0]` 仍留在"数据主线"，
+ * 不会被误归到捆里。
+ */
+const BUILTIN_TYPE = /^(wire|reg|logic|bit|byte|shortint|int|longint|integer|time|real|real|signed|unsigned|var|input|output|inout|const|static|automatic|packed|struct|union|enum)$/i
+
+export function isBundleSignal(typeText?: string | null): boolean {
+  const t = (typeText ?? '').trim()
+  if (!t) return false
+  // 形如 `[255:0]` / `wire [7:0]` 的位宽向量不算"捆"
+  const stripped = t.replace(/\[[^\]]*\]/g, ' ').replace(/\b(wire|reg|logic|bit|var)\b/gi, ' ')
+  return stripped.split(/[^A-Za-z0-9_$]+/).some(tok => tok && !BUILTIN_TYPE.test(tok))
+}
+
+export function splitSignalsByRole<T extends { name: string; typeText?: string | null; decl?: string }>(
   signals: readonly T[],
-): { mainline: T[]; others: T[] } {
+): { clock: T[]; reset: T[]; bundle: T[]; mainline: T[]; others: T[] } {
+  const clock: T[] = []
+  const reset: T[] = []
+  const bundle: T[] = []
   const mainline: T[] = []
   const others: T[] = []
-  for (const s of signals) (isMainline(classifySignalRole(s.name)) ? mainline : others).push(s)
-  return { mainline, others }
+  for (const s of signals) {
+    const role = classifySignalRole(s.name)
+    // 顺序：时钟 → 复位 → 捆（自定义类型）→ 数据主线 → 其它
+    if (role === 'clock') clock.push(s)
+    else if (role === 'reset') reset.push(s)
+    // ⚠ 只用声明的**类型**判断，不能拿整条声明兜底：`decl` 里含信号名自己，
+    //    会把每个 1-bit 的 wire 都判成"自定义类型"（R41 实测踩到：8 个普通信号被归进捆里）
+    else if (isBundleSignal(s.typeText)) {
+      bundle.push(s)
+      /**
+       * 捆信号**同时**进数据主线（2026-10-01，R44，用户口径）：
+       * "一捆信号里的有数据主线因素的话，也请把一捆信号同时也纳入到数据主线中" ——
+       * 判"有数据主线因素"＝ 名字或**类型名**里带 data/payload/din/dout/wdata/rdata
+       * （例如 `t_rt_data_pl i_rt_data` / `i_payload_pl`）。
+       * 注意这是**唯一允许的重叠**：同一根信号可同时出现在「捆信号」与「数据主线」两组。
+       */
+      const typeName = (s.typeText ?? '').toLowerCase()
+      if (isMainline(classifySignalRole(s.name)) || /data|payload|(^|_)din|(^|_)dout|wdata|rdata/.test(typeName)) {
+        mainline.push(s)
+      }
+    }
+    else if (isMainline(role)) mainline.push(s)
+    else others.push(s)
+  }
+  return { clock, reset, bundle, mainline, others }
 }

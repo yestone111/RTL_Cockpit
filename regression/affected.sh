@@ -48,6 +48,9 @@ for f in $CHANGED; do
     rtlcockpit/src/core/flowModules.ts)     need "**RT-M17（模块清单列全）**、RT-N23" ;;
     rtlcockpit/src/core/project.ts)         need "**RT-M18（工程索引自洽 nodesByFile）**、RT-N25、RT-A0*/A1*" ;;
     rtlcockpit/src/core/agentTools.ts)      need "**RT-M19（工具循环保护）**、RT-N27、RT-M08/M14/M15" ;;
+    rtlcockpit/src/core/clipboard.ts)       need "**RT-M22（复制两条路径）**、RT-N29" ;;
+    rtlcockpit/src/core/gate.ts)            need "**RT-M23（闸门 15 条 + 双向验收）**、RT-N30" ;;
+    rtlcockpit/src/ui/components/GateView.tsx) need "**RT-N30（闸门界面）**" ;;
     rtlcockpit/src/ui/components/VibeChat.tsx) need "**RT-N27（收尾/短路/停止）**、RT-N14（等待与停止）、RT-N15/N16" ;;
     rtlcockpit/src/core/definition.ts)      need "**RT-M20（跳转解析）**、RT-N28" ;;
     rtlcockpit/src/ui/components/EditorPanel.tsx) need "**RT-N13（文件导航）**、**RT-N26（前后切换 + 位置保留）**、**RT-N28（F12 跳转）**、RT-N12（保存）" ;;

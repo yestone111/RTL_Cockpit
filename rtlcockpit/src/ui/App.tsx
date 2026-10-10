@@ -3,13 +3,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
 import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
+import { evaluateGate, type GateReport } from '../core/gate'
+import GateView from './components/GateView'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
   parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
   type ModuleFunctionEntry, type ModuleFunctionMap,
 } from '../core/functionAnalysis'
 import { selectChatProvider } from './chatProvider'
-import { createWorkspace } from '../core/workspace'
+import { createWorkspace, readFilesTolerant } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
 import { computeDomains } from '../core/clock'
 import { moduleForFile } from '../core/cursorMap'
@@ -96,6 +98,10 @@ export default function App() {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(ui.expandedNodes))
   const [findMeNonce, setFindMeNonce] = useState(0)
   const [reveal, setReveal] = useState<{ file: string; line: number; nonce: number } | null>(null)
+  /**
+   * 结构闸门（rtl-gate，R36）：最近一次报告 + 运行中标志。
+   * 只在**用户手动点**「运行闸门」时跑（按用户口径：不做自动触发）。
+   */
 
   const [simReport, setSimReport] = useState<SimReport | null>(null)
   const [timingReport, setTimingReport] = useState<TimingReport | null>(null)
@@ -141,10 +147,13 @@ export default function App() {
     setDetailTarget(null)
     ws.listFiles()
       .then(async list => {
-        const entries = await Promise.all(list.map(async f => [f, await ws.readFile(f)] as const))
+        // 容错批量读取：单个文件失败只跳过，避免一个坏文件让整工程（框图）永不加载；
+        // 同时限制并发，避免在含大量文件的工程上占满同域连接池。
+        const { map } = await readFilesTolerant(ws, list)
         if (cancelled) return
-        const map: Record<string, string> = {}
-        for (const [f, content] of entries) map[f] = content
+        if (list.length > 0 && Object.keys(map).length === 0) {
+          throw new Error('工程内 RTL 文件均读取失败，请检查文件权限或文件大小后重试')
+        }
         // `include 跟随（2026-10-01）：真实工程的 `include 常指向工程根**之外**
         //（如 rtl_prj/include/*.svh），只扫根目录会让这些文件从不进 files →
         // 里面定义的模块成黑盒、信号流向解析不出端口方向。这里把能读到的都读进来。
@@ -166,8 +175,9 @@ export default function App() {
         if (cancelled) return
         setFiles(merged)
         setIncludeReport(report)
-        // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）
-        const first = list[0] ?? ''
+        // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）；
+        // 若排序第一个恰好读取失败，退到第一个成功载入的文件
+        const first = list.find(f => merged[f] !== undefined) ?? ''
         setNav(first ? { list: [first], idx: 0 } : { list: [], idx: -1 })
         setRecentFiles(first ? [first] : [])
         setActiveFile(first)
@@ -518,6 +528,84 @@ export default function App() {
     [project, files],
   )
 
+  /**
+   * 跑一遍结构闸门：把**当前工程已载入的 RTL 文件**交给 `evaluateGate`（纯前端、不写盘）。
+   * SDC 目前不进工程模型（只加载 .v/.sv/.svh/.vh）→ 不传，规则 R5 会如实标"跳过"。
+   */
+  /** 工程里可用的 SDC 文件（`.sdc` 本来就在 files 里 —— /fs/tree 返回全部文件） */
+  const sdcFiles = useMemo(
+    () => Object.keys(files).filter(f => /\.sdc$/i.test(f)).sort(),
+    [files],
+  )
+
+  /**
+   * 结构闸门 = **AI 输出前的一道约束**（R39，用户口径）：
+   * 每次 AI 给出待审改动（红绿 diff）时，自动对**这份改动**跑一遍 15 条结构规则，
+   * 结果直接显示在审核面板里 —— 不用手动点、也不占用右侧框图的位置。
+   */
+  /** 待审改动 `include 进来的头文件（按文件名后缀匹配工程内已载入文件）——闸门要求"连同头文件一起看" */
+  const includeClosureOf = useCallback((text: string, file: string): Record<string, string> => {
+    const out: Record<string, string> = {}
+    const re = /^\s*`include\s+"([^"]+)"|^\s*`include\s+<([^>]+)>/gm
+    for (const m of text.matchAll(re)) {
+      const target = (m[1] ?? m[2] ?? '').trim()
+      if (!target) continue
+      const base = target.slice(target.lastIndexOf('/') + 1)
+      const hit = Object.keys(files).find(f => f !== file
+        && (f.endsWith(`/${target}`) || f === target || f.slice(f.lastIndexOf('/') + 1) === base))
+      if (hit) out[hit] = files[hit]
+    }
+    return out
+  }, [files])
+
+  const pendingGate = useMemo(() => {
+    if (!cfg.enhancements.gate.enabled || !pendingChange) return null
+    const chosen = cfg.enhancements.gate.sdcFile || sdcFiles[0] || ''
+    const sdcText = chosen && chosen !== '__none__' ? files[chosen] : undefined
+    return evaluateGate({
+      files: {
+        [pendingChange.file]: pendingChange.proposed,
+        ...includeClosureOf(pendingChange.proposed, pendingChange.file),
+        ...(sdcText && chosen ? { [chosen]: sdcText } : {}),
+      },
+      sdc: sdcText,
+      strict: cfg.enhancements.gate.strict,
+      ruleOverrides: cfg.enhancements.gate.rules,
+    })
+  }, [cfg.enhancements.gate, pendingChange, files, sdcFiles, includeClosureOf])
+
+  /** 严格模式下闸门真的拦住采纳（有 error 级问题就禁用「同意修改」） */
+  const gateBlocksApprove = useMemo(
+    () => cfg.enhancements.gate.enabled && cfg.enhancements.gate.strict
+      && !!pendingGate && pendingGate.errors > 0,
+    [cfg.enhancements.gate.enabled, cfg.enhancements.gate.strict, pendingGate],
+  )
+
+  /** 全工程体检：**浮层**（不占右侧框图位置，看完关掉）——R39 按用户口径调整 */
+  const [showGatePanel, setShowGatePanel] = useState(false)
+  const [fullGateReport, setFullGateReport] = useState<GateReport | null>(null)
+  const [gateRunning, setGateRunning] = useState(false)
+  const runFullGate = useCallback(() => {
+    if (gateRunning) return
+    setGateRunning(true)
+    setTimeout(() => {
+      try {
+        const rtl = Object.fromEntries(
+          Object.entries(files).filter(([f]) => /\.(v|sv|svh|vh)$/i.test(f)))
+        const chosen = cfg.enhancements.gate.sdcFile || sdcFiles[0] || ''
+        const sdcText = chosen && chosen !== '__none__' ? files[chosen] : undefined
+        setFullGateReport(evaluateGate({
+          files: sdcText && chosen ? { ...rtl, [chosen]: sdcText } : rtl,
+          sdc: sdcText,
+          strict: cfg.enhancements.gate.strict,
+          ruleOverrides: cfg.enhancements.gate.rules,
+        }))
+      } finally {
+        setGateRunning(false)
+      }
+    }, 0)
+  }, [files, sdcFiles, gateRunning, cfg.enhancements.gate])
+
   /** 跳到某个文件的某一行（与框图跳转共用 reveal 通路：切文件 + 居中显示 + 落光标） */
   const onReveal = useCallback((file: string, line: number) => {
     setReveal({ file, line, nonce: Date.now() })
@@ -739,6 +827,7 @@ export default function App() {
             <FileExplorer
               paths={treePaths.paths}
               live={treePaths.live}
+              scanning={treePaths.paths.length === 0 && !treePaths.live}
               projectRoot={projectRoot}
               activeFile={activeFile}
               onOpenFile={openFile}
@@ -756,6 +845,8 @@ export default function App() {
             {pendingChange
               ? (
                 <CodeReview
+                  gateReport={pendingGate}
+                  gateBlocksApprove={gateBlocksApprove}
                   file={pendingChange.file}
                   original={pendingChange.original}
                   proposed={pendingChange.proposed}
@@ -818,6 +909,18 @@ export default function App() {
                 ...prev,
                 enhancements: { ...prev.enhancements, speclens: { enabled: !prev.enhancements.speclens.enabled } },
               }))}
+              onOpenGatePanel={() => {
+                setShowGatePanel(true)
+                if (!fullGateReport) runFullGate()
+              }}
+              onToggleGate={() => setCfg(prev => {
+                const enabled = !prev.enhancements.gate.enabled
+                return {
+                  ...prev,
+                  enhancements: { ...prev.enhancements, gate: { ...prev.enhancements.gate, enabled } },
+                }
+              })}
+              gateSummary={pendingGate ? { errors: pendingGate.errors, warns: pendingGate.warns } : null}
               onToggleTokenStats={() => setCfg(prev => ({
                 ...prev,
                 enhancements: { ...prev.enhancements, tokenStats: { enabled: !prev.enhancements.tokenStats.enabled } },
@@ -862,6 +965,7 @@ export default function App() {
           )}
           {!speclensOn && (
             <div className="right-tabs">
+              {/* 闸门是**独立**增强模块：SpecLens 关闭时也要能看到它的页签（R36） */}
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
               <button className="mini-btn" data-testid="analyze-all"
@@ -945,6 +1049,25 @@ export default function App() {
               />
             )
           })()}
+          {showGatePanel && (
+            <div className="gate-overlay" data-testid="gate-overlay">
+              <div className="gate-overlay-head">
+                <b>结构闸门 · 全工程体检</b>
+                <span className="gate-overlay-sub">（浮层：看完关掉，右侧框图不受影响）</span>
+                <span className="spacer" />
+                <button className="mini-btn" onClick={() => setShowGatePanel(false)}>关闭</button>
+              </div>
+              <GateView
+                report={fullGateReport}
+                running={gateRunning}
+                strict={cfg.enhancements.gate.strict}
+                fileCount={Object.keys(files).filter(f => /\.(v|sv|svh|vh)$/i.test(f)).length}
+                hasSdc={!!(cfg.enhancements.gate.sdcFile || sdcFiles[0])}
+                onRun={runFullGate}
+                onJump={onReveal}
+              />
+            </div>
+          )}
           {rightTab === 'speclens' && (
             <SpecLensView
               blocks={ui.speclensBlocks}
@@ -1013,7 +1136,8 @@ export default function App() {
         onOpenConfig={() => setShowConfig(true)}
       />
 
-      {showConfig && <ConfigPage cfg={cfg} onChange={setCfg} onClose={() => setShowConfig(false)} />}
+      {showConfig && <ConfigPage cfg={cfg} sdcFiles={sdcFiles}
+                                  onChange={setCfg} onClose={() => setShowConfig(false)} />}
       {showPicker && (
         <DirectoryPicker
           initialPath={projectRoot.startsWith('/') ? projectRoot : undefined}

@@ -2,10 +2,13 @@
 
 import { useMemo, useState } from 'react'
 import type { CockpitConfig } from '../../core/config'
+import { GATE_RULES } from '../../core/gate'
 import { defaultConfig } from '../../core/config'
 
 interface Props {
   cfg: CockpitConfig
+  /** 工程里可用的 .sdc 文件（闸门打开后供"选用哪一份"；R38） */
+  sdcFiles?: string[]
   onChange: (cfg: CockpitConfig) => void
   onClose: () => void
 }
@@ -121,6 +124,79 @@ export default function ConfigPage(p: Props) {
         </Row>
       </>)
       case 'C': return (<>
+        <Row label="结构闸门（2610.11030）"
+             tip="把 rtl-gate 的 15 条结构/规范检查接进来（CDC 同步、组合环、锁存器、多驱动、门控时钟…）。&#10;灵感来自论文 arXiv 2610.11030（把书面原则编译成确定性的工具闸门）。&#10;它管写法、STA 管结果；检查是启发式的，必须双向验收（好代码不误报、坏代码不漏报）。&#10;默认关闭，勾选后右侧出现「闸门」页签，手动点「运行闸门」。"
+             hidden={!matches('闸门') && !matches('gate') && !matches('rtl-gate') && !matches('2610')}>
+          {/* 「严格模式」是打开闸门**之后**的选项 → 与开关**同一行、在右侧**展开（R37） */}
+          <span className="cfg-inline">
+            <Bool value={c.enhancements.gate.enabled}
+                  onChange={v => set('enhancements', { ...c.enhancements, gate: { ...c.enhancements.gate, enabled: v } })} />
+            {c.enhancements.gate.enabled && (
+              <span className="cfg-inline-sub" data-testid="gate-strict-inline"
+                    title="勾选后告警也算不合格（默认只看 error：errors===0 即 PASS）">
+                <span className="cfg-inline-label">严格模式</span>
+                <Bool value={c.enhancements.gate.strict}
+                      onChange={v => set('enhancements', { ...c.enhancements, gate: { ...c.enhancements.gate, strict: v } })} />
+                <span className="cfg-inline-hint">（告警也算不合格）</span>
+              </span>
+            )}
+          </span>
+        </Row>
+        {/* R38：闸门打开后，把"用哪份 SDC"和 15 条规则的开关/阈值都列出来 */}
+        {c.enhancements.gate.enabled && (
+          <>
+            <Row label="闸门 SDC" tip="R5「时钟未在 SDC 中约束」需要 SDC。这里选用工程里的哪一份（默认第一份）；选「不使用」则 R5 标跳过。">
+              <Sel value={c.enhancements.gate.sdcFile || ''}
+                   options={[['', '自动（第一份）'], ['__none__', '不使用'], ...(p.sdcFiles ?? []).map(f => [f, f] as [string, string])]}
+                   onChange={v => set('enhancements', {
+                     ...c.enhancements,
+                     gate: { ...c.enhancements.gate, sdcFile: v === '__none__' ? '__none__' : v },
+                   })} />
+            </Row>
+            <div className="cfg-subhead" data-testid="gate-rules-head">
+              闸门规则（{GATE_RULES.length} 条，取消勾选即不跑；带阈值项的数值可改）
+            </div>
+            {GATE_RULES.map(r => {
+              const ov = c.enhancements.gate.rules[r.id] ?? {}
+              const params = (r.params ?? {}) as Record<string, number | string>
+              const setRule = (patch: { enabled?: boolean; params?: Record<string, number | string> }) => {
+                const cur = c.enhancements.gate.rules[r.id] ?? {}
+                set('enhancements', {
+                  ...c.enhancements,
+                  gate: {
+                    ...c.enhancements.gate,
+                    rules: {
+                      ...c.enhancements.gate.rules,
+                      [r.id]: { ...cur, ...patch, params: { ...(cur.params ?? {}), ...(patch.params ?? {}) } },
+                    },
+                  },
+                })
+              }
+              return (
+                <Row key={r.id} label={`${r.id} ${r.title}`}
+                     tip={`${r.id}（${r.severity === 'error' ? '错误' : '告警'}级）${r.title}`}
+                     hidden={false}>
+                  <span className="cfg-inline" data-testid={`gate-rule-row-${r.id}`}>
+                    <Bool value={ov.enabled !== false} onChange={v => setRule({ enabled: v })} />
+                    {Object.entries(params).map(([k, v]) => (
+                      <span key={k} className="cfg-inline-sub">
+                        <span className="cfg-inline-label">{k}</span>
+                        <input className="cfg-num" type="text" size={5}
+                               data-testid={`gate-param-${r.id}-${k}`}
+                               value={String(ov.params?.[k] ?? v)}
+                               onChange={e => {
+                                 const raw = e.target.value
+                                 const num = Number(raw)
+                                 setRule({ params: { [k]: Number.isFinite(num) && raw.trim() !== '' ? num : raw } })
+                               }} />
+                      </span>
+                    ))}
+                  </span>
+                </Row>
+              )
+            })}
+          </>
+        )}
         <Row label="SpecLens" tip="spec → RTL 增强模块；关闭时零占用（v1.4）" hidden={!matches('speclens')}>
           <Bool value={c.enhancements.speclens.enabled}
                 onChange={v => set('enhancements', { ...c.enhancements, speclens: { enabled: v } })} />
