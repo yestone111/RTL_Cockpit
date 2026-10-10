@@ -898,6 +898,21 @@ export default function DiagramPanel(p: Props) {
     revealed.add(flowScopePathId)
     const visibleScopes = scopesInChain.filter(pid => revealed.has(pid))
 
+    /**
+     * 自动展开（2026-10-01，R40）：被**已经展示的模块**直接喂到的模块，也自动展开。
+     * 用户口径：点一根信号时，"包含该信号下一级"的模块应该直接铺开 ——
+     * 以前只展开起点模块，链路后面的模块要手点 `+` 才看得见，容易被误认为"没有下一级"。
+     */
+    const autoExpand = new Set<string>()
+    for (const e of traced.edges) {
+      if (!e.crossScope) continue
+      const fromScope = e.from.slice(0, e.from.lastIndexOf('::'))
+      const toScope = e.to.slice(0, e.to.lastIndexOf('::'))
+      if (fromScope !== toScope && revealed.has(fromScope)) {
+        autoExpand.add(toScope)
+      }
+    }
+
     expandable = scopesWithInternal(traced)
 
     for (const pid of visibleScopes) {
@@ -910,7 +925,9 @@ export default function DiagramPanel(p: Props) {
        * 框里也至少要有**被点选的信号本身**一行 —— 用户口径："点击信号后显示该信号，
        * 该信号位于这个 module 框内"（R27）。其它模块靠 + 手动展开。
        */
-      const expanded = isOrigin ? true : (expandedScopes.has(pid) && internals.length > 0)
+      const expanded = isOrigin
+        ? true
+        : ((expandedScopes.has(pid) || autoExpand.has(pid)) && internals.length > 0)
       let stages: { name: string; kind?: LogicKind; stmt?: string }[] = []
       if (expanded) {
         const internalIds = new Set(internals.map(n => n.id))
@@ -921,22 +938,30 @@ export default function DiagramPanel(p: Props) {
         const rootNode = traced.nodes.find(n => n.id === traced.rootId)
         const rootSucc = (succ.get(traced.rootId) ?? []).filter(id => internalIds.has(id))
         const entry = traced.edges.find(e => e.crossScope && internalIds.has(e.to))?.to
-        const queue = rootSucc.length > 0
+        // 只排**这根信号真正经过的级**（用户口径，R40）：
+        // 以前从这里沿着后继一直走，会把该模块**所有**内部信号都倒进框里
+        // （真实工程里 `i_act_data` 一个信号排出了 16 行，重点被淹）。
+        // 现在：把"起点信号的直接内部后继"作为第一层；**只有下一级唯一时**才继续往下走，
+        // 一旦遇到分叉/汇合就停 —— 分叉之后那些信号已经不是这根信号的专属下游了。
+        const first = rootSucc.length > 0
           ? rootSucc.map(id => internals.find(n => n.id === id)!).filter(Boolean)
-          : (entry ? [internals.find(n => n.id === entry)!] : [internals[0]])
-        while (queue.length > 0) {
-          const cur = queue.shift()!
-          if (!cur || seenI.has(cur.id)) continue
-          seenI.add(cur.id)
-          ordered.push(cur)
-          for (const nx of succ.get(cur.id) ?? []) {
-            const node = internals.find(n => n.id === nx)
-            if (node && !seenI.has(node.id)) queue.push(node)
-          }
+          : (entry ? [internals.find(n => n.id === entry)!].filter(Boolean) : [])
+        for (const n of first) if (!seenI.has(n.id)) { seenI.add(n.id); ordered.push(n) }
+        let cursor: typeof internals[number] | undefined = first.length === 1 ? first[0] : undefined
+        const MAX_ROWS = 6
+        while (cursor && ordered.length < MAX_ROWS) {
+          const nexts = (succ.get(cursor.id) ?? [])
+            .map(id => internals.find(n => n.id === id))
+            .filter((n): n is typeof internals[number] => !!n && !seenI.has(n.id))
+          if (nexts.length !== 1) break
+          seenI.add(nexts[0].id)
+          ordered.push(nexts[0])
+          cursor = nexts[0]
         }
-        for (const n of internals) if (!seenI.has(n.id)) ordered.push(n)
         stages = [
-          ...(rootNode ? [{ name: rootNode.signal, kind: logic.get(rootNode.id) }] : []),
+          // 被点信号只在**它自己的**模块框里当第一行；别的模块框不该把它当自己的行
+          // （`i_act_data` 是子模块的端口，出现在父框里会误导 ---- R40）
+          ...(isOrigin && rootNode ? [{ name: rootNode.signal, kind: logic.get(rootNode.id) }] : []),
           ...ordered.map(n => ({ name: n.signal, kind: logic.get(n.id) })),
         ]
       }

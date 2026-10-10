@@ -2562,6 +2562,123 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     bad(`RT-N31 执行异常：${e.message}`, '检查增强模块设置页（论文编号/规则列表/SDC）')
     try { fs.rmSync(tmpGateCfg, { recursive: true, force: true }) } catch { /* ignore */ }
   }
+
+  console.log('\n== RT-N32 信号流向：只画"该信号经过的级" + 下一级模块自动展开（2026-10-01 新增） ==')
+  // 用户报："查看 ep_act_ingress 中的 i_act_data，信号流向图没有显示 shreg 这个下一级变量"。
+  // 实地核对后 shreg 本来就在（MUX shreg），但框里把该模块**所有**内部信号都排了进去
+  // （真实工程里 1 个信号排出 16 行，重点被淹）；链路里后面的模块还要手点 + 才展开。
+  // 两条一起改：① 只排"经过的级"（分叉即停）；② 被已展示模块直接喂到的模块自动展开。
+  const tmpFlow2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-flowpath-'))
+  try {
+    // 与用户代码同构：i_act_data 经拼接进入 shreg；shreg 再进 busy（唯一后继）
+    fs.writeFileSync(path.join(tmpFlow2, 'ing.sv'), [
+      'module ing (input wire clk, input wire [7:0] i_act_data, output wire [7:0] o_x);',
+      '  reg [255:0] shreg;',
+      '  reg [9:0] fill;',
+      '  wire busy;',
+      // shreg **扇出**到 8 个内部寄存器：真实工程里"16 行"的成因就是这种扇出 ——
+      // 旧行为会沿后继一路走下去把它们全倒进框里（>6 行 → 断言变红）；
+      // 新行为"遇到分叉就停" → 框里只有 i_act_data → shreg 两级。
+      '  reg [7:0] f1, f2, f3, f4, f5, f6, f7, f8;',
+      '  always @(posedge clk) begin',
+      '    f1 <= shreg[7:0]; f2 <= shreg[7:0]; f3 <= shreg[7:0]; f4 <= shreg[7:0];',
+      '    f5 <= shreg[7:0]; f6 <= shreg[7:0]; f7 <= shreg[7:0]; f8 <= shreg[7:0];',
+      '  end',
+      '  always @(posedge clk) begin',
+      '    shreg <= {shreg[247:0], i_act_data};',
+      '    fill  <= fill + 1\'b1;',
+      '  end',
+      '  assign busy = |shreg;',
+      '  assign o_x  = shreg[7:0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    // 第二个模块：把信号继续往下传（用来验证"下一级模块自动展开"）
+    fs.writeFileSync(path.join(tmpFlow2, 'sink.sv'), [
+      'module sink (input wire clk, input wire [7:0] i_d, output wire [7:0] o_d);',
+      '  reg [7:0] r_d;',
+      '  always @(posedge clk) r_d <= i_d;',
+      '  assign o_d = r_d;',
+      'endmodule',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpFlow2, 'top.sv'), [
+      'module top (input wire clk, input wire [7:0] i_data, output wire [7:0] o_data);',
+      '  wire [7:0] w_mid;',
+      '  ing u_ing (.clk(clk), .i_act_data(i_data), .o_x(w_mid));',
+      '  sink u_sink (.clk(clk), .i_d(w_mid), .o_d(o_data));',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpFlow2, 2500)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === '信号流向')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1200)
+    const boxes = () => page.evaluate(() => {
+      const out = []
+      for (const bx of document.querySelectorAll('.diagram-svg g.flow-box-node')) {
+        const rows = Array.from(bx.querySelectorAll('g'))
+          .filter(g => g.querySelector('rect') && g.querySelector('text'))
+          .map(g => Array.from(g.querySelectorAll('text')).map(t => t.textContent.trim()).join(' '))
+        const head = Array.from(bx.querySelectorAll('text')).map(t => t.textContent.trim()).slice(0, 2)
+        out.push({ head, rows })
+      }
+      return out
+    })
+    // 打开 ing.sv（当前模块 = ing）→ 点它的输出 o_x（会经 top 流进 sink）
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('ing.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1600)
+    const chipId = await page.evaluate(() => {
+      const c = document.querySelector('[data-testid^=signal-chip-]')
+      const names = Array.from(document.querySelectorAll('[data-testid^=signal-chip-]'))
+        .map(e => e.getAttribute('data-testid'))
+      const pick = names.find(n => n.endsWith('-i_act_data')) ?? names[0] ?? null
+      return { pick, count: names.length, first: c?.getAttribute('data-testid') ?? null }
+    })
+    const sig = (chipId.pick || '').replace('signal-chip-', '')
+    chipId.pick
+      ? ok(`信号清单可点（共 ${chipId.count} 个，选「${sig}」）`)
+      : bad(`信号清单是空的（${JSON.stringify(chipId)}）`)
+    await page.click(`[data-testid=${chipId.pick}]`)
+    await page.waitForTimeout(2200)
+    const after = await boxes()
+    // ① 只排"经过的级"：行数收敛（改前真实工程里一个信号排 16 行）
+    const maxRows = Math.max(0, ...after.map(b => b.rows.length))
+    maxRows <= 6 && after.some(b => b.rows.length > 0)
+      ? ok(`框内只排"该信号经过的级"（最多 ${maxRows} 行）`)
+      : bad(`框内行数没有收敛（maxRows=${maxRows}）`)
+    // ② 起点框第一行 = 被点信号本身
+    const originBox = after.find(b => b.rows.some(r => r.includes(sig)))
+    originBox && (originBox.rows[0] || '').includes(sig)
+      ? ok(`起点框第一行是被点信号本身（「${originBox.rows[0]}」）`)
+      : bad(`起点框没有以被点信号开头（${JSON.stringify(originBox)}）`)
+    // ③ 下一级模块"自动展开"：点「→」把下一个模块引出来之后，它的内部行**直接就在**
+    //    （以前要再手点框上的 +，用户很容易以为"没有下一级"）
+    const arrow = await page.evaluate(() => {
+      const b = document.querySelector('.flow-arrow-btn')
+      if (!b) return false
+      b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      return true
+    })
+    await page.waitForTimeout(1800)
+    const revealed = await boxes()
+    const nonOriginWithRows = revealed.filter(b => b.rows.length > 0
+      && !b.rows.some(r => r.includes(sig)))
+    arrow && nonOriginWithRows.length > 0
+      ? ok(`引出下一级后该模块**自动展开**并列出内部级（${JSON.stringify(nonOriginWithRows[0].rows.slice(0, 3))}）`)
+      : bad(`下一级模块没有自动展开（arrow=${arrow}，boxes=${JSON.stringify(revealed).slice(0, 240)}）`)
+    fs.rmSync(tmpFlow2, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N32 执行异常：${e.message}`, '检查流向图的行筛选/自动展开')
+    try { fs.rmSync(tmpFlow2, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)
