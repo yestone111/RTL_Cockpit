@@ -27,6 +27,12 @@ export interface CockpitConfig {
      * （15 条启发式规则：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟…）接进来。
      * 默认**关闭**（像 SpecLens 一样需要勾选）；关闭时零占用、不跑任何检查。
      */
+    /**
+     * 证据与验收（2026-10-01，R46）：灵感来自 2609.30266（证据必须独立采集）
+     * 与 2609.20812（验收不许自述）。开着时，AI 回复里的"通过/已验证"类结论
+     * 必须能对上**独立证据**（工具调用产物），否则在消息上标"自述，未验证"。
+     */
+    evidence: { enabled: boolean }
     gate: {
       enabled: boolean
       strict: boolean
@@ -117,7 +123,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.7.4'
+export const CONFIG_VERSION = '1.7.5'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -145,6 +151,7 @@ export function defaultConfig(): CockpitConfig {
     enhancements: {
       speclens: { enabled: false },
       tokenStats: { enabled: true },
+      evidence: { enabled: false },
       gate: { enabled: false, strict: false, sdcFile: '', rules: {} },
     },
     diagram: {

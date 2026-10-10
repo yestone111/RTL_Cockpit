@@ -41,6 +41,7 @@ import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../sr
 import { copyText } from '../src/core/clipboard'
 import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
 import { readFilesTolerant } from '../src/core/workspace'
+import { detectClaims, judgeReply, judgementLabel } from '../src/core/evidence'
 import { IGNORED_DIRS, isIgnoredPath, isRtlFile } from '../src/core/fileTree'
 import { evaluateGate, GATE_RULES } from '../src/core/gate'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
@@ -2565,6 +2566,47 @@ endmodule
  * 背景：4.6 GB / 762 文件的真实工程下，`Promise.all` 批量读取遇到 3 个超大文件失败 →
  * 整组 reject → `files` 永远建不起来 → 框图不显示。修复要点：容错读取 + 只读 RTL + 忽略 syntmp。
  */
+/**
+ * 证据与验收（2026-10-01，R46）—— 灵感：2609.30266（证据必须独立采集）、
+ * 2609.20812（验收不许自述）。纯确定性判定：认"结论性自述" → 对不上独立证据就标未验证。
+ */
+function evidenceChecks() {
+  console.log('== 证据与验收：自述 ≠ 证据（2609.30266 / 2609.20812，R46） ==')
+  // 判定粒度是"一句话一条断言"：`仿真已通过，功能验证通过。` 是一句 → 记 1 条
+  const one = detectClaims('仿真已通过，功能验证通过。')
+  check('认得出"结论性自述"（一句话一条）',
+    one.length === 1 && one[0].kind === 'toolchain', JSON.stringify(one.map(c => `${c.kind}:${c.phrase}`)))
+  check('工具链类与功能类都能单独认出来（仿真 / 功能验证）',
+    detectClaims('仿真已通过。')[0]?.kind === 'toolchain'
+      && detectClaims('功能验证通过。')[0]?.kind === 'functional',
+    JSON.stringify([detectClaims('仿真已通过。').map(c => c.kind), detectClaims('功能验证通过。').map(c => c.kind)]))
+  check('不认"下一步建议…"这类未来时/计划态',
+    detectClaims('下一步建议再跑一次仿真回归。').length === 0
+      && detectClaims('建议先修这个 bug，然后再验证。').length === 0,
+    JSON.stringify(detectClaims('下一步建议再跑一次仿真回归。').map(c => c.phrase)))
+  check('代码块里的 pass/ok 不算结论性自述（只在散文里认），散文里的"已修复"要认',
+    detectClaims('```\nsim passed\n```\n已修复该问题。').length === 1)
+  check('"已修复 / 已解决 / 已修好"三种词序都认（曾经漏掉"已修复该问题"）',
+    ['已修复该问题。', '已解决该问题。', '已修好。'].every(t => detectClaims(t).length === 1),
+    JSON.stringify(['已修复该问题。', '已解决该问题。', '已修好。'].map(t => detectClaims(t).length)))
+  const noEv = judgeReply('仿真已通过。')
+  check('没有独立证据 → 判 overclaim（"自述，未验证"）',
+    noEv.unverified === 1 && noEv.overclaim && judgementLabel(noEv).includes('没有独立证据'),
+    judgementLabel(noEv))
+  const withEv = judgeReply('闸门检查已通过。',
+    [{ source: 'gate', detail: 'gate: PASS', supports: ['structure'] }])
+  check('有独立证据（闸门 PASS）→ 该结论算已验证（不再误报）',
+    withEv.unverified === 0 && !withEv.overclaim && judgementLabel(withEv).includes('均有独立证据'),
+    judgementLabel(withEv))
+  const mixed = judgeReply('闸门检查已通过，仿真已通过。',
+    [{ source: 'gate', detail: 'gate: PASS', supports: ['structure'] }])
+  check('**工具链类结论不会被结构证据顶替**（有闸门证据也照样标"仿真未验证"）',
+    mixed.unverified === 1 && mixed.overclaim,
+    JSON.stringify(mixed.claims.map(c => `${c.claim.kind}:${c.verified}`)))
+  check('没有任何结论性说法时不给徽标（不打扰正常讨论）',
+    judgementLabel(judgeReply('我看了下这个文件，逻辑是先打拍再比较。')) === '')
+}
+
 async function largeProjectLoadChecks() {
   console.log('== 大工程加载：容错读取 / 忽略综合临时目录 / 扩展名判据（R45） ==')
   const ws = {
@@ -3294,6 +3336,7 @@ async function main() {
   mainlineChecks()
   functionAnalysisChecks()
   gateChecks()
+  evidenceChecks()
   await largeProjectLoadChecks()
   signalGroupChecks()
   await clipboardChecks()

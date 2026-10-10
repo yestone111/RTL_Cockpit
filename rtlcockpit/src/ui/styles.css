@@ -578,6 +578,10 @@ body {
 .gate-chip.ok { color: #1f7a4d; background: #eefaf3; }
 .gate-chip.warn { color: #8a6520; background: #fdf6e6; }
 .gate-chip.err { color: #b23b3b; background: #fdf1f1; }
+/* 证据与验收徽标（R46） */
+.vibe-evidence { font-size: 10.5px; padding: 0 5px; border-radius: 4px; margin-left: 4px; }
+.vibe-evidence.ok { color: #1f7a4d; background: #eefaf3; }
+.vibe-evidence.warn { color: #8a6520; background: #fdf6e6; }
 .vibe-copy-row { display: flex; justify-content: flex-end; margin-top: 2px; }
 .vibe-copy {
   font-size: 10.5px; color: #6a7280; background: transparent; border: 1px solid transparent;

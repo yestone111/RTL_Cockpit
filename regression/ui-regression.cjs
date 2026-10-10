@@ -2762,6 +2762,64 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpGrp, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N34 证据与验收：AI 的结论必须对得上独立证据（2026-10-01 新增） ==')
+  // 论文 2609.30266（证据独立采集）+ 2609.20812（验收不许自述）。
+  const tmpEv = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-evidence-'))
+  try {
+    fs.writeFileSync(path.join(tmpEv, 'dut.sv'),
+      'module dut (input wire clk, output wire q);\n  assign q = clk;\nendmodule\n')
+    await loadProject(tmpEv, 2000)
+    const fnPat = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPat, async route => {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '仿真已通过，功能验证通过。' }, { type: 'done' }]),
+      })
+    })
+    const setEvidence = async (on) => {
+      await page.evaluate((want) => {
+        const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+        const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+        cfg.enhancements = cfg.enhancements || {}
+        cfg.enhancements.evidence = { enabled: want }
+        localStorage.setItem(key || 'rtlcockpit.config', JSON.stringify(cfg))
+      }, on)
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page.waitForSelector('.vibe-input textarea', { timeout: 30000 })
+      await page.waitForTimeout(1500)
+    }
+    const ask = async () => {
+      await page.fill('.vibe-input textarea', 'RT-N34 请给结论')
+      await page.click('.vibe-input .mini-btn.primary')
+      await page.waitForFunction(() => {
+        const b = document.querySelector('.vibe-input .mini-btn.primary')
+        return b && b.textContent.includes('发送')
+      }, null, { timeout: 60000 })
+      await page.waitForTimeout(600)
+      return page.evaluate(() => {
+        const el = document.querySelector('[data-testid=vibe-evidence]')
+        return el ? { text: el.textContent.trim(), cls: el.className } : null
+      })
+    }
+    // ① 模块关闭：徽标不出现（零占用）
+    await setEvidence(false)
+    const off = await ask()
+    !off ? ok('模块关闭时不打扰（没有证据徽标）') : bad(`关了还显示徽标（${JSON.stringify(off)}）`)
+    // ② 模块开启：同一句"仿真已通过" → 标为"自述，未验证"
+    await setEvidence(true)
+    const on = await ask()
+    on && on.text.includes('没有独立证据') && on.cls.includes('warn')
+      ? ok(`开启后把"仿真已通过"标为自述（「${on.text}」）`)
+      : bad(`开启后没有标出未验证的结论（${JSON.stringify(on)}）`)
+    await setEvidence(false)
+    await page.unroute(fnPat)
+    fs.rmSync(tmpEv, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N34 执行异常：${e.message}`, '检查证据与验收增强模块')
+    try { fs.rmSync(tmpEv, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

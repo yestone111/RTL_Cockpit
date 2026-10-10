@@ -197,7 +197,13 @@ export default function ConfigPage(p: Props) {
             })}
           </>
         )}
-        <Row label="SpecLens" tip="spec → RTL 增强模块；关闭时零占用（v1.4）" hidden={!matches('speclens')}>
+        <Row label="证据与验收（2609.30266 · 2609.20812）"
+             tip="AI 回复里的结论必须能对上**独立证据**：&#10;· 2609.30266：证据要独立采集，Agent 自述不算证据&#10;· 2609.20812：验收不许自述（防夸大）&#10;开着时，没有独立证据支撑的结论会在消息里标「自述，未验证」。默认关闭。"
+             hidden={!matches('证据') && !matches('2609') && !matches('evidence')}>
+          <Bool value={c.enhancements.evidence.enabled}
+                onChange={v => set('enhancements', { ...c.enhancements, evidence: { enabled: v } })} />
+        </Row>
+        <Row label="SpecLens（2609.16729）" tip="spec → RTL 增强模块；关闭时零占用（v1.4）" hidden={!matches('speclens')}>
           <Bool value={c.enhancements.speclens.enabled}
                 onChange={v => set('enhancements', { ...c.enhancements, speclens: { enabled: v } })} />
         </Row>
