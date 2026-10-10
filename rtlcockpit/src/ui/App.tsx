@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
 import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
+import { evaluateGate, type GateReport } from '../core/gate'
+import GateView from './components/GateView'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
   parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
@@ -96,6 +98,12 @@ export default function App() {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(ui.expandedNodes))
   const [findMeNonce, setFindMeNonce] = useState(0)
   const [reveal, setReveal] = useState<{ file: string; line: number; nonce: number } | null>(null)
+  /**
+   * 结构闸门（rtl-gate，R36）：最近一次报告 + 运行中标志。
+   * 只在**用户手动点**「运行闸门」时跑（按用户口径：不做自动触发）。
+   */
+  const [gateReport, setGateReport] = useState<GateReport | null>(null)
+  const [gateRunning, setGateRunning] = useState(false)
 
   const [simReport, setSimReport] = useState<SimReport | null>(null)
   const [timingReport, setTimingReport] = useState<TimingReport | null>(null)
@@ -518,6 +526,25 @@ export default function App() {
     [project, files],
   )
 
+  /**
+   * 跑一遍结构闸门：把**当前工程已载入的 RTL 文件**交给 `evaluateGate`（纯前端、不写盘）。
+   * SDC 目前不进工程模型（只加载 .v/.sv/.svh/.vh）→ 不传，规则 R5 会如实标"跳过"。
+   */
+  const runGate = useCallback(() => {
+    if (gateRunning) return
+    setGateRunning(true)
+    // 让"检查中…"先渲染出来（纯计算是同步的，大工程可能几十毫秒）
+    setTimeout(() => {
+      try {
+        const only = Object.fromEntries(
+          Object.entries(files).filter(([f]) => /\.(v|sv|svh|vh)$/i.test(f)))
+        setGateReport(evaluateGate({ files: only, strict: cfg.enhancements.gate.strict }))
+      } finally {
+        setGateRunning(false)
+      }
+    }, 0)
+  }, [files, gateRunning, cfg.enhancements.gate.strict])
+
   /** 跳到某个文件的某一行（与框图跳转共用 reveal 通路：切文件 + 居中显示 + 落光标） */
   const onReveal = useCallback((file: string, line: number) => {
     setReveal({ file, line, nonce: Date.now() })
@@ -634,7 +661,10 @@ export default function App() {
 
   // 找到我按钮注入 DiagramPanel 工具条：放在右侧面板头部
   const speclensOn = cfg.enhancements.speclens.enabled
-  const rightTab = speclensOn ? ui.rightTab : 'diagram'
+  // 未开启对应增强模块时，右侧页签回落到框图（闸门同理，避免"开着不存在的页签"）
+  const rightTab = speclensOn
+    ? ui.rightTab
+    : (ui.rightTab === 'gate' && cfg.enhancements.gate.enabled ? ui.rightTab : 'diagram')
 
   const onShowDetail = useCallback((ref: CurrentModuleRef) => {
     setDetailTarget(ref)
@@ -818,6 +848,14 @@ export default function App() {
                 ...prev,
                 enhancements: { ...prev.enhancements, speclens: { enabled: !prev.enhancements.speclens.enabled } },
               }))}
+              onToggleGate={() => setCfg(prev => {
+                const enabled = !prev.enhancements.gate.enabled
+                return {
+                  ...prev,
+                  enhancements: { ...prev.enhancements, gate: { ...prev.enhancements.gate, enabled } },
+                }
+              })}
+              gateSummary={gateReport ? { errors: gateReport.errors, warns: gateReport.warns } : null}
               onToggleTokenStats={() => setCfg(prev => ({
                 ...prev,
                 enhancements: { ...prev.enhancements, tokenStats: { enabled: !prev.enhancements.tokenStats.enabled } },
@@ -842,6 +880,11 @@ export default function App() {
                       onClick={() => setUi(prev => ({ ...prev, rightTab: 'diagram' }))}>框图</button>
               <button className={rightTab === 'speclens' ? 'tab active' : 'tab'}
                       onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
+              {cfg.enhancements.gate.enabled && (
+                <button className={rightTab === 'gate' ? 'tab active' : 'tab'}
+                        data-testid="gate-tab"
+                        onClick={() => setUi(prev => ({ ...prev, rightTab: 'gate' }))}>闸门</button>
+              )}
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
               <button className="mini-btn" data-testid="analyze-all"
@@ -862,6 +905,16 @@ export default function App() {
           )}
           {!speclensOn && (
             <div className="right-tabs">
+              {/* 闸门是**独立**增强模块：SpecLens 关闭时也要能看到它的页签（R36） */}
+              {cfg.enhancements.gate.enabled && (
+                <>
+                  <button className={rightTab === 'diagram' ? 'tab active' : 'tab'}
+                          onClick={() => setUi(prev => ({ ...prev, rightTab: 'diagram' }))}>框图</button>
+                  <button className={rightTab === 'gate' ? 'tab active' : 'tab'}
+                          data-testid="gate-tab"
+                          onClick={() => setUi(prev => ({ ...prev, rightTab: 'gate' }))}>闸门</button>
+                </>
+              )}
               <span className="spacer" />
               <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
               <button className="mini-btn" data-testid="analyze-all"
@@ -945,6 +998,17 @@ export default function App() {
               />
             )
           })()}
+          {rightTab === 'gate' && (
+            <GateView
+              report={gateReport}
+              running={gateRunning}
+              strict={cfg.enhancements.gate.strict}
+              fileCount={Object.keys(files).filter(f => /\.(v|sv|svh|vh)$/i.test(f)).length}
+              hasSdc={false}
+              onRun={runGate}
+              onJump={onReveal}
+            />
+          )}
           {rightTab === 'speclens' && (
             <SpecLensView
               blocks={ui.speclensBlocks}

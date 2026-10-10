@@ -2243,6 +2243,141 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpCopy, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+
+  console.log('\n== RT-N30 结构闸门（rtl-gate 增强模块）：勾选 → 运行 → 点命中跳转（2026-10-01 新增） ==')
+  // 用户要求：把 rtl-gate 当成**增强模块**（像 SpecLens 一样在增强模块里勾选），手动点运行。
+  const tmpGate = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-gate-'))
+  try {
+    // 违规样例（与 gate 项目 examples/bad_all.sv 同源）：15 条规则都会命中
+    fs.writeFileSync(path.join(tmpGate, 'bad_all.sv'), [
+      'module bad_all_wrong_name (input logic clk_a, input logic clk_b, input logic ck1, input logic en,',
+      '                           input logic rst_n, input logic [7:0] d8, input logic [3:0] n4,',
+      '                           output logic captured, output logic [7:0] out8, output logic gated,',
+      '                           output logic [3:0] q4);',
+      '  logic data_a;',
+      '  logic unused_sig;',
+      '  logic nb_sig;',
+      '',
+      '  always @(posedge clk_a or negedge rst_n) begin',
+      '    if (!rst_n) data_a <= 1\'b0;',
+      '    else        data_a <= d8[0];',
+      '  end',
+      '',
+      '  always @(posedge clk_b) begin',
+      '    if (!rst_n) captured <= 1\'b0;',
+      '    else        captured <= data_a;',
+      '  end',
+      '',
+      '  always @(posedge ck1 or negedge rst_n) begin',
+      '    if (!rst_n) q4 = 4\'h0;',
+      '    else        q4 = n4;',
+      '  end',
+      '',
+      '  assign out8[7:0] = d8[3:0];',
+      '  assign y = d8[0] + d8[1] + d8[2] + d8[3] + d8[4] + d8[5];',
+      '  assign gated = clk_a & en;',
+      '  assign g = h;',
+      '  assign h = g;',
+      '  assign captured = d8[0];',
+      '',
+      '  always @(*) begin',
+      '    if (d8[0]) nb_sig <= 1\'b1;',
+      '  end',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await loadProject(tmpGate, 2500)
+
+    // ① 默认（增强模块未勾选）：右侧**不该有**闸门页签
+    const tabBefore = await page.evaluate(() => !!document.querySelector('[data-testid=gate-tab]'))
+    !tabBefore
+      ? ok('默认未勾选时右侧没有「闸门」页签（增强模块关闭＝零占用）')
+      : bad('未勾选却已经出现了闸门页签')
+
+    // ② 勾选增强模块：点状态栏的「闸门」指示灯（与 SpecLens 同一套开关）
+    await page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('.status-bar .indicator'))
+        .find(b => (b.textContent || '').includes('闸门'))
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(500)
+    const tabAfter = await page.evaluate(() => !!document.querySelector('[data-testid=gate-tab]'))
+    tabAfter
+      ? ok('勾选后右侧出现「闸门」页签（与 SpecLens 同一套增强模块开关）')
+      : bad('勾选后没有出现闸门页签')
+
+    // ③ 打开页签 → 点「运行闸门」
+    await page.click('[data-testid=gate-tab]')
+    await page.waitForTimeout(400)
+    await page.click('[data-testid=gate-run]')
+    await page.waitForFunction(() => !!document.querySelector('[data-testid=gate-verdict]'), null, { timeout: 20000 })
+    const verdict = await page.evaluate(() => ({
+      v: document.querySelector('[data-testid=gate-verdict]')?.textContent?.trim() ?? null,
+      counts: document.querySelector('[data-testid=gate-counts]')?.textContent?.trim() ?? null,
+      rules: Array.from(document.querySelectorAll('[data-testid^=gate-rule-]'))
+        .map(e => e.getAttribute('data-testid')),
+      chip: document.querySelector('[data-testid=gate-chip]')?.textContent?.trim() ?? null,
+    }))
+    verdict.v === 'FAIL' && /错误\s*\d+/.test(verdict.counts || '')
+      ? ok(`运行后给出结论与计数（${verdict.v}｜${verdict.counts}）`)
+      : bad(`闸门结论/计数不对（${JSON.stringify(verdict)}）`)
+    verdict.rules.includes('gate-rule-R2') && verdict.rules.includes('gate-rule-R14')
+      ? ok(`命中的规则被逐条列出（共 ${verdict.rules.length} 条，含 R2 CDC / R14 门控时钟）`)
+      : bad(`规则列表不对（${JSON.stringify(verdict.rules)}）`)
+    verdict.chip && /E|W|PASS/.test(verdict.chip)
+      ? ok(`状态栏出现闸门结果徽标（「${verdict.chip}」）`)
+      : bad(`状态栏没有闸门徽标（${verdict.chip}）`)
+
+    // ④ 点"有行号"的命中 → 跳到该文件该行
+    const gateBefore = await page.evaluate(() => ({
+      file: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
+      line: document.querySelector('.monaco-editor .active-line-number')?.textContent ?? null,
+    }))
+    await page.click('[data-testid=gate-hit-R1-0]')
+    await page.waitForTimeout(900)
+    const gateAfter = await page.evaluate(() => ({
+      file: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
+      line: document.querySelector('.monaco-editor .active-line-number')?.textContent ?? null,
+    }))
+    // ⚠ 不要以 `(` 开头写断言：ASI 会把它接到上一行（本仓踩过的坑），必须用一个具名变量
+    const jumped = (gateAfter.file || '').includes('bad_all.sv')
+      && !!gateAfter.line && gateAfter.line !== gateBefore.line
+    jumped
+      ? ok(`点命中跳到源码（${gateBefore.file}:${gateBefore.line} → ${gateAfter.file}:${gateAfter.line}）`)
+      : bad(`点命中没有跳转（${JSON.stringify({ gateBefore, gateAfter })}）`)
+
+    // ⑤ "文件级"命中（line=0）不可跳：按钮禁用
+    const fileLevelDisabled = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid=gate-hit-R3-0]')
+      return btn ? { disabled: btn.disabled, cls: btn.className } : null
+    })
+    fileLevelDisabled && fileLevelDisabled.disabled && fileLevelDisabled.cls.includes('filelevel')
+      ? ok('文件级命中（组合环，没有具体行号）标记为不可跳')
+      : bad(`文件级命中状态不对（${JSON.stringify(fileLevelDisabled)}）`)
+
+    // ⑥ 取消勾选 → 页签消失
+    await page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('.status-bar .indicator'))
+        .find(b => (b.textContent || '').includes('闸门'))
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(500)
+    const tabOff = await page.evaluate(() => ({
+      tab: !!document.querySelector('[data-testid=gate-tab]'),
+      diagram: !!document.querySelector('.diagram-svg'),
+    }))
+    !tabOff.tab && tabOff.diagram
+      ? ok('取消勾选后闸门页签消失、右侧回到框图（关闭时零占用）')
+      : bad(`取消勾选后表现不对（${JSON.stringify(tabOff)}）`)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1500)
+    fs.rmSync(tmpGate, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N30 执行异常：${e.message}`, '检查闸门增强模块开关 / 运行 / 跳转')
+    try { fs.rmSync(tmpGate, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

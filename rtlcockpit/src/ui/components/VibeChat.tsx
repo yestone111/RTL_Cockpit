@@ -66,6 +66,9 @@ interface Props {
   onProposeChange: (code: string, mode: 'replace' | 'append') => void
   onToggleSpeclens: () => void
   onToggleTokenStats: () => void
+  /** 结构闸门（rtl-gate）开关与最近一次结果 */
+  onToggleGate: () => void
+  gateSummary?: { errors: number; warns: number } | null
   onOpenConfig: () => void
 }
 
@@ -533,6 +536,8 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
           cfg={p.fullCfg}
           onToggleSpeclens={p.onToggleSpeclens}
           onToggleTokenStats={p.onToggleTokenStats}
+          onToggleGate={p.onToggleGate}
+          gateSummary={p.gateSummary}
           onOpenConfig={p.onOpenConfig}
         />
       )}

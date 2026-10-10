@@ -39,6 +39,7 @@ import {
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
 import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
 import { copyText } from '../src/core/clipboard'
+import { evaluateGate, GATE_RULES } from '../src/core/gate'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
 import { defaultConfig, loadConfig } from '../src/core/config'
@@ -2374,6 +2375,152 @@ function functionAnalysisChecks() {
  * 用户要求："vibe coding 中最好在每组对话后面增加一个复制按钮，能够一键复制内容"。
  * 两条路径（现代剪贴板 API / textarea+execCommand 兜底）都注入依赖，所以三种情况都能测。
  */
+/**
+ * 结构闸门（rtl-gate 移植版，2026-10-01，R36）。
+ *
+ * 移植自用户的 Python 项目 `rtl-gate v0.2`（15 条启发式结构检查）。
+ * 这里跑的是它自己的**双向验收**（`run_tests.py` 的口径）：
+ *   · 合规样例 `good_all.sv` → **15 条规则全部 0 命中**（不误报）；
+ *   · 违规样例 `bad_all.sv` → **每条规则都命中**（不漏报），且错误/告警数与 Python 侧一致
+ *     （python3 gate.py --json 的基准：ok=false、errors=8、warns=10）。
+ * 样例来源：rtl-gate 仓库 examples/（自写示例，无公司信息）。
+ */
+function gateChecks() {
+  console.log('== 结构闸门（rtl-gate 15 条）：双向验收对齐（R36） ==')
+  const GOOD = `// 合规样例：15 条规则全部通过（自写示例，无任何公司信息）
+module good_all (input logic clk_a, input logic clk_b, input logic rst_n,
+                 input logic din, input logic [7:0] d8,
+                 output logic captured, output logic [7:0] q8);
+  logic data_a, data_a_meta, data_a_sync;
+
+  always @(posedge clk_a or negedge rst_n) begin
+    if (!rst_n) data_a <= 1'b0;
+    else        data_a <= din;
+  end
+
+  always @(posedge clk_b or negedge rst_n) begin
+    if (!rst_n) begin
+      data_a_meta <= 1'b0;
+      data_a_sync <= 1'b0;
+    end else begin
+      data_a_meta <= data_a;      // 两级同步第 1 级
+      data_a_sync <= data_a_meta; // 两级同步第 2 级
+    end
+  end
+
+  always @(posedge clk_b or negedge rst_n) begin
+    if (!rst_n) captured <= 1'b0;
+    else        captured <= data_a_sync;
+  end
+
+  always @(posedge clk_a or negedge rst_n) begin
+    if (!rst_n) q8 <= 8'h00;
+    else        q8 <= d8;
+  end
+endmodule
+`
+  const SDC = `# 自写示例约束：只声明 clk_a / clk_b（故意不含 clk_c，用来触发覆盖率检查）
+create_clock -name clk_a -period 10.000 [get_ports clk_a]
+create_clock -name clk_b -period 20.000 [get_ports clk_b]
+`
+  const BAD = `// 违规样例：故意制造 15 类问题各一处（自写示例，无任何公司信息）
+module bad_all_wrong_name (input logic clk_a, input logic clk_b, input logic ck1, input logic en,
+                           input logic rst_n, input logic [7:0] d8, input logic [3:0] n4,
+                           output logic captured, output logic [7:0] out8, output logic gated,
+                           output logic [3:0] q4);
+  logic data_a;
+  logic unused_sig;      // R10 死信号（声明后从未使用）
+  logic nb_sig;
+
+  always @(posedge clk_a or negedge rst_n) begin       // 异步复位
+    if (!rst_n) data_a <= 1'b0;
+    else        data_a <= d8[0];
+  end
+
+  always @(posedge clk_b) begin                        // 同步复位 → R6 风格混用
+    if (!rst_n) captured <= 1'b0;
+    else        captured <= data_a;                    // R2 CDC 无两级同步
+  end
+
+  always @(posedge ck1 or negedge rst_n) begin         // R7 时钟名不规范
+    if (!rst_n) q4 = 4'h0;                             // R11 时序块内阻塞赋值
+    else        q4 = n4;
+  end
+
+  assign out8[7:0] = d8[3:0];                                     // R8 位宽不一致
+  assign y = d8[0] + d8[1] + d8[2] + d8[3] + d8[4] + d8[5];       // R1 长表达式
+  assign gated = clk_a & en;                                      // R14 门控时钟
+  assign g = h;                                                   // R3 组合环
+  assign h = g;
+  assign captured = d8[0];                                        // R9 多驱动
+
+  always @(*) begin                                    // R4 有 if 无 else ＋ R12 非阻塞赋值
+    if (d8[0]) nb_sig <= 1'b1;
+  end
+
+  always @(*) begin                                    // R13 if/else-if 链 6 级
+    if (n4 == 4'h0) q4 = 4'h1;
+    else if (n4 == 4'h1) q4 = 4'h2;
+    else if (n4 == 4'h2) q4 = 4'h3;
+    else if (n4 == 4'h3) q4 = 4'h4;
+    else if (n4 == 4'h4) q4 = 4'h5;
+    else if (n4 == 4'h5) q4 = 4'h6;
+  end
+endmodule
+`
+  const good = evaluateGate({ files: { 'good_all.sv': GOOD }, sdc: SDC })
+  check('规则表就是 15 条（R1…R15，id/severity 与 Python 侧一致）',
+    GATE_RULES.length === 15 && GATE_RULES[0].id === 'R1' && GATE_RULES[14].id === 'R15'
+      && GATE_RULES.filter(r => r.severity === 'error').length === 6,
+    JSON.stringify(GATE_RULES.map(r => `${r.id}:${r.severity}`)))
+  check('合规样例：结论 PASS，且 15 条规则全部 0 命中（不误报）',
+    good.ok && good.errors === 0 && good.warns === 0
+      && good.results.every(r => r.hits.length === 0 && !r.skipped),
+    JSON.stringify({ ok: good.ok, errors: good.errors, warns: good.warns,
+      hits: good.results.map(r => `${r.id}:${r.hits.length}`) }))
+
+  const bad = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC })
+  const hitMap = Object.fromEntries(bad.results.map(r => [r.id, r.hits.length]))
+  check('违规样例：结论 FAIL，错误/告警数与 Python 基准一致（errors=8 / warns=10）',
+    !bad.ok && bad.errors === 8 && bad.warns === 10,
+    JSON.stringify({ ok: bad.ok, errors: bad.errors, warns: bad.warns }))
+  check('违规样例：**15 条规则每条都命中**（不漏报），命中数与 Python 基准逐条一致',
+    bad.results.every(r => r.hits.length > 0)
+      && JSON.stringify(hitMap) === JSON.stringify({
+        R1: 1, R2: 1, R3: 2, R4: 1, R5: 1, R6: 1, R7: 1, R8: 1,
+        R9: 2, R10: 1, R11: 2, R12: 1, R13: 1, R14: 1, R15: 1,
+      }),
+    JSON.stringify(hitMap))
+  check('命中项带 file/line/msg（界面要能"点着跳到源码"）',
+    bad.results[0].hits[0].line > 0 && bad.results[0].hits[0].file === 'bad_all.sv'
+      && bad.results[0].hits[0].msg.length > 0,
+    JSON.stringify(bad.results[0].hits[0]))
+  check('组合环报的是"文件级"命中（line=0，界面上不可跳）',
+    bad.results.find(r => r.id === 'R3')!.hits.every(h => h.line === 0),
+    JSON.stringify(bad.results.find(r => r.id === 'R3')!.hits))
+
+  // SDC 缺失 → R5 如实标"跳过"且不计入错误数（沿用 Python 口径）
+  const noSdc = evaluateGate({ files: { 'bad_all.sv': BAD } })
+  const r5 = noSdc.results.find(r => r.id === 'R5')!
+  check('不给 SDC 时 R5 标 skipped 且不计入错误/告警（不会凭空报"时钟未约束"）',
+    r5.skipped && r5.hits[0].msg.includes('跳过')
+      && noSdc.errors === bad.errors - 1 && noSdc.warns === bad.warns,
+    JSON.stringify({ skipped: r5.skipped, msg: r5.hits[0]?.msg, errors: noSdc.errors, warns: noSdc.warns }))
+
+  // --only 与 --strict 语义（与 CLI 一致）
+  const only = evaluateGate({ files: { 'bad_all.sv': BAD }, sdc: SDC, only: ['R2'] })
+  check('only=[R2] 时只跑这一条规则', only.results.length === 1 && only.results[0].id === 'R2',
+    JSON.stringify(only.results.map(r => r.id)))
+  // 只触发 R15（模块名与文件名不一致 = warn）：默认算 PASS，严格模式下算 FAIL
+  const warnOnly = { 'mismatch_name.sv': 'module another_name (input wire clk_a);\nendmodule\n' }
+  const loose = evaluateGate({ files: warnOnly, sdc: SDC })
+  const tight = evaluateGate({ files: warnOnly, sdc: SDC, strict: true })
+  check('严格模式语义：只有告警时"默认 PASS / strict FAIL"（与 CLI 的 --strict 一致）',
+    loose.ok && loose.errors === 0 && loose.warns >= 1 && !tight.ok,
+    JSON.stringify({ loose: { ok: loose.ok, e: loose.errors, w: loose.warns },
+      tight: { ok: tight.ok, e: tight.errors, w: tight.warns } }))
+}
+
 async function clipboardChecks() {
   console.log('== 一键复制：两条路径 + 失败要如实（R34） ==')
   const calls: string[] = []
@@ -2976,6 +3123,7 @@ async function main() {
   flowViewChecks()
   mainlineChecks()
   functionAnalysisChecks()
+  gateChecks()
   await clipboardChecks()
   agentCapChecks()
   agentToolChecks()

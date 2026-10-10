@@ -7,6 +7,9 @@ interface Props {
   speclensRunning?: boolean
   onToggleSpeclens: () => void
   onToggleTokenStats: () => void
+  /** 结构闸门（rtl-gate）：开关 + 最近一次运行的错误/告警数（未跑过则为空） */
+  onToggleGate: () => void
+  gateSummary?: { errors: number; warns: number } | null
   onOpenConfig: () => void
 }
 
@@ -40,6 +43,27 @@ export default function StatusBar(p: Props) {
         onClick={p.onToggleTokenStats}
         tooltip="Token 用量统计（占位增强模块，验证扩展性）"
       />
+      <Indicator
+        on={p.cfg.enhancements.gate.enabled}
+        label="闸门"
+        onClick={p.onToggleGate}
+        tooltip={'结构闸门（rtl-gate）：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟等 15 条启发式检查，'
+          + '"管写法、不管时序"。当前'
+          + (p.cfg.enhancements.gate.enabled ? '开启' : '关闭')
+          + '，点击切换；'
+          + (p.gateSummary
+            ? `上次运行：错误 ${p.gateSummary.errors} ｜ 告警 ${p.gateSummary.warns}`
+            : '尚未运行')}
+      />
+      {p.cfg.enhancements.gate.enabled && p.gateSummary && (
+        <span className={`gate-chip ${p.gateSummary.errors > 0 ? 'err' : p.gateSummary.warns > 0 ? 'warn' : 'ok'}`}
+              data-testid="gate-chip"
+              title="结构闸门最近一次结果">
+          {p.gateSummary.errors > 0
+            ? `${p.gateSummary.errors}E`
+            : p.gateSummary.warns > 0 ? `${p.gateSummary.warns}W` : 'PASS'}
+        </span>
+      )}
       <span className="model-info" title="模型统一继承 DSH（v1.2 原则一）；DSH 接入后自动侦测">
         模型: {p.cfg.model.displayName}（{strong ? '强' : '弱'}）
       </span>

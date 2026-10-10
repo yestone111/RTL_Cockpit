@@ -22,6 +22,12 @@ export interface CockpitConfig {
   enhancements: {
     speclens: { enabled: boolean }
     tokenStats: { enabled: boolean }
+    /**
+     * 结构闸门（rtl-gate，2026-10-01，R36）：把"生成后、仿真前"的确定性结构检查
+     * （15 条启发式规则：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟…）接进来。
+     * 默认**关闭**（像 SpecLens 一样需要勾选）；关闭时零占用、不跑任何检查。
+     */
+    gate: { enabled: boolean; strict: boolean }
   }
   diagram: {
     followHighlight: 'same-file'       // 修 15：仅同文件实例
@@ -101,7 +107,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.7.2'
+export const CONFIG_VERSION = '1.7.3'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -126,7 +132,11 @@ export function defaultConfig(): CockpitConfig {
       top: 'tb_smoke',
     },
     // 1.6.0 起 tokenStats 默认开启（评审 4.3：让用户对 AI 改码的上下文规模有感知）
-    enhancements: { speclens: { enabled: false }, tokenStats: { enabled: true } },
+    enhancements: {
+      speclens: { enabled: false },
+      tokenStats: { enabled: true },
+      gate: { enabled: false, strict: false },
+    },
     diagram: {
       followHighlight: 'same-file', overviewInitial: 'top-only', nodeLimit: 400,
       groupSize: 20, clockDomainColor: true, clockTree: true, resetTree: true,
@@ -235,7 +245,7 @@ export function saveConfig(cfg: CockpitConfig): void {
 
 /** UI 状态（修 13：与配置分离；对应 .rtlcockpit/state/） */
 export interface UiState {
-  rightTab: 'diagram' | 'speclens'
+  rightTab: 'diagram' | 'speclens' | 'gate'
   scheduleExpanded: boolean
   tickerCollapsed: boolean
   expandedNodes: string[]
