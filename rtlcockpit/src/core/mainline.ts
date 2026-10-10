@@ -34,12 +34,22 @@ export function classifySignalRole(name: string): SignalRole {
   const isReset = /(^|_)rst|(^|_)reset|resetn/.test(s)
   if (isReset) return 'reset'
   if (isClock) return 'clock'
+  /**
+   * 数据通路**优先**（2026-10-01，R43）：用户口径 —— "信号名称中含有 data 的，不管输入还是输出，
+   * 都分到数据通路这一组"。
+   *
+   * 旧实现里这条判据排在"配置/控制"与"握手"之后，于是 `data_en`（被 `_en$` 截走）、
+   * `data_n`（被 `_n$` 截走）、`o_data_valid`（被 `valid` 截走）这些**名字里明明有 data** 的信号
+   * 都掉进了别的组，看起来像"含 data 的信号丢了"。
+   * 现在只要名字含 `data` 就归数据通路（时钟/复位仍优先，避免 `*_rstn` 被误归）。
+   */
+  if (/data/.test(s)) return 'data'
   // 配置/控制参数
   if (/(^|_)cfg|config|(^|_)mode|threshold|(^|_)param|(^|_)sel$|(^|_)en$|enable|(^|_)addr|(^|_)size|(^|_)num|_n$/.test(s)) {
     return 'config'
   }
-  // 数据主线：名字里带 data / din / dout / payload / wdata / rdata
-  if (/data|payload|(^|_)din|(^|_)dout|(^|_)wdata|(^|_)rdata/.test(s)) return 'data'
+  // 数据主线（其余常见的"数据味"命名：din / dout / payload / wdata / rdata）
+  if (/payload|(^|_)din|(^|_)dout|(^|_)wdata|(^|_)rdata/.test(s)) return 'data'
   // 握手/流控
   if (/valid|ready|(^|_)sof|(^|_)eof|(^|_)last|token|strobe|(^|_)ack|(^|_)req|(^|_)we$|(^|_)re$/.test(s)) {
     return 'handshake'
@@ -171,12 +181,25 @@ export function splitSignalsByRole<T extends { name: string; typeText?: string |
   const others: T[] = []
   for (const s of signals) {
     const role = classifySignalRole(s.name)
-    // 顺序：时钟 → 复位 → 捆（自定义类型）→ 数据主线 → 其它（同一根信号只进一组）
+    // 顺序：时钟 → 复位 → 捆（自定义类型）→ 数据主线 → 其它
     if (role === 'clock') clock.push(s)
     else if (role === 'reset') reset.push(s)
     // ⚠ 只用声明的**类型**判断，不能拿整条声明兜底：`decl` 里含信号名自己，
     //    会把每个 1-bit 的 wire 都判成"自定义类型"（R41 实测踩到：8 个普通信号被归进捆里）
-    else if (isBundleSignal(s.typeText)) bundle.push(s)
+    else if (isBundleSignal(s.typeText)) {
+      bundle.push(s)
+      /**
+       * 捆信号**同时**进数据主线（2026-10-01，R44，用户口径）：
+       * "一捆信号里的有数据主线因素的话，也请把一捆信号同时也纳入到数据主线中" ——
+       * 判"有数据主线因素"＝ 名字或**类型名**里带 data/payload/din/dout/wdata/rdata
+       * （例如 `t_rt_data_pl i_rt_data` / `i_payload_pl`）。
+       * 注意这是**唯一允许的重叠**：同一根信号可同时出现在「捆信号」与「数据主线」两组。
+       */
+      const typeName = (s.typeText ?? '').toLowerCase()
+      if (isMainline(classifySignalRole(s.name)) || /data|payload|(^|_)din|(^|_)dout|wdata|rdata/.test(typeName)) {
+        mainline.push(s)
+      }
+    }
     else if (isMainline(role)) mainline.push(s)
     else others.push(s)
   }

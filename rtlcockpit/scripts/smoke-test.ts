@@ -2015,10 +2015,14 @@ function mainlineChecks() {
     .map(([n, want]) => `${n}: 期望 ${want} 得到 ${classifySignalRole(n)}`)
   check(`信号角色按名字判定正确（${cases.length} 个用例：data/clock/reset/config/handshake/other）`,
     wrong.length === 0, wrong.join('；'))
-  check('配置里带 data 的不会被误判成主线（如 cfg_data_width）',
-    classifySignalRole('cfg_data_width') === 'config', classifySignalRole('cfg_data_width'))
-  check('复位里带 data 的不会被误判（如 rst_data_n）',
-    classifySignalRole('rst_data_n') === 'reset', classifySignalRole('rst_data_n'))
+  // 口径变更（R43，用户明确要求）：**名字含 data 的一律进数据通路**，
+  // 所以 `cfg_data_width` 这类"配置里带 data"的名字现在也归数据通路（旧断言按新口径改写）。
+  check('口径变更：含 data 的配置名（cfg_data_width）也进数据通路 —— 按用户"名字含 data 就归数据通路"',
+    classifySignalRole('cfg_data_width') === 'data', classifySignalRole('cfg_data_width'))
+  check('**不含 data** 的配置信号仍归配置（cfg_width / cfg_mode / i_sel）',
+    classifySignalRole('cfg_width') === 'config' && classifySignalRole('cfg_mode') === 'config'
+      && classifySignalRole('i_sel') === 'config',
+    JSON.stringify([classifySignalRole('cfg_width'), classifySignalRole('cfg_mode'), classifySignalRole('i_sel')]))
 
   // ② 真实工程的那 4 级链：给同样的 4 个实例与 3 条数据边，应得到 level 0/1/2/3
   const inst = ['i_ep_msg_demux', 'i_ep_act_ingress', 'i_tc_quad', 'i_ep_up_result', 'i_ep_cfg_regs']
@@ -2565,21 +2569,38 @@ function signalGroupChecks() {
     { name: 'i_act_data', typeText: '[255:0]' },           // 位宽向量 → 数据主线，不是捆
     { name: 'o_rt_ready', typeText: 'wire' },              // 其它
     { name: 'state', typeText: 'state_t' },                // 自定义类型 → 捆
+    { name: 'i_rt_data', typeText: 't_rt_data_pl' },       // 捆 + 数据主线（类型名带 data）
+    { name: 'i_payload_pl', typeText: 't_ffn_pl_route' },  // 捆 + 数据主线（名字带 payload）
   ]
   const g = splitSignalsByRole(sigs)
   check('时钟单独成组（i_clk / clk_div2）',
     g.clock.map(s => s.name).join(',') === 'i_clk,clk_div2', JSON.stringify(g.clock.map(s => s.name)))
   check('复位单独成组（i_rstn / rst_sync_n）',
     g.reset.map(s => s.name).join(',') === 'i_rstn,rst_sync_n', JSON.stringify(g.reset.map(s => s.name)))
+  // R44 起"捆"组可能同时进数据主线，这里只要求这些自定义类型信号**都在**捆组里
   check('"一捆信号"（声明类型是**用户自定义类型**，如 t_ffn_pl_route / state_t）单独成组',
-    g.bundle.map(s => s.name).join(',') === 'i_rt_pl,state', JSON.stringify(g.bundle.map(s => s.name)))
+    ['i_rt_pl', 'state'].every(n => g.bundle.some(s => s.name === n)),
+    JSON.stringify(g.bundle.map(s => s.name)))
   check('位宽向量不算"捆"：i_act_data[255:0] 仍在数据主线里',
     g.mainline.some(s => s.name === 'i_act_data') && !g.bundle.some(s => s.name === 'i_act_data'),
     JSON.stringify({ mainline: g.mainline.map(s => s.name), bundle: g.bundle.map(s => s.name) }))
-  check('五组互斥且不丢信号（每组之和 = 输入数）',
-    g.clock.length + g.reset.length + g.bundle.length + g.mainline.length + g.others.length === sigs.length
+  check('每个信号至少进一组（不丢信号）',
+    sigs.every(s => [g.clock, g.reset, g.bundle, g.mainline, g.others]
+      .some(list => list.some(x => x.name === s.name)))
       && g.others.some(s => s.name === 'o_rt_ready'),
     JSON.stringify({ c: g.clock.length, r: g.reset.length, b: g.bundle.length, m: g.mainline.length, o: g.others.length }))
+  // R44：捆信号若带数据主线因素 → **同时**进数据主线（唯一允许的重叠）
+  check('捆信号带数据主线因素时**同时**进数据主线（名字带 payload / 类型名带 data）',
+    g.bundle.some(s => s.name === 'i_payload_pl') && g.mainline.some(s => s.name === 'i_payload_pl')
+      && g.bundle.some(s => s.name === 'i_rt_data') && g.mainline.some(s => s.name === 'i_rt_data'),
+    JSON.stringify({ bundle: g.bundle.map(s => s.name), mainline: g.mainline.map(s => s.name) }))
+  check('不带数据主线因素的捆信号**不**进数据主线（i_rt_pl / state）',
+    !g.mainline.some(s => s.name === 'i_rt_pl') && !g.mainline.some(s => s.name === 'state'),
+    JSON.stringify(g.mainline.map(s => s.name)))
+  check('重叠只发生在「捆 ∩ 数据主线」之间（时钟/复位/其它不与主线重叠）',
+    g.clock.every(s => !g.mainline.some(x => x.name === s.name))
+      && g.reset.every(s => !g.mainline.some(x => x.name === s.name))
+      && g.others.every(s => !g.mainline.some(x => x.name === s.name)))
   // ⚠ 只用 typeText 判断：拿整条声明兜底会把每个普通 wire 都当"自定义类型"（本轮实测踩到）
   const noType = splitSignalsByRole([{ name: 'i_plain', decl: 'input wire i_plain' }])
   check('没有类型信息时不误判为"捆"（拿 decl 兜底会把信号名自己当类型名）',
@@ -2613,6 +2634,21 @@ function signalGroupChecks() {
       idx2.find(x => x.name === 'i_ep_base')?.typeText === '[6:0]'
         && !isBundleSignal(idx2.find(x => x.name === 'i_ep_base')?.typeText),
       JSON.stringify(idx2.find(x => x.name === 'i_ep_base')))
+  }
+
+  // R43：名字含 data 的**一律**进数据通路（输入输出都算），不被配置/握手分支截走
+  {
+    const cases = ['i_act_data', 'o_x_wr_data', 'data_en', 'o_data_valid', 'i_data_n',
+      'wr_data_sel', 'data_mode', 'rdata_buf', 'wdata_q']
+    const bad = cases.filter(n => classifySignalRole(n) !== 'data')
+    check('名字含 data 的信号一律归入数据通路（含 _en/_n/valid/sel/mode 等后缀）',
+      bad.length === 0, `未归入：${bad.join(',')}`)
+    check('时钟/复位仍优先：含 data 的时钟复位不会掉进数据通路',
+      classifySignalRole('data_clk') === 'clock' && classifySignalRole('data_rst_n') === 'reset',
+      JSON.stringify({ clk: classifySignalRole('data_clk'), rst: classifySignalRole('data_rst_n') }))
+    check('没有 data 的握手/配置信号不受影响（i_valid 仍是握手、i_cfg_mode 仍是配置）',
+      classifySignalRole('i_valid') === 'handshake' && classifySignalRole('i_cfg_mode') === 'config',
+      JSON.stringify({ v: classifySignalRole('i_valid'), c: classifySignalRole('i_cfg_mode') }))
   }
 
   check('isBundleSignal 判据：[255:0] / wire / reg 都不算，typedef 名才算',

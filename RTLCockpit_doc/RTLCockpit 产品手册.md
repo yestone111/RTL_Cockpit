@@ -371,7 +371,7 @@ npm run preview      # 预览生产构建
 | **时钟** | 名字含 `clk/clock` | `i_clk`、`clk_div2` |
 | **复位** | 名字形如 `*rst*`（`^\|_rst`）/`*reset*` | `i_rstn`、`rst_sync_n` |
 | **捆信号（自定义类型）** | 声明的**类型**是用户自定义类型（结构体/typedef，含 `pkg::t` 形式），如 `input t_ffn_pl_route i_rt_pl` | `i_rt_pl`、`state_t` 类型的信号 |
-| **数据主线** | 名字带 `data/din/dout/…`（详见"主线判定"）| `i_act_data`、`o_x_wr_data` |
+| **数据主线** | 名字**含 `data`**（不管输入输出）、或带 `din/dout/payload/wdata/rdata`；**捆信号**若名字或类型名含这些词，也**同时**出现在本组 | `i_act_data`、`o_x_wr_data`、`data_en` |
 | **其它信号** | 以上都不是 | 控制/状态/调试信号 |
 
 > 端口声明若是用户自定义类型（如 `input t_ffn_pl_route i_rt_pl`），解析器会把它当**信号**取出并归入「捆」组
