@@ -361,6 +361,16 @@ body {
 .config-form { flex: 1; overflow-y: auto; padding: 14px 18px; }
 /* 配置项里"主开关 + 右侧联动选项"（R37）：同一个 cfg-field 内并排 */
 /* 闸门规则列表（R38）：小标题 + 数字输入框 */
+/* 审核面板里的闸门块（R39）：紧凑、带警示底色 */
+/* 全工程体检浮层（R39）：覆盖在右侧面板之上、可关闭 */
+.gate-overlay { position: absolute; inset: 0; background: #fff; z-index: 30;
+  display: flex; flex-direction: column; box-shadow: 0 0 18px rgba(0,0,0,.12); }
+.gate-overlay-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  border-bottom: 1px solid #ececf2; background: #fafafc; }
+.gate-overlay-sub { font-size: 10.5px; color: #8a93a3; }
+.review-gate { border-top: 1px solid #f0d9d9; background: #fffafa; }
+.gate-compact-head { padding: 6px 8px; font-weight: 600; color: #a33; font-size: 12px; }
+.gate-view .gate-list::-webkit-scrollbar { width: 8px; }
 .cfg-subhead { margin: 8px 0 2px; font-size: 11.5px; font-weight: 600; color: #4a5361;
   border-bottom: 1px dashed #e6e6ec; padding-bottom: 3px; }
 .cfg-num { width: 52px; font-family: ui-monospace, monospace; font-size: 11.5px;

@@ -23,6 +23,12 @@ interface Props {
   onRun: () => void
   /** 跳到某文件某行；line <= 0 表示"文件级"命中，不可跳 */
   onJump: (file: string, line: number) => void
+  /**
+   * 紧凑模式（2026-10-01，R39）：内嵌到 **AI 修改审核面板**里用 ——
+   * 闸门是"AI 输出前的一道约束"，不该占用右侧框图的位置，所以不显示工具栏/运行按钮，
+   * 只把"这份改动触犯了哪些规则"列出来。
+   */
+  compact?: boolean
 }
 
 function SeverityBadge(props: { severity: 'error' | 'warn'; count: number }) {
@@ -35,6 +41,7 @@ function SeverityBadge(props: { severity: 'error' | 'warn'; count: number }) {
 
 export default function GateView(p: Props) {
   const [showAll, setShowAll] = useState(false)
+  const compact = p.compact === true
 
   /** 只显示有命中的规则（默认）；"显示全部"时连通过的规则一起列，便于确认"跑过了" */
   const rows = useMemo(() => {
@@ -46,6 +53,7 @@ export default function GateView(p: Props) {
 
   return (
     <div className="gate-view" data-testid="gate-view">
+      {!compact && (
       <div className="gate-toolbar">
         <button className="mini-btn primary" data-testid="gate-run"
                 disabled={p.running}
@@ -70,16 +78,27 @@ export default function GateView(p: Props) {
           {showAll ? '只显示命中' : '显示全部 15 条'}
         </button>
       </div>
+      )}
 
+      {!compact && (
       <div className="gate-meta">
         {p.report
           ? <>检查了 <b>{p.fileCount}</b> 个 RTL 文件{totalHits > 0 ? `，共 ${totalHits} 处命中` : ''}
             {p.hasSdc ? '（含 SDC 时钟覆盖率）' : '（未提供 SDC → R5 已跳过）'}</>
           : '点「运行闸门」开始。它管写法（结构/规范），时序结果仍看 STA。'}
       </div>
+      )}
 
       {p.report && rows.length === 0 && (
         <p className="gate-empty" data-testid="gate-clean">✅ 15 条规则全部通过（无命中）</p>
+      )}
+
+      {compact && p.report && (
+        <div className="gate-compact-head" data-testid="gate-compact-head">
+          {p.report.ok
+            ? '⛔ 闸门：这份改动通过（15 条结构规则）'
+            : `⛔ 闸门：这份改动有 ${p.report.errors} 个错误级 / ${p.report.warns} 个告警级问题`}
+        </div>
       )}
 
       <div className="gate-list">

@@ -7,6 +7,8 @@
 //   不同意 → 保持原文，回到普通编辑器，无任何底色
 
 import { useEffect, useMemo, useRef } from 'react'
+import type { GateReport } from '../../core/gate'
+import GateView from './GateView'
 import { setupMonaco, languageOfFile, monaco } from '../monaco/setup'
 import { diffLines } from '../../core/diff'
 
@@ -16,6 +18,17 @@ interface Props {
   proposed: string
   onApprove: () => void
   onReject: () => void
+  /**
+   * 结构闸门对**这份待审改动**的检查结果（R39）：
+   * 闸门是"AI 输出前的一道约束" —— AI 给出改动 → 闸门先过一遍 → 你在这一屏就能看到它触犯了什么。
+   * 未开启闸门时为 null（不显示这一节）。
+   */
+  gateReport?: GateReport | null
+  /**
+   * 闸门是否**拦住**这次采纳（严格模式 + 有 error 级问题）——
+   * 按钮禁用并说明原因：这才是"闸门"的字面意义（R39）。
+   */
+  gateBlocksApprove?: boolean
 }
 
 export default function CodeReview(p: Props) {
@@ -76,12 +89,32 @@ export default function CodeReview(p: Props) {
           不同意修改
         </button>
         <button className="mini-btn approve"
-                title="采纳修改，写入文件（无底色标注）"
+                data-testid="review-approve"
+                disabled={p.gateBlocksApprove === true}
+                title={p.gateBlocksApprove
+                  ? `闸门拦住了：这份改动有 ${p.gateReport?.errors ?? 0} 个错误级问题（严格模式）。`
+                    + '先让 AI 改、或手动改，也可以关掉「闸门严格模式」后再采纳'
+                  : '采纳修改，写入文件（无底色标注）'}
                 onClick={p.onApprove}>
-          同意修改
+          {p.gateBlocksApprove ? '闸门拦住（不可采纳）' : '同意修改'}
         </button>
       </div>
       <div ref={hostRef} className="review-host" />
+      {/* 闸门 = "AI 输出前的一道约束"（R39）：这份待审改动触犯了哪些结构规则，在这里先看到 */}
+      {p.gateReport && !p.gateReport.ok && (
+        <div className="review-gate" data-testid="review-gate">
+          <GateView
+            compact
+            report={p.gateReport}
+            running={false}
+            strict={false}
+            fileCount={1}
+            hasSdc={true}
+            onRun={() => {}}
+            onJump={() => {}}
+          />
+        </div>
+      )}
     </div>
   )
 }

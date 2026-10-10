@@ -9,6 +9,8 @@ interface Props {
   onToggleTokenStats: () => void
   /** 结构闸门（rtl-gate）：开关 + 最近一次运行的错误/告警数（未跑过则为空） */
   onToggleGate: () => void
+  /** 打开「全工程体检」浮层（只在闸门开启时显示按钮）——R39：不占右侧框图位置 */
+  onOpenGatePanel?: () => void
   gateSummary?: { errors: number; warns: number } | null
   onOpenConfig: () => void
 }
@@ -63,6 +65,13 @@ export default function StatusBar(p: Props) {
             ? `${p.gateSummary.errors}E`
             : p.gateSummary.warns > 0 ? `${p.gateSummary.warns}W` : 'PASS'}
         </span>
+      )}
+      {p.cfg.enhancements.gate.enabled && (
+        <button className="mini-btn gate-scan" data-testid="gate-open"
+                title="全工程体检：对整个工程跑一遍 15 条结构规则（浮层显示，看完关掉）"
+                onClick={() => p.onOpenGatePanel?.()}>
+          🧱 体检
+        </button>
       )}
       <span className="model-info" title="模型统一继承 DSH（v1.2 原则一）；DSH 接入后自动侦测">
         模型: {p.cfg.model.displayName}（{strong ? '强' : '弱'}）

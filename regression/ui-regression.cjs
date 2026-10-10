@@ -2244,153 +2244,288 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   }
 
 
-  console.log('\n== RT-N30 结构闸门（rtl-gate 增强模块）：勾选 → 运行 → 点命中跳转（2026-10-01 新增） ==')
-  // 用户要求：把 rtl-gate 当成**增强模块**（像 SpecLens 一样在增强模块里勾选），手动点运行。
+  console.log('\n== RT-N30 闸门 = AI 输出前的约束（审核面板内嵌 + 全工程体检浮层） ==')
+  // 用户口径：闸门是"vibe coding 过程中输出前增加的一个约束"，**不占右侧框图位置**；
+  // 严格模式下要**真的拦住**「同意修改」；检查范围＝这份改动（含它 include 的头文件）。
   const tmpGate = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-gate-'))
   try {
-    // 违规样例（与 gate 项目 examples/bad_all.sv 同源）：15 条规则都会命中
+    fs.writeFileSync(path.join(tmpGate, 'inc_defs.vh'), '`define RT_N30_W 8\n')
     fs.writeFileSync(path.join(tmpGate, 'bad_all.sv'), [
-      'module bad_all_wrong_name (input logic clk_a, input logic clk_b, input logic ck1, input logic en,',
-      '                           input logic rst_n, input logic [7:0] d8, input logic [3:0] n4,',
-      '                           output logic captured, output logic [7:0] out8, output logic gated,',
-      '                           output logic [3:0] q4);',
-      '  logic data_a;',
-      '  logic unused_sig;',
-      '  logic nb_sig;',
-      '',
-      '  always @(posedge clk_a or negedge rst_n) begin',
-      '    if (!rst_n) data_a <= 1\'b0;',
-      '    else        data_a <= d8[0];',
-      '  end',
-      '',
-      '  always @(posedge clk_b) begin',
-      '    if (!rst_n) captured <= 1\'b0;',
-      '    else        captured <= data_a;',
-      '  end',
-      '',
-      '  always @(posedge ck1 or negedge rst_n) begin',
-      '    if (!rst_n) q4 = 4\'h0;',
-      '    else        q4 = n4;',
-      '  end',
-      '',
-      '  assign out8[7:0] = d8[3:0];',
-      '  assign y = d8[0] + d8[1] + d8[2] + d8[3] + d8[4] + d8[5];',
+      'module bad_all_wrong_name (input logic clk_a, input logic en, output logic gated);',
       '  assign gated = clk_a & en;',
-      '  assign g = h;',
-      '  assign h = g;',
-      '  assign captured = d8[0];',
-      '',
-      '  always @(*) begin',
-      '    if (d8[0]) nb_sig <= 1\'b1;',
-      '  end',
       'endmodule',
       '',
     ].join('\n'))
-    await loadProject(tmpGate, 2500)
-
-    // ① 默认（增强模块未勾选）：右侧**不该有**闸门页签
-    const tabBefore = await page.evaluate(() => !!document.querySelector('[data-testid=gate-tab]'))
-    !tabBefore
-      ? ok('默认未勾选时右侧没有「闸门」页签（增强模块关闭＝零占用）')
-      : bad('未勾选却已经出现了闸门页签')
-
-    // ①b 增强模块里的**论文编号**与「严格模式」位置（R37，用户要求）
-    //    · 功能名后面要带论文编号（如「结构闸门（2610.11030）」）；
-    //    · 「严格模式」是打开闸门**之后**的选项 → 要在开关**右侧同一行**，不能另起一行在正下方。
-    await page.evaluate(() => {
-      const gear = document.querySelector('.status-bar .gear')
-      gear?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    const VIOLATING = [
+      '`include "inc_defs.vh"',
+      'module ai_new (input logic clk, input logic en, input logic [7:0] d8, output logic gated);',
+      '  assign gated = clk & en;',
+      '  assign y = d8[0] + d8[1] + d8[2] + d8[3] + d8[4] + d8[5];',
+      'endmodule',
+      '',
+    ].join('\n')
+    const fnPattern = '**/api/rtlcockpit/vibe/chat/stream'
+    await page.route(fnPattern, async route => {
+      await route.fulfill({
+        status: 200, headers: { 'Content-Type': 'application/x-ndjson', 'X-RTLCockpit-Mode': 'in-process' },
+        body: ndjsonFrames([{ type: 'delta', text: '```verilog\n' + VIOLATING + '```\n' }, { type: 'done' }]),
+      })
     })
-    await page.waitForTimeout(600)
-    // ⚠ 配置页有分页签：「增强模块」那些行要先切到 C 页签才会渲染
-    await page.evaluate(() => {
-      const tabs = Array.from(document.querySelectorAll('.config-page button, .config-page .tab, .config-page [role=tab]'))
-      const t = tabs.find(b => (b.textContent || '').includes('增强模块'))
-      t?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-    })
-    await page.waitForTimeout(400)
-    const cfgGate = await page.evaluate(() => {
-      const rows = Array.from(document.querySelectorAll('.cfg-row'))
-      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
-        ?? rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('闸门'))
-      if (!row) return null
-      const boxes = Array.from(row.querySelectorAll('input[type=checkbox]'))
-      const enable = boxes[0]
-      const strict = boxes[1] ?? null
-      const label = row.querySelector('.cfg-label')?.textContent?.trim() ?? ''
-      const inline = !!row.querySelector('[data-testid=gate-strict-inline]')
-      const r = (el) => (el ? el.getBoundingClientRect() : null)
-      const er = r(enable)
-      const sr = r(strict)
+    await loadProject(tmpGate, 2000)
+    const tabCount = () => page.evaluate(() => document.querySelectorAll('[data-testid=gate-tab]').length)
+    const diagramShown = () => page.evaluate(() => !!document.querySelector('.diagram-svg'))
+    const setGate = (on) => page.evaluate((want) => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+      cfg.enhancements = cfg.enhancements || {}
+      cfg.enhancements.gate = { ...(cfg.enhancements.gate || {}), enabled: want, strict: want }
+      localStorage.setItem(key || 'rtlcockpit.config', JSON.stringify(cfg))
+    }, on)
+    const proposeChange = async () => {
+      await page.fill('.vibe-input textarea', 'RT-N30 给我一份新代码')
+      await page.click('.vibe-input .mini-btn.primary')
+      await page.waitForFunction(() => {
+        const b = document.querySelector('.vibe-input .mini-btn.primary')
+        return b && b.textContent.includes('发送')
+      }, null, { timeout: 60000 })
+      await page.waitForTimeout(500)
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.code-mini'))
+          .find(b => (b.textContent || '').includes('替换当前文件'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(900)
+    }
+    const dismissReview = async (label) => {
+      await page.evaluate((txt) => {
+        Array.from(document.querySelectorAll('.review-header button'))
+          .find(b => (b.textContent || '').includes(txt))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      }, label)
+      await page.waitForTimeout(500)
+    }
+
+    // ① 闸门关闭：审核面板里没有闸门块（零占用），右侧始终是框图
+    await proposeChange()
+    const offBlock = await page.evaluate(() => !!document.querySelector('[data-testid=review-gate]'))
+    !offBlock && (await diagramShown()) && (await tabCount()) === 0
+      ? ok('未开启闸门：审核面板无闸门块，右侧就是框图（零占用）')
+      : bad(`未开启闸门却出现闸门痕迹（block=${offBlock}）`)
+    await dismissReview('不同意')
+
+    // ② 开启闸门（同时开严格模式）：AI 改动被闸门拦下 → 列出具体规则
+    await setGate(true)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2000)
+    await proposeChange()
+    const onBlock = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid=review-gate]')
       return {
-        label, inline, boxes: boxes.length,
-        sameRow: !!(er && sr) && Math.abs(er.top - sr.top) < 12,
-        strictRight: !!(er && sr) && sr.left > er.left,
-        rowsWithGate: rows.filter(x => (x.querySelector('.cfg-label')?.textContent ?? '').includes('闸门')).length,
+        present: !!el,
+        head: document.querySelector('[data-testid=gate-compact-head]')?.textContent?.trim() ?? null,
+        rules: Array.from(document.querySelectorAll('[data-testid^=gate-rule-]')).map(e => e.getAttribute('data-testid')),
+        approveDisabled: document.querySelector('[data-testid=review-approve]')?.disabled ?? null,
       }
     })
-    cfgGate && cfgGate.label.includes('2610.11030')
-      ? ok(`增强模块的功能名后带论文编号（「${cfgGate.label}」）`)
-      : bad(`增强模块没标论文编号（${JSON.stringify(cfgGate)}）`)
-    // 该行的勾选框 / 严格模式控件（先勾上闸门：严格模式是"打开之后"才出现的选项）
-    const clickGateBox = () => page.evaluate(() => {
-      const rows = Array.from(document.querySelectorAll('.cfg-row'))
-      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
-      const box = row?.querySelector('input[type=checkbox]')
-      box?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    onBlock.present && /错误级/.test(onBlock.head || '')
+      ? ok(`AI 改动先过闸门并说明问题（「${onBlock.head}」）`)
+      : bad(`审核面板里没有闸门结果（${JSON.stringify(onBlock)}）`)
+    onBlock.rules.includes('gate-rule-R14') && onBlock.rules.includes('gate-rule-R1')
+      ? ok(`闸门指出具体规则（${onBlock.rules.length} 条，含 R14 门控时钟与 R1 长表达式）`)
+      : bad(`闸门没有列出具体规则（${JSON.stringify(onBlock.rules)}）`)
+    onBlock.approveDisabled === true
+      ? ok('严格模式下闸门**真的拦住**：有 error 级问题时「同意修改」被禁用')
+      : bad(`严格模式下没有拦住采纳（disabled=${onBlock.approveDisabled}）`)
+    ;(await tabCount()) === 0 && (await diagramShown())
+      ? ok('闸门检查期间右侧**仍是框图**（不占页签、不影响框图）')
+      : bad('闸门占用了右侧位置')
+    // 关掉严格模式 → 只提示、不拦（同一份改动）
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = JSON.parse(localStorage.getItem(key) || '{}')
+      cfg.enhancements.gate.strict = false
+      localStorage.setItem(key, JSON.stringify(cfg))
     })
-    const readStrict = () => page.evaluate(() => {
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(2000)
+    await proposeChange()
+    const looseBlock = await page.evaluate(() => ({
+      present: !!document.querySelector('[data-testid=review-gate]'),
+      approveDisabled: document.querySelector('[data-testid=review-approve]')?.disabled ?? null,
+    }))
+    looseBlock.present && looseBlock.approveDisabled === false
+      ? ok('关掉严格模式后：仍然提示问题，但**不再拦住**采纳（判断权留给用户）')
+      : bad(`非严格模式下表现不对（${JSON.stringify(looseBlock)}）`)
+    await dismissReview('不同意')
+
+    // ③ 全工程体检是**浮层**：能开、能关，关掉后框图还在
+    //    入口在**状态栏**（R39：不放在右侧页签行 —— 那行会因 SpecLens 开关而走不同分支）
+    // ⚠ 状态栏在 Vibe 面板**内部**：前面的用例可能把面板折叠了（折叠后状态栏不渲染），
+    //   这里先把面板恢复成展开（uiState 是持久化的，改完刷新即可）。
+    const collapsed = await page.evaluate(() => !document.querySelector('.status-bar'))
+    if (collapsed) {
+      await page.evaluate(() => {
+        const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('ui'))
+        const st = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+        st.vibeCollapsed = false
+        if (key) localStorage.setItem(key, JSON.stringify(st))
+      })
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+      await page.waitForTimeout(1800)
+    }
+    const gateState = await page.evaluate(() => {
+      const ind = Array.from(document.querySelectorAll('.status-bar .indicator'))
+        .find(b => (b.textContent || '').includes('闸门'))
+      return {
+        text: ind?.textContent?.trim() ?? null,
+        hasOpen: !!document.querySelector('[data-testid=gate-open]'),
+      }
+    })
+    if (!gateState.hasOpen && (gateState.text || '').includes('已关闭')) {
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.status-bar .indicator'))
+          .find(b => (b.textContent || '').includes('闸门'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(700)
+    }
+    const entryOk = await page.evaluate(() => !!document.querySelector('[data-testid=gate-open]'))
+    entryOk
+      ? ok('闸门开启后状态栏出现「体检」入口（不依赖右侧页签行）')
+      : bad(`状态栏没有体检入口（${JSON.stringify(gateState)}）`)
+    await page.evaluate(() => {
+      document.querySelector('[data-testid=gate-open]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1800)
+    const overlay = await page.evaluate(() => ({
+      open: !!document.querySelector('[data-testid=gate-overlay]'),
+      verdict: document.querySelector('[data-testid=gate-verdict]')?.textContent?.trim() ?? null,
+      counts: document.querySelector('[data-testid=gate-counts]')?.textContent?.trim() ?? null,
+    }))
+    overlay.open && overlay.verdict
+      ? ok(`「🧱 闸门体检」打开浮层并给出全工程结论（${overlay.verdict}｜${overlay.counts}）`)
+      : bad(`闸门体检浮层没有打开（${JSON.stringify(overlay)}）`)
+    await page.evaluate(() => {
+      Array.from(document.querySelectorAll('.gate-overlay-head button'))
+        .find(b => (b.textContent || '').includes('关闭'))
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(600)
+    const closed = await page.evaluate(() => ({
+      overlay: !!document.querySelector('[data-testid=gate-overlay]'),
+      diagram: !!document.querySelector('.diagram-svg'),
+    }))
+    !closed.overlay && closed.diagram
+      ? ok('浮层关闭后右侧回到框图（体检结果不常驻、不抢位置）')
+      : bad(`浮层关闭后表现不对（${JSON.stringify(closed)}）`)
+    await page.unroute(fnPattern)
+    fs.rmSync(tmpGate, { recursive: true, force: true })
+  } catch (e) {
+    bad(`RT-N30 执行异常：${e.message}`, '检查闸门审核面板/浮层/严格拦截')
+    try { fs.rmSync(tmpGate, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N31 闸门增强模块的设置页（论文编号 / 严格模式 / 15 条规则 / SDC） ==')
+  const tmpGateCfg = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-gatecfg-'))
+  try {
+    // 自带工程（RT-N30 结束时会删掉它自己的临时工程，这里不能复用）
+    fs.writeFileSync(path.join(tmpGateCfg, 'dut.sv'),
+      'module dut (input logic clk, output logic q);\n  always @(posedge clk) q <= 1\'b0;\nendmodule\n')
+    fs.writeFileSync(path.join(tmpGateCfg, 'timing.sdc'),
+      'create_clock -name clk -period 10.000 [get_ports clk]\n')
+    await loadProject(tmpGateCfg, 2000)
+    // 先把闸门关掉并刷新，保证从"未勾选"的干净状态开始
+    await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
+      cfg.enhancements = cfg.enhancements || {}
+      cfg.enhancements.gate = { ...(cfg.enhancements.gate || {}), enabled: false, strict: false }
+      localStorage.setItem(key || 'rtlcockpit.config', JSON.stringify(cfg))
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.diagram-svg', { timeout: 30000 })
+    await page.waitForTimeout(1800)
+    const openCfg = async () => {
+      await page.evaluate(() => {
+        document.querySelector('.status-bar .gear')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(700)
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.config-page button, .config-page [role=tab], .config-page .tab'))
+          .find(b => (b.textContent || '').includes('增强模块'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(500)
+      return page.evaluate(() => !!document.querySelector('.config-page'))
+    }
+    const closeCfg = async () => {
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.config-page button'))
+          .find(b => (b.textContent || '').trim() === '关闭')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(500)
+    }
+    const gateRow = () => page.evaluate(() => {
       const rows = Array.from(document.querySelectorAll('.cfg-row'))
       const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
       if (!row) return null
       const boxes = Array.from(row.querySelectorAll('input[type=checkbox]'))
-      const enable = boxes[0]
-      const strict = boxes[1] ?? null
-      const er = enable?.getBoundingClientRect()
-      const sr = strict?.getBoundingClientRect()
+      const er = boxes[0]?.getBoundingClientRect()
+      const sr = boxes[1]?.getBoundingClientRect()
       return {
+        label: row.querySelector('.cfg-label')?.textContent?.trim() ?? null,
         boxes: boxes.length,
         inline: !!row.querySelector('[data-testid=gate-strict-inline]'),
         sameRow: !!(er && sr) && Math.abs(er.top - sr.top) < 12,
         strictRight: !!(er && sr) && sr.left > er.left,
       }
     })
-    await clickGateBox()            // 打开闸门
-    await page.waitForTimeout(300)
-    const onState = await readStrict()
-    onState && onState.inline && onState.sameRow && onState.strictRight && onState.boxes === 2
-      ? ok('「严格模式」在开关**右侧同一行**展开（不是另起一行在正下方）')
-      : bad(`严格模式位置不对（${JSON.stringify(onState)}）`)
-    await clickGateBox()            // 关掉闸门 → 严格模式应随之收起
-    await page.waitForTimeout(300)
-    const offState = await readStrict()
-    offState && offState.boxes === 1 && !offState.inline
-      ? ok('闸门关闭时「严格模式」收起（只在打开后出现）')
-      : bad(`闸门关闭后表现不对（${JSON.stringify(offState)}）`)
-    await clickGateBox()            // 再打开（后面的用例接着走"已勾选"这条路）
-    await page.waitForTimeout(400)
-    // ①c 打开闸门后要**列出规则**（可逐条开关 + 调阈值）并可选 SDC（R38，用户要求）
-    const ruleRows = await page.evaluate(() => {
+    const clickGate = () => page.evaluate(() => {
       const rows = Array.from(document.querySelectorAll('.cfg-row'))
-      const ids = rows.map(r => (r.querySelector('.cfg-label')?.textContent ?? '').trim())
-        .filter(t => /^R\d+ /.test(t))
-        .map(t => t.split(' ')[0])
-      const head = document.querySelector('[data-testid=gate-rules-head]')?.textContent?.trim() ?? null
-      const sdcSel = !!document.querySelector('.cfg-row select')
-      const paramInputs = Array.from(document.querySelectorAll('[data-testid^=gate-param-]'))
-        .map(e => e.getAttribute('data-testid'))
-      return { ids, head, sdcSel, paramInputs }
+      const row = rows.find(r => (r.querySelector('.cfg-label')?.textContent ?? '').includes('2610.11030'))
+      row?.querySelector('input[type=checkbox]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
     })
-    ruleRows.ids.length === 15
-      ? ok(`打开闸门后列出全部 15 条规则（${ruleRows.ids[0]}…${ruleRows.ids[14]}）`)
-      : bad(`规则列表不完整（${JSON.stringify(ruleRows.ids)}）`)
-    ruleRows.sdcSel && (ruleRows.head || '').includes('闸门规则')
+    const opened = await openCfg()
+    opened ? ok('配置页能打开（增强模块分页签）') : bad('配置页没有打开')
+    const r0 = await gateRow()
+    r0 && (r0.label || '').includes('2610.11030')
+      ? ok(`功能名后带论文编号（「${r0.label}」）`)
+      : bad(`功能名没标论文编号（${JSON.stringify(r0)}）`)
+    r0 && r0.boxes === 1 && !r0.inline
+      ? ok('未勾选时只有主开关（「严格模式」还没出现）')
+      : bad(`未勾选时形态不对（${JSON.stringify(r0)}）`)
+    await clickGate()
+    await page.waitForTimeout(500)
+    const r1 = await gateRow()
+    r1 && r1.inline && r1.sameRow && r1.strictRight && r1.boxes === 2
+      ? ok('勾选后「严格模式」在开关**右侧同一行**展开')
+      : bad(`严格模式位置不对（${JSON.stringify(r1)}）`)
+    const list = await page.evaluate(() => {
+      const rows = Array.from(document.querySelectorAll('.cfg-row'))
+      return {
+        ruleIds: rows.map(r => (r.querySelector('.cfg-label')?.textContent ?? '').trim())
+          .filter(t => /^R\d+ /.test(t)).map(t => t.split(' ')[0]),
+        sdcSel: !!document.querySelector('.cfg-row select'),
+        params: Array.from(document.querySelectorAll('[data-testid^=gate-param-]')).map(e => e.getAttribute('data-testid')),
+        head: document.querySelector('[data-testid=gate-rules-head]')?.textContent?.trim() ?? null,
+      }
+    })
+    list.ruleIds.length === 15
+      ? ok(`列出全部 15 条规则（${list.ruleIds[0]}…${list.ruleIds[14]}）`)
+      : bad(`规则列表不完整（${JSON.stringify(list.ruleIds)}）`)
+    list.sdcSel && (list.head || '').includes('闸门规则')
       ? ok('同一处提供 SDC 选用下拉与规则小节标题（R5 的数据来源可见）')
-      : bad(`缺 SDC 选用或规则标题（${JSON.stringify({ sdcSel: ruleRows.sdcSel, head: ruleRows.head })}）`)
-    ruleRows.paramInputs.length >= 3
-      ? ok(`带阈值的规则给出可编辑输入框（${ruleRows.paramInputs.join('、')}）`)
-      : bad(`没有阈值输入框（${JSON.stringify(ruleRows.paramInputs)}）`)
-    // 改一个阈值 → 配置里应立刻生效（读 localStorage 里的配置）
+      : bad(`缺 SDC 选用或小节标题（${JSON.stringify(list)}）`)
+    list.params.length >= 3
+      ? ok(`带阈值的规则给出可编辑输入框（${list.params.join('、')}）`)
+      : bad(`没有阈值输入框（${JSON.stringify(list.params)}）`)
     await page.evaluate(() => {
       const inp = document.querySelector('[data-testid=gate-param-R1-max_ops]')
       if (!inp) return
@@ -2399,110 +2534,34 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       inp.dispatchEvent(new Event('input', { bubbles: true }))
     })
     await page.waitForTimeout(400)
-    const savedParam = await page.evaluate(() => {
+    const saved = await page.evaluate(() => {
       const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
-      if (!key) return null
-      const cfg = JSON.parse(localStorage.getItem(key) || '{}')
+      const cfg = key ? JSON.parse(localStorage.getItem(key) || '{}') : {}
       return cfg?.enhancements?.gate?.rules?.R1?.params?.max_ops ?? null
     })
-    savedParam === 9
-      ? ok(`阈值改动落进配置（R1 max_ops = ${savedParam}）`)
-      : bad(`阈值没有落进配置（${JSON.stringify(savedParam)}）`)
-    // 改回默认值 4（否则 R1 在后面的用例里根本不会命中，点不到它的命中项）
+    saved === 9 ? ok(`阈值改动落进配置（R1 max_ops = ${saved}）`) : bad(`阈值没有落进配置（${saved}）`)
+    await closeCfg()
+    const after = await page.evaluate(() => ({
+      cfgOpen: !!document.querySelector('.config-page'),
+      vibe: !!document.querySelector('.vibe-input textarea'),
+    }))
+    !after.cfgOpen && after.vibe
+      ? ok('关闭配置页后回到主界面（浮层不残留）')
+      : bad(`配置页没有关掉（${JSON.stringify(after)}）`)
+    // 闸门仍开着 → 恢复"关掉"，避免影响后续用例
     await page.evaluate(() => {
-      const inp = document.querySelector('[data-testid=gate-param-R1-max_ops]')
-      if (!inp) return
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set
-      setter?.call(inp, '4')
-      inp.dispatchEvent(new Event('input', { bubbles: true }))
+      const key = Object.keys(localStorage).find(k => k.includes('rtlcockpit') && k.includes('config'))
+      const cfg = JSON.parse(localStorage.getItem(key) || '{}')
+      cfg.enhancements.gate.enabled = false
+      localStorage.setItem(key, JSON.stringify(cfg))
     })
-    await page.waitForTimeout(300)
-    // 关掉配置页，回到主界面
-    await page.evaluate(() => {
-      const close = Array.from(document.querySelectorAll('.config-page button'))
-        .find(b => (b.textContent || '').trim() === '关闭')
-      close?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-    })
-    await page.waitForTimeout(500)
-    // 闸门此时已是"打开"状态：直接断言页签出现（不再点状态栏指示灯，避免把它点关）
-    const tabFromCfg = await page.evaluate(() => !!document.querySelector('[data-testid=gate-tab]'))
-    tabFromCfg
-      ? ok('勾选后右侧出现「闸门」页签（与 SpecLens 同一套增强模块开关）')
-      : bad('勾选后没有出现闸门页签')
-
-
-    // ③ 打开页签 → 点「运行闸门」
-    await page.click('[data-testid=gate-tab]')
-    await page.waitForTimeout(400)
-    await page.click('[data-testid=gate-run]')
-    await page.waitForFunction(() => !!document.querySelector('[data-testid=gate-verdict]'), null, { timeout: 20000 })
-    const verdict = await page.evaluate(() => ({
-      v: document.querySelector('[data-testid=gate-verdict]')?.textContent?.trim() ?? null,
-      counts: document.querySelector('[data-testid=gate-counts]')?.textContent?.trim() ?? null,
-      rules: Array.from(document.querySelectorAll('[data-testid^=gate-rule-]'))
-        .map(e => e.getAttribute('data-testid')),
-      chip: document.querySelector('[data-testid=gate-chip]')?.textContent?.trim() ?? null,
-    }))
-    verdict.v === 'FAIL' && /错误\s*\d+/.test(verdict.counts || '')
-      ? ok(`运行后给出结论与计数（${verdict.v}｜${verdict.counts}）`)
-      : bad(`闸门结论/计数不对（${JSON.stringify(verdict)}）`)
-    verdict.rules.includes('gate-rule-R2') && verdict.rules.includes('gate-rule-R14')
-      ? ok(`命中的规则被逐条列出（共 ${verdict.rules.length} 条，含 R2 CDC / R14 门控时钟）`)
-      : bad(`规则列表不对（${JSON.stringify(verdict.rules)}）`)
-    verdict.chip && /E|W|PASS/.test(verdict.chip)
-      ? ok(`状态栏出现闸门结果徽标（「${verdict.chip}」）`)
-      : bad(`状态栏没有闸门徽标（${verdict.chip}）`)
-
-    // ④ 点"有行号"的命中 → 跳到该文件该行
-    const gateBefore = await page.evaluate(() => ({
-      file: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
-      line: document.querySelector('.monaco-editor .active-line-number')?.textContent ?? null,
-    }))
-    await page.click('[data-testid=gate-hit-R1-0]')
-    await page.waitForTimeout(900)
-    const gateAfter = await page.evaluate(() => ({
-      file: document.querySelector('[data-testid=file-current]')?.textContent?.trim() ?? null,
-      line: document.querySelector('.monaco-editor .active-line-number')?.textContent ?? null,
-    }))
-    // ⚠ 不要以 `(` 开头写断言：ASI 会把它接到上一行（本仓踩过的坑），必须用一个具名变量
-    const jumped = (gateAfter.file || '').includes('bad_all.sv')
-      && !!gateAfter.line && gateAfter.line !== gateBefore.line
-    jumped
-      ? ok(`点命中跳到源码（${gateBefore.file}:${gateBefore.line} → ${gateAfter.file}:${gateAfter.line}）`)
-      : bad(`点命中没有跳转（${JSON.stringify({ gateBefore, gateAfter })}）`)
-
-    // ⑤ "文件级"命中（line=0）不可跳：按钮禁用
-    const fileLevelDisabled = await page.evaluate(() => {
-      const btn = document.querySelector('[data-testid=gate-hit-R3-0]')
-      return btn ? { disabled: btn.disabled, cls: btn.className } : null
-    })
-    fileLevelDisabled && fileLevelDisabled.disabled && fileLevelDisabled.cls.includes('filelevel')
-      ? ok('文件级命中（组合环，没有具体行号）标记为不可跳')
-      : bad(`文件级命中状态不对（${JSON.stringify(fileLevelDisabled)}）`)
-
-    // ⑥ 取消勾选 → 页签消失
-    await page.evaluate(() => {
-      const btn = Array.from(document.querySelectorAll('.status-bar .indicator'))
-        .find(b => (b.textContent || '').includes('闸门'))
-      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-    })
-    await page.waitForTimeout(500)
-    const tabOff = await page.evaluate(() => ({
-      tab: !!document.querySelector('[data-testid=gate-tab]'),
-      diagram: !!document.querySelector('.diagram-svg'),
-    }))
-    !tabOff.tab && tabOff.diagram
-      ? ok('取消勾选后闸门页签消失、右侧回到框图（关闭时零占用）')
-      : bad(`取消勾选后表现不对（${JSON.stringify(tabOff)}）`)
     await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.diagram-svg', { timeout: 30000 })
-    await page.waitForTimeout(1500)
-    fs.rmSync(tmpGate, { recursive: true, force: true })
+    await page.waitForTimeout(1200)
   } catch (e) {
-    bad(`RT-N30 执行异常：${e.message}`, '检查闸门增强模块开关 / 运行 / 跳转')
-    try { fs.rmSync(tmpGate, { recursive: true, force: true }) } catch { /* ignore */ }
+    bad(`RT-N31 执行异常：${e.message}`, '检查增强模块设置页（论文编号/规则列表/SDC）')
+    try { fs.rmSync(tmpGateCfg, { recursive: true, force: true }) } catch { /* ignore */ }
   }
-
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

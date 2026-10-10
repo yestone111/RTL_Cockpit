@@ -68,6 +68,8 @@ interface Props {
   onToggleTokenStats: () => void
   /** 结构闸门（rtl-gate）开关与最近一次结果 */
   onToggleGate: () => void
+  /** 打开全工程体检浮层（R39） */
+  onOpenGatePanel?: () => void
   gateSummary?: { errors: number; warns: number } | null
   onOpenConfig: () => void
 }
@@ -537,6 +539,7 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
           onToggleSpeclens={p.onToggleSpeclens}
           onToggleTokenStats={p.onToggleTokenStats}
           onToggleGate={p.onToggleGate}
+          onOpenGatePanel={p.onOpenGatePanel}
           gateSummary={p.gateSummary}
           onOpenConfig={p.onOpenConfig}
         />
