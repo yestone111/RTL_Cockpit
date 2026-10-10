@@ -1,6 +1,7 @@
 // Workspace 抽象（支持示例工程与用户自选的本地工程）
 
 import { API_BASE } from './apiBase'
+import { isIgnoredPath, isRtlFile } from './fileTree'
 
 export interface WorkspaceProvider {
   /** 工程根标识（相对名或绝对路径） */
@@ -64,8 +65,15 @@ export class FsApiWorkspace implements WorkspaceProvider {
       await fetch(`${API_BASE}/fs/tree?root=${encodeURIComponent(this.root)}`),
     )
     const paths = (j.paths as string[]) ?? []
-    // 中间件用 “dir/” 标记目录；只保留文件
-    return paths.filter(p => !p.endsWith('/'))
+    // 中间件用 “dir/” 标记目录；只保留文件。
+    // 必须再按 RTL 扩展名过滤：真实工程里常夹带数 GB 的工具链产物
+    // （ACE/Vivado 的 .db/.log/.hex/.acxdb 等），全量预读会拖垮浏览器、
+    // 且任一超大文件读取失败会让整工程加载（含框图）永远建不起来。
+    // ⚠ 本仓适配（合入 rtl-cockpit 大工程修复时）：`.sdc` 也要保留 ——
+    // 结构闸门的 R5「时钟未在 SDC 中约束」与配置页的 SDC 选用都依赖它进 files
+    // （补丁原样是"只留 RTL 扩展名"，会把 .sdc 一起滤掉 → R5 永远显示"跳过"）
+    return paths.filter(p => !p.endsWith('/')
+      && (isRtlFile(p) || /\.sdc$/i.test(p)) && !isIgnoredPath(p))
   }
 
   /** 非递归列目录（include 跟随用） */
@@ -110,4 +118,33 @@ export class FsApiWorkspace implements WorkspaceProvider {
 export function createWorkspace(root: string): WorkspaceProvider {
   if (root.startsWith('/')) return new FsApiWorkspace(root)
   return new FetchWorkspace(root.endsWith('/') ? root : `${root}/`)
+}
+
+/**
+ * 并发受限、容错地批量读取工程文件：
+ * - 单个文件读失败（权限、超大文件触发宿主大小护栏、二进制误判等）只跳过，
+ *   绝不让整个工程（含结构框图）因为一个坏文件而永远加载不出来；
+ * - 限制并发，避免一次打出成百上千个请求把浏览器同域连接池占满。
+ */
+export async function readFilesTolerant(
+  ws: WorkspaceProvider,
+  list: string[],
+  concurrency = 8,
+): Promise<{ map: Record<string, string>; failed: string[] }> {
+  const map: Record<string, string> = {}
+  const failed: string[] = []
+  let idx = 0
+  async function worker(): Promise<void> {
+    while (idx < list.length) {
+      const f = list[idx++]
+      try {
+        map[f] = await ws.readFile(f)
+      } catch {
+        failed.push(f)
+      }
+    }
+  }
+  const n = Math.max(1, Math.min(concurrency, list.length))
+  await Promise.all(Array.from({ length: n }, worker))
+  return { map, failed }
 }

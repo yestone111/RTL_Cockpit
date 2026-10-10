@@ -11,7 +11,7 @@ import {
   type ModuleFunctionEntry, type ModuleFunctionMap,
 } from '../core/functionAnalysis'
 import { selectChatProvider } from './chatProvider'
-import { createWorkspace } from '../core/workspace'
+import { createWorkspace, readFilesTolerant } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
 import { computeDomains } from '../core/clock'
 import { moduleForFile } from '../core/cursorMap'
@@ -147,10 +147,13 @@ export default function App() {
     setDetailTarget(null)
     ws.listFiles()
       .then(async list => {
-        const entries = await Promise.all(list.map(async f => [f, await ws.readFile(f)] as const))
+        // 容错批量读取：单个文件失败只跳过，避免一个坏文件让整工程（框图）永不加载；
+        // 同时限制并发，避免在含大量文件的工程上占满同域连接池。
+        const { map } = await readFilesTolerant(ws, list)
         if (cancelled) return
-        const map: Record<string, string> = {}
-        for (const [f, content] of entries) map[f] = content
+        if (list.length > 0 && Object.keys(map).length === 0) {
+          throw new Error('工程内 RTL 文件均读取失败，请检查文件权限或文件大小后重试')
+        }
         // `include 跟随（2026-10-01）：真实工程的 `include 常指向工程根**之外**
         //（如 rtl_prj/include/*.svh），只扫根目录会让这些文件从不进 files →
         // 里面定义的模块成黑盒、信号流向解析不出端口方向。这里把能读到的都读进来。
@@ -172,8 +175,9 @@ export default function App() {
         if (cancelled) return
         setFiles(merged)
         setIncludeReport(report)
-        // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）
-        const first = list[0] ?? ''
+        // 载入后只打开第一个文件作为初始页签（不再把全部文件铺成页签）；
+        // 若排序第一个恰好读取失败，退到第一个成功载入的文件
+        const first = list.find(f => merged[f] !== undefined) ?? ''
         setNav(first ? { list: [first], idx: 0 } : { list: [], idx: -1 })
         setRecentFiles(first ? [first] : [])
         setActiveFile(first)
@@ -823,6 +827,7 @@ export default function App() {
             <FileExplorer
               paths={treePaths.paths}
               live={treePaths.live}
+              scanning={treePaths.paths.length === 0 && !treePaths.live}
               projectRoot={projectRoot}
               activeFile={activeFile}
               onOpenFile={openFile}
@@ -1131,7 +1136,8 @@ export default function App() {
         onOpenConfig={() => setShowConfig(true)}
       />
 
-      {showConfig && <ConfigPage cfg={cfg} onChange={setCfg} onClose={() => setShowConfig(false)} />}
+      {showConfig && <ConfigPage cfg={cfg} sdcFiles={sdcFiles}
+                                  onChange={setCfg} onClose={() => setShowConfig(false)} />}
       {showPicker && (
         <DirectoryPicker
           initialPath={projectRoot.startsWith('/') ? projectRoot : undefined}

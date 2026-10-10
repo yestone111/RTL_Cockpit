@@ -22,6 +22,10 @@ export const RTL_EXTENSIONS = ['.v', '.sv', '.svh', '.vh', '.vhd', '.vhdl', '.vh
 /** 默认不展示的生成/无关目录名（中间件也会跳过，这里做双保险） */
 export const IGNORED_DIRS = [
   'node_modules', '.git', 'dist', '.rtlcockpit-out', 'vobj', '.rtlcockpit',
+  // EDA 工具链综合临时目录：Achronix ACE 的 syntmp 里会残留几十个
+  // vhdlsyn*_top_wrapper.vhd（同名 wrapper_for_top，甚至来自别的旧设计），
+  // 既污染模块层次概览又会把用户真实顶层挤成"非根节点"。
+  'syntmp',
 ]
 
 export function isRtlFile(path: string): boolean {

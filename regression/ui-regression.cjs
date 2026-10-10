@@ -2529,6 +2529,14 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     list.sdcSel && (list.head || '').includes('闸门规则')
       ? ok('同一处提供 SDC 选用下拉与规则小节标题（R5 的数据来源可见）')
       : bad(`缺 SDC 选用或小节标题（${JSON.stringify(list)}）`)
+    // R45：加载侧加了"只留 RTL"过滤后，**`.sdc` 必须保留**（否则 R5 永远跳过）
+    const sdcOpts = await page.evaluate(() => {
+      const sel = document.querySelector('.cfg-row select')
+      return sel ? Array.from(sel.querySelectorAll('option')).map(o => o.textContent.trim()) : []
+    })
+    sdcOpts.some(o => o.includes('timing.sdc'))
+      ? ok(`加载过滤后 .sdc 仍在工程里（下拉里能看到 timing.sdc）`)
+      : bad(`.sdc 被过滤掉了，R5 会永远跳过（options=${JSON.stringify(sdcOpts)}）`)
     list.params.length >= 3
       ? ok(`带阈值的规则给出可编辑输入框（${list.params.join('、')}）`)
       : bad(`没有阈值输入框（${JSON.stringify(list.params)}）`)

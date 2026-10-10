@@ -15,6 +15,8 @@ interface Props {
   onOpenFolderPicker: () => void
   /** `include 跟随结果（2026-10-01）：载入了哪些工程外文件、哪些 include 没找到 */
   includeReport?: { loaded: string[]; unresolved: { from: string; target: string }[] }
+  /** 首次文件树扫描尚未返回：显示"扫描中"而不是"未发现 RTL 文件" */
+  scanning?: boolean
 }
 
 function expandedKey(projectRoot: string): string {
@@ -175,7 +177,7 @@ export default function FileExplorer(p: Props) {
       </div>
       <div className="explorer-tree">
         {tree.length === 0
-          ? <div className="explorer-empty">未发现 RTL 文件</div>
+          ? <div className="explorer-empty">{p.scanning ? '正在扫描工程文件…' : '未发现 RTL 文件'}</div>
           : renderNodes(tree, 0)}
       </div>
     </div>

@@ -40,6 +40,8 @@ import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from 
 import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
 import { copyText } from '../src/core/clipboard'
 import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
+import { readFilesTolerant } from '../src/core/workspace'
+import { IGNORED_DIRS, isIgnoredPath, isRtlFile } from '../src/core/fileTree'
 import { evaluateGate, GATE_RULES } from '../src/core/gate'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
 import { classifyLogic } from '../src/core/signalFlow'
@@ -2558,6 +2560,39 @@ endmodule
  * 信号流向的分组（2026-10-01，R41）。
  * 用户要求：① 时钟/复位单独成组；② 像 `input t_ffn_pl_route i_rt_pl` 这种**一捆信号**也单独成组。
  */
+/**
+ * 大工程加载修复（2026-10-01，R45）—— 合入另一分支的补丁后补的守卫。
+ * 背景：4.6 GB / 762 文件的真实工程下，`Promise.all` 批量读取遇到 3 个超大文件失败 →
+ * 整组 reject → `files` 永远建不起来 → 框图不显示。修复要点：容错读取 + 只读 RTL + 忽略 syntmp。
+ */
+async function largeProjectLoadChecks() {
+  console.log('== 大工程加载：容错读取 / 忽略综合临时目录 / 扩展名判据（R45） ==')
+  const ws = {
+    root: '/x', writable: false,
+    listFiles: async () => [],
+    readFile: async (p: string) => {
+      if (p === 'boom.sv') throw new Error('Invalid string length')
+      return `// ${p}`
+    },
+  }
+  const tol = await readFilesTolerant(ws as never, ['a.sv', 'boom.sv', 'b.sv'], 2)
+  check('容错读取：单文件失败只跳过并记录，其余照常读入（不再整组失败）',
+    Object.keys(tol.map).sort().join(',') === 'a.sv,b.sv'
+      && tol.failed.length === 1 && tol.failed[0] === 'boom.sv',
+    JSON.stringify({ map: Object.keys(tol.map), failed: tol.failed }))
+  const allBad = await readFilesTolerant(
+    { ...ws, readFile: async () => { throw new Error('x') } } as never, ['a.sv'], 2)
+  check('容错读取：全军覆没时如实返回空表 + 失败清单（调用方可报错，而不是静默空白）',
+    Object.keys(allBad.map).length === 0 && allBad.failed.length === 1,
+    JSON.stringify({ n: Object.keys(allBad.map).length, f: allBad.failed.length }))
+  check('忽略目录含 ACE 综合临时目录 syntmp（36 个生成 wrapper 的污染源）',
+    IGNORED_DIRS.includes('syntmp') && isIgnoredPath('a/impl_1/syn/rev_acx/syntmp/x.vhd'),
+    JSON.stringify(IGNORED_DIRS.slice(0, 8)))
+  check('RTL 扩展名判据覆盖 verilog/systemverilog/vhdl',
+    ['.v', '.sv', '.svh', '.vh', '.vhd', '.vhdl'].every(e => isRtlFile(`x${e}`))
+      && !isRtlFile('x.sdc') && !isRtlFile('x.txt'))
+}
+
 function signalGroupChecks() {
   console.log('== 信号流向分组：时钟 / 复位 / 捆（自定义类型）/ 主线 / 其它（R41） ==')
   const sigs = [
@@ -3259,6 +3294,7 @@ async function main() {
   mainlineChecks()
   functionAnalysisChecks()
   gateChecks()
+  await largeProjectLoadChecks()
   signalGroupChecks()
   await clipboardChecks()
   agentCapChecks()
