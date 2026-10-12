@@ -22,6 +22,7 @@ import {
   AGENT_TOOL_SCHEMAS, duplicateCallNotice, runAgentTool, toolCallKey, type AgentToolResult,
 } from '../../core/agentTools'
 import { copyText, type ClipboardDeps } from '../../core/clipboard'
+import { judgeReply, judgementLabel, type EvidenceItem } from '../../core/evidence'
 import type { Project } from '../../core/project'
 import type { VibeToolCall } from '../../core/vibeRequest'
 
@@ -71,6 +72,8 @@ interface Props {
   /** 打开全工程体检浮层（R39） */
   onOpenGatePanel?: () => void
   gateSummary?: { errors: number; warns: number } | null
+  /** 打开夜间任务只读浮层 */
+  onOpenNightPanel?: () => void
   onOpenConfig: () => void
 }
 
@@ -541,6 +544,7 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
           onToggleGate={p.onToggleGate}
           onOpenGatePanel={p.onOpenGatePanel}
           gateSummary={p.gateSummary}
+          onOpenNightPanel={p.onOpenNightPanel}
           onOpenConfig={p.onOpenConfig}
         />
       )}
@@ -597,6 +601,28 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
                     {m.content ? '生成中' : '等待模型'} {elapsed.toFixed(1)}s
                   </span>
                 )}
+                {/**
+                  * 证据与验收（R46）：把这一轮工具调用里**能当独立证据**的那部分收集起来，
+                  * 再去核对 AI 的结论性自述。⚠ 只有"检查/闸门"类工具算结构证据；
+                  * 本仓目前没有仿真/综合/形式化工具链 → 那类结论一律判"未验证"（这正是论文要点）。
+                  */}
+                {p.fullCfg.enhancements.evidence.enabled && m.role === 'assistant' && !m.pending
+                  && (() => {
+                    const ev: EvidenceItem[] = toolLog
+                      .filter(t => !t.running && !t.isError && /gate|闸门|check/i.test(t.name))
+                      .map(t => ({ source: 'gate' as const, detail: `${t.name}：${t.preview.slice(0, 60)}`, supports: ['structure' as const] }))
+                    const j = judgeReply(m.content, ev)
+                    const label = judgementLabel(j)
+                    if (!label) return null
+                    return (
+                      <span className={`vibe-evidence${j.overclaim ? ' warn' : ' ok'}`}
+                            data-testid="vibe-evidence"
+                            title={j.claims.map(c => `${c.verified ? '✓' : '⚠'} ${c.claim.kind}：${c.claim.phrase}`).join('\n')
+                              + (j.overclaim ? '\n（提示：让 AI 真的跑一遍检查/仿真，或你自己核对后再采信）' : '')}>
+                        {label}
+                      </span>
+                    )
+                  })()}
                 {p.fullCfg.enhancements.tokenStats.enabled && m.tokens && (
                   <span className="vibe-tokens"
                         title={m.tokens.estimated === false

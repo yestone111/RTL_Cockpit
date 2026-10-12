@@ -97,11 +97,24 @@ else
   fi
 fi
 
-run P0-6 "真实浏览器 UI 回归" "$OUT/06-ui.log" \
-  bash -c "bash '$HERE/run-ui.sh'"
+# P0-6 / P0-7 面向**线上实例**（浏览器 + 正在跑的 dsh web），而不是"当前这份代码"。
+# 夜间任务（worktree 里跑这份门禁）因此把它们标成 SKIP 并写明原因：
+# 夜间要回答的是"worktree 这版代码有没有坏"，而这两项测的是白天那份部署。
+# ⚠ 只有显式设 RTL_REG_SKIP_LIVE=1 才跳（白天/CI 一律照跑；STRICT 下 SKIP 仍算失败）。
+if [ "${RTL_REG_SKIP_LIVE:-}" = "1" ]; then
+  printf '\n\033[1m──── P0-6 真实浏览器 UI 回归 ────\033[0m\n'
+  printf '\033[33m  SKIP\033[0m（RTL_REG_SKIP_LIVE=1：该项面向线上实例；夜间跑的是 worktree 代码，线上由白天门禁覆盖）\n'
+  SKIP+=("P0-6 真实浏览器 UI 回归（面向线上实例，夜间跳过）")
+  printf '\n\033[1m──── P0-7 插件形态 HTTP 端到端 ────\033[0m\n'
+  printf '\033[33m  SKIP\033[0m（RTL_REG_SKIP_LIVE=1：同上 —— 线上宿主服务的是主 checkout 的插件包）\n'
+  SKIP+=("P0-7 插件形态 HTTP 端到端（面向线上实例，夜间跳过）")
+else
+  run P0-6 "真实浏览器 UI 回归" "$OUT/06-ui.log" \
+    bash -c "bash '$HERE/run-ui.sh'"
 
-run P0-7 "插件形态 HTTP 端到端" "$OUT/07-api.log" \
-  bash -c "bash '$HERE/api-regression.sh'"
+  run P0-7 "插件形态 HTTP 端到端" "$OUT/07-api.log" \
+    bash -c "bash '$HERE/api-regression.sh'"
+fi
 
 # P0-8：离线契约检查。**不需要 dsh web 在跑** —— 这正是它的价值：
 # 本次线上故障（Config 非 Schemastery → 激活失败 → 路由全丢）在

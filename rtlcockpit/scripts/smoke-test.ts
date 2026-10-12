@@ -41,6 +41,7 @@ import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../sr
 import { copyText } from '../src/core/clipboard'
 import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
 import { readFilesTolerant } from '../src/core/workspace'
+import { detectClaims, judgeReply, judgementLabel } from '../src/core/evidence'
 import { IGNORED_DIRS, isIgnoredPath, isRtlFile } from '../src/core/fileTree'
 import { evaluateGate, GATE_RULES } from '../src/core/gate'
 import { flowModuleLabel, listFlowModules } from '../src/core/flowModules'
@@ -61,6 +62,24 @@ import { estimateTokens, estimateTokensOfAll, formatTokens } from '../src/core/t
 import {
   PLUGIN_API_ROUTES, routePluginRequest, isPluginApiPath, isPluginStaticPath,
 } from '../src/core/pluginRoutes'
+import {
+  NIGHT_TEMPLATES, DEFAULT_NIGHT_TEMPLATE, getNightTemplate, isNightTemplateId,
+  listNightTemplates, nightDateKey, nightRunDirRel, buildNightPrompt,
+  encodeNightRun, decodeNightRun, NIGHT_REPORT_MAX_CHARS,
+  type NightRunRecord,
+} from '../src/core/night'
+import {
+  NIGHT_GUARDS, NIGHT_GUARD_DIRS, guardedReason, diffGuards, snapshotSize,
+  guardVerdictLine, violationText, formatGuardSection, type GuardSnapshot,
+} from '../src/core/nightGuard'
+import { evaluateNightBudget, NIGHT_BUDGET_WARN_RATIO } from '../src/core/nightBudget'
+import { buildNightReportMarkdown, nightVerdict, summarizeRun, nightRunExitCode } from '../src/core/nightReport'
+import { applyDirRowGesture, pickerCommitTarget } from '../src/core/dirPicker'
+import {
+  analyzePortTiming, buildTimingWaveform, splitTimingTracks, sortMarkers, classifyPortKind,
+  ellipsizeLabel, resetTrackOk, trackStartsHigh, VALID_IDLE_BEFORE, VALID_HIGH_AFTER_RISE, VALID_HIGH_BEFORE_FALL,
+  VALID_IDLE_AFTER, PORT_TIMING_DISCLAIMER,
+} from '../src/core/portTiming'
 import { resolveSimOutDir } from '../src/core/sim'
 import type { ModuleInfo } from '../src/core/types'
 import { computeComplexity } from '../src/core/complexity'
@@ -500,6 +519,38 @@ function statementEditChecks() {
     multi.indexOf('// 声明区注释') < multi.indexOf('// 读取注释'))
   check('多处编辑：模块结构完整',
     multi.includes('module fifo (') && multi.trimEnd().endsWith('endmodule'))
+}
+
+/**
+ * 配置**二层**合并（2026-10-01，R47）。
+ *
+ * 用户报障："点击设置中增强模块的结构闸门，页面就变白了"。
+ * 根因：`loadConfig` 的合并只有**一层** —— 旧存档里 `enhancements.gate` 只有 `{ enabled }`，
+ * 后来新增的 `rules / sdcFile / strict` 不会被补上 → 打开增强模块勾选闸门后，
+ * 界面读 `gate.rules[r.id]` 在 `undefined` 上取属性 → 抛异常 → 整页白屏。
+ */
+function configDeepMergeChecks() {
+  console.log('== 配置二层合并：旧存档缺增强模块子字段也不能崩（R47） ==')
+  const store = new Map<string, string>()
+  ;(globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v) },
+    removeItem: (k: string) => { store.delete(k) },
+  }
+  // 模拟用户旧存档：gate 只有 enabled（R37/R38 之前写下的形状）
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.4', enhancements: { gate: { enabled: true } } }))
+  const c = loadConfig()
+  check('旧存档缺 gate.rules/sdcFile/strict → 合并后补齐（否则点开闸门就白屏）',
+    c.enhancements.gate.rules !== undefined
+      && typeof c.enhancements.gate.strict === 'boolean'
+      && typeof c.enhancements.gate.sdcFile === 'string',
+    JSON.stringify(c.enhancements.gate))
+  check('界面的崩点 `rules[R1]` 现在可安全读取（不再是 undefined 上取属性）',
+    (() => { try { void (c.enhancements.gate.rules ?? {}).R1; return true } catch { return false } })())
+  check('旧存档里用户自己设过的值不被覆盖（gate.enabled=true 保留）',
+    c.enhancements.gate.enabled === true)
+  check('后来新增的增强模块（evidence）在旧存档里也会补齐，默认关闭',
+    c.enhancements.evidence?.enabled === false, JSON.stringify(c.enhancements.evidence))
 }
 
 function configMigrationChecks() {
@@ -2565,6 +2616,47 @@ endmodule
  * 背景：4.6 GB / 762 文件的真实工程下，`Promise.all` 批量读取遇到 3 个超大文件失败 →
  * 整组 reject → `files` 永远建不起来 → 框图不显示。修复要点：容错读取 + 只读 RTL + 忽略 syntmp。
  */
+/**
+ * 证据与验收（2026-10-01，R46）—— 灵感：2609.30266（证据必须独立采集）、
+ * 2609.20812（验收不许自述）。纯确定性判定：认"结论性自述" → 对不上独立证据就标未验证。
+ */
+function evidenceChecks() {
+  console.log('== 证据与验收：自述 ≠ 证据（2609.30266 / 2609.20812，R46） ==')
+  // 判定粒度是"一句话一条断言"：`仿真已通过，功能验证通过。` 是一句 → 记 1 条
+  const one = detectClaims('仿真已通过，功能验证通过。')
+  check('认得出"结论性自述"（一句话一条）',
+    one.length === 1 && one[0].kind === 'toolchain', JSON.stringify(one.map(c => `${c.kind}:${c.phrase}`)))
+  check('工具链类与功能类都能单独认出来（仿真 / 功能验证）',
+    detectClaims('仿真已通过。')[0]?.kind === 'toolchain'
+      && detectClaims('功能验证通过。')[0]?.kind === 'functional',
+    JSON.stringify([detectClaims('仿真已通过。').map(c => c.kind), detectClaims('功能验证通过。').map(c => c.kind)]))
+  check('不认"下一步建议…"这类未来时/计划态',
+    detectClaims('下一步建议再跑一次仿真回归。').length === 0
+      && detectClaims('建议先修这个 bug，然后再验证。').length === 0,
+    JSON.stringify(detectClaims('下一步建议再跑一次仿真回归。').map(c => c.phrase)))
+  check('代码块里的 pass/ok 不算结论性自述（只在散文里认），散文里的"已修复"要认',
+    detectClaims('```\nsim passed\n```\n已修复该问题。').length === 1)
+  check('"已修复 / 已解决 / 已修好"三种词序都认（曾经漏掉"已修复该问题"）',
+    ['已修复该问题。', '已解决该问题。', '已修好。'].every(t => detectClaims(t).length === 1),
+    JSON.stringify(['已修复该问题。', '已解决该问题。', '已修好。'].map(t => detectClaims(t).length)))
+  const noEv = judgeReply('仿真已通过。')
+  check('没有独立证据 → 判 overclaim（"自述，未验证"）',
+    noEv.unverified === 1 && noEv.overclaim && judgementLabel(noEv).includes('没有独立证据'),
+    judgementLabel(noEv))
+  const withEv = judgeReply('闸门检查已通过。',
+    [{ source: 'gate', detail: 'gate: PASS', supports: ['structure'] }])
+  check('有独立证据（闸门 PASS）→ 该结论算已验证（不再误报）',
+    withEv.unverified === 0 && !withEv.overclaim && judgementLabel(withEv).includes('均有独立证据'),
+    judgementLabel(withEv))
+  const mixed = judgeReply('闸门检查已通过，仿真已通过。',
+    [{ source: 'gate', detail: 'gate: PASS', supports: ['structure'] }])
+  check('**工具链类结论不会被结构证据顶替**（有闸门证据也照样标"仿真未验证"）',
+    mixed.unverified === 1 && mixed.overclaim,
+    JSON.stringify(mixed.claims.map(c => `${c.claim.kind}:${c.verified}`)))
+  check('没有任何结论性说法时不给徽标（不打扰正常讨论）',
+    judgementLabel(judgeReply('我看了下这个文件，逻辑是先打拍再比较。')) === '')
+}
+
 async function largeProjectLoadChecks() {
   console.log('== 大工程加载：容错读取 / 忽略综合临时目录 / 扩展名判据（R45） ==')
   const ws = {
@@ -3217,6 +3309,609 @@ function projectSearchChecks() {
     w[1].content === i2.messages[0].content, `wire=${w[1].content} || inproc=${i2.messages[0].content}`)
 }
 
+function portTimingChecks() {
+  console.log('== 接口时序（静态推导，不挂论文编号）：入口→出口级数 / 跨时钟域 / 未驱动 / valid 有效窗口 ==')
+
+  /** 跑一个 fixture：返回 {report, wave} */
+  const run = (src: string) => {
+    const proj = buildProject({ 'm.sv': src })
+    const mod = proj.allModules[0]
+    const report = analyzePortTiming(mod, src)
+    return { report, wave: buildTimingWaveform(report) }
+  }
+  const entryOf = (report: ReturnType<typeof analyzePortTiming>, port: string) =>
+    report.entries.find(e => e.port === port)
+
+  // ① 纯组合：0 拍
+  const comb = run(`module m (input logic a, input logic b, output logic y);
+  assign y = a & b;
+endmodule`).report
+  check('组合直连：出口 0 拍、类别 comb、决定性入口 a',
+    entryOf(comb, 'y')?.minCycles === 0 && entryOf(comb, 'y')?.kind === 'comb' && entryOf(comb, 'y')?.from === 'a',
+    JSON.stringify(entryOf(comb, 'y')))
+  check('组合：各入口的级数都列出来了（a / b）',
+    (entryOf(comb, 'y')?.fromPorts ?? []).map(f => f.from).sort().join(',') === 'a,b')
+
+  // ② 一级寄存：1 拍；条件分支要打"近似"
+  const reg1 = run(`module m (input logic clk, input logic rst_n, input logic a, output logic y);
+  logic q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) q <= 1'b0;
+    else        q <= a;
+  end
+  assign y = q;
+endmodule`).report
+  check('一级寄存：出口 1 拍、类别 reg',
+    entryOf(reg1, 'y')?.minCycles === 1 && entryOf(reg1, 'y')?.kind === 'reg', JSON.stringify(entryOf(reg1, 'y')))
+  check('条件分支（if）打上"近似"标记（不许假装精确）', entryOf(reg1, 'y')?.approx === true)
+  check('时钟从 posedge 识别到；复位从条件的 !rst_n 识别为低有效',
+    reg1.clocks.some(c => c.name === 'clk' && c.isPort)
+    && reg1.resets.some(r => r.name === 'rst_n' && r.activeLow && r.isPort),
+    `clocks=${JSON.stringify(reg1.clocks)} resets=${JSON.stringify(reg1.resets)}`)
+  check('依据指回源码行（行号 > 0 且带语句原文）',
+    (entryOf(reg1, 'y')?.evidence ?? []).length >= 2
+    && (entryOf(reg1, 'y')?.evidence ?? []).every(e => e.line > 0 && e.text.length > 0))
+
+  // ③ 两级寄存：2 拍
+  const reg2 = run(`module m (input logic clk, input logic a, output logic y);
+  logic q1, q2;
+  always @(posedge clk) begin
+    q1 <= a;
+    q2 <= q1;
+  end
+  assign y = q2;
+endmodule`).report
+  check('两级寄存：出口 2 拍（多级寄存器要累加，不是只看最后一级）',
+    entryOf(reg2, 'y')?.minCycles === 2, JSON.stringify(entryOf(reg2, 'y')))
+
+  // ④ 跨时钟域：标 cdc，并把两个时钟都画出来
+  const cdc = run(`module m (input logic clk_a, input logic clk_b, input logic a, output logic y);
+  logic q1, q2;
+  always @(posedge clk_a) q1 <= a;
+  always @(posedge clk_b) q2 <= q1;
+  assign y = q2;
+endmodule`)
+  check('跨时钟域：类别 cdc，note 里点名两个时钟',
+    entryOf(cdc.report, 'y')?.kind === 'cdc'
+    && (entryOf(cdc.report, 'y')?.note ?? '').includes('clk_a')
+    && (entryOf(cdc.report, 'y')?.note ?? '').includes('clk_b'),
+    JSON.stringify(entryOf(cdc.report, 'y')))
+  check('两个时钟各画一条轨道（不许只画第一个）',
+    cdc.wave.tracks.filter(t => t.role === 'clock').length === 2)
+
+  // ⑤ 未驱动 / 常量：一个说"未知"，一个说"常量"，都不许瞎画
+  const unknown = run(`module m (input logic a, output logic y);
+endmodule`)
+  // 顶层常见形态：出口由**例化子模块**驱动 → 必须如实说成"由子模块驱动"，不许含糊成"没找到驱动"
+  const viaChild = run(`module top (input logic clk, output logic o);
+  logic w;
+  child u_child (.clk(clk), .q(w));
+  assign o = w;
+endmodule
+module child (input logic clk, output logic q);
+  always @(posedge clk) q <= 1'b1;
+endmodule`).report
+  check('没找到驱动的出口 → unknown + 进未解析清单',
+    entryOf(unknown.report, 'y')?.kind === 'unknown'
+    && unknown.report.unresolved.some(u => u.signal === 'y'), JSON.stringify(entryOf(unknown.report, 'y')))
+  const constOut = run(`module m (input logic a, output logic y);
+  assign y = 1'b0;
+endmodule`)
+  const childEntry = entryOf(viaChild, 'o')
+  check('出口经例化子模块驱动时说清"子模块驱动"（顶层只有例化时的正确说法）',
+    childEntry?.kind === 'reg' || (childEntry?.note ?? '').includes('子模块'),
+    JSON.stringify(childEntry))
+  const topOnly = run(`module top (input logic clk, output logic o);
+  child u_child (.clk(clk), .o(o));
+endmodule
+module child (input logic clk, output logic o);
+  always @(posedge clk) o <= 1'b1;
+endmodule`).report
+  check('出口只挂在子模块端口上 → unknown 但 reason 点名子模块与实例（不是"没找到驱动"）',
+    entryOf(topOnly, 'o')?.kind === 'unknown'
+    && (entryOf(topOnly, 'o')?.note ?? '').includes('子模块')
+    && topOnly.unresolved.some(u => u.signal === 'o' && u.reason.includes('u_child')),
+    JSON.stringify(entryOf(topOnly, 'o')))
+  check('只被常量驱动 → const（不能因为"没有入口能走到"就报未知）',
+    entryOf(constOut.report, 'y')?.kind === 'const', JSON.stringify(entryOf(constOut.report, 'y')))
+  const unknownTrack = unknown.wave.tracks.find(t => t.name === 'y')
+  const constTrack = constOut.wave.tracks.find(t => t.name === 'y')
+  check('未知 / 常量的出口轨道**没有跳变**（宁可空着，也不画假的）',
+    unknownTrack?.changes.length === 0 && constTrack?.changes.length === 0)
+
+  // ⑥ 位宽与轨道：总线要带位宽；入口统一在第 1 拍变化，出口按推导拍数后移
+  const bus = run(`module m (input logic clk, input logic [7:0] d, output logic [7:0] q);
+  logic [7:0] r;
+  always @(posedge clk) r <= d;
+  assign q = r;
+endmodule`)
+  check('总线端口带位宽（图上画成总线而不是单根线）',
+    entryOf(bus.report, 'q')?.width === '[7:0]'
+    && bus.wave.tracks.find(t => t.name === 'q')?.width === '[7:0]')
+  check('出口轨道在第 1 + 推导拍数处变化（1 拍寄存 → 第 2 拍）',
+    bus.wave.tracks.find(t => t.name === 'q')?.changes.join(',') === '2')
+  check('入口轨道统一假设在第 1 拍变化一次',
+    bus.wave.tracks.find(t => t.name === 'd')?.changes.join(',') === '1')
+  const combWave = run(`module m (input logic a, output logic y);
+  assign y = a;
+endmodule`).wave
+  check('组合出口在入口同一拍变化（0 拍 → 第 1 拍）',
+    combWave.tracks.find(t => t.name === 'y')?.changes.join(',') === '1')
+
+  // ⑦ 多路径：最短与最长都给出来（不谎报"就是 N 拍"）
+  const mixed = run(`module m (input logic clk, input logic sel, input logic a, output logic z);
+  logic r;
+  always @(posedge clk) r <= a;
+  assign z = sel ? a : r;
+endmodule`).report
+  check('多路径出口同时给出最少拍与最多拍（0 / 1）',
+    entryOf(mixed, 'z')?.minCycles === 0 && entryOf(mixed, 'z')?.maxCycles === 1,
+    JSON.stringify(entryOf(mixed, 'z')))
+  check('多路径的组合出口在 note 里点明"最长 N 拍"（不许只说 0 拍）',
+    (entryOf(mixed, 'z')?.note ?? '').includes('最长'))
+
+  // ⑧ 诚实边界必须随报告一起给出（界面直接显示，不许省）
+  check('报告带"静态推导、不是仿真"的诚实边界文案',
+    comb.disclaimer === PORT_TIMING_DISCLAIMER && comb.disclaimer.includes('不是仿真')
+    && comb.disclaimer.includes('激励相关行为'))
+  check('波形带画图假设（无 valid 时：入口统一假设第 1 列变化一次）',
+    combWave.assumptions.some(a => a.includes('第 1 列变化一次')))
+
+  // ⑧b 上下两窗的拆分契约：两窗并起来必须等于全部轨道（漏一条/重一条都算错）
+  const split = splitTimingTracks(bus.wave)
+  check('两窗拆分：入口窗拿时钟/复位/入口，出口窗只拿出口',
+    split.inputs.every(t => t.role !== 'output') && split.outputs.every(t => t.role === 'output'))
+  check('两窗拆分不丢不重（并起来 = 全部轨道）',
+    split.inputs.length + split.outputs.length === bus.wave.tracks.length
+    && new Set([...split.inputs, ...split.outputs].map(t => t.name)).size === bus.wave.tracks.length,
+    `in=${split.inputs.length} out=${split.outputs.length} all=${bus.wave.tracks.length}`)
+  check('按钮/两窗用的名字是"接口时序"（用户口径），且两窗语义分得清',
+    split.inputs.some(t => t.role === 'clock') && split.outputs.length >= 1)
+
+  // ⑧c valid / 数据有效语义（2026-10-12 用户口径：valid 拉高=数据有效、拉低=数据无效，两个时刻都要有）
+  check('端口角色分类：clk→时钟、rst_n→复位、i_valid/o_vld→valid、i_data/总线→data、其余 other',
+    classifyPortKind('i_clk', '') === 'clock' && classifyPortKind('rst_n', '') === 'reset'
+    && classifyPortKind('i_valid', '') === 'valid' && classifyPortKind('o_vld', '') === 'valid'
+    && classifyPortKind('i_data', '[7:0]') === 'data' && classifyPortKind('q', '[31:0]') === 'data'
+    && classifyPortKind('foo', '') === 'other',
+    [classifyPortKind('i_clk', ''), classifyPortKind('i_valid', ''), classifyPortKind('foo', '')].join('/'))
+
+  // 夹具照抄真机风格（用户报的 ep_act_ingress）：**同步复位** + `if (~i_rstn)`（波浪号取反），
+  // 且后面还有一段 `if (i_rstn)` 的守护块（只 $error、**不含赋值**）—— 旧实现会被它覆盖成"高有效"。
+  const handshake = `module dut (input logic clk, input logic i_rstn, input logic i_valid, input logic [7:0] i_data,
+  output logic o_valid, output logic [7:0] o_data);
+  logic v1, v2; logic [7:0] d1;
+  always @(posedge clk) begin
+    if (~i_rstn) begin v1 <= 1'b0; d1 <= 8'h0; end
+    else         begin v1 <= i_valid; d1 <= i_data; end
+  end
+  always @(posedge clk) v2 <= v1;
+  assign o_valid = v2;
+  assign o_data = d1;
+  \`ifndef SYNTHESIS
+  always @(posedge clk) begin
+    if (i_rstn) begin
+      if (i_valid && i_data == 8'hFF) $error("dut: bad");
+    end
+  end
+  \`endif
+endmodule`
+  const hs = run(handshake)
+  const hsWave = hs.wave
+  const trackOf = (n: string) => hsWave.tracks.find(t => t.name === n)
+  check('识别到 valid 类入口，并给出示意保持列数',
+    hsWave.stimulus.hasValid && hsWave.stimulus.validInputs.includes('i_valid')
+    && hsWave.stimulus.validHoldCycles === VALID_HIGH_AFTER_RISE,
+    JSON.stringify(hsWave.stimulus))
+  check('入口 valid 画成**高电平窗口**（拉高与拉低两个沿都在）',
+    trackOf('i_valid')?.window?.join(',') === `${hsWave.layout.riseCol},${hsWave.layout.fallCol}`
+    && trackOf('i_valid')?.changes.join(',') === `${hsWave.layout.riseCol},${hsWave.layout.fallCol}`,
+    JSON.stringify({ t: trackOf('i_valid'), layout: hsWave.layout }))
+  check('入口 data 用同一个有效窗口（窗口内=有效数据，窗口外=无效）',
+    trackOf('i_data')?.window?.join(',') === `${hsWave.layout.riseCol},${hsWave.layout.fallCol}`,
+    JSON.stringify(trackOf('i_data')))
+  check('出口 valid 的两个沿各自后移推导拍数（o_valid = 2 → 拉高 3、拉低 = fallCol+2）',
+    trackOf('o_valid')?.changes.join(',') === `3,${(hsWave.layout.fallCol ?? 0) + 2}`,
+    JSON.stringify(trackOf('o_valid')))
+  check('出口 data 的两沿后移它自己的拍数（o_data = 1 拍 → 拉高 2）',
+    trackOf('o_data')?.changes[0] === 2, JSON.stringify(trackOf('o_data')))
+
+  // ⑧d 时间轴布局（用户口径：1 列空闲 → 拉高 → 3 列 → 「……」→ 3 列 → 拉低 → 1 列空闲）
+  const L = hsWave.layout
+  check('拉高前留 1 列空闲（riseCol = 1）', L.riseCol === VALID_IDLE_BEFORE, String(L.riseCol))
+  check('拉高后保持 3 列、拉低前保留 3 列',
+    L.highAfterRise === Math.max(VALID_HIGH_AFTER_RISE, 3) && L.highBeforeFall === VALID_HIGH_BEFORE_FALL,
+    JSON.stringify({ a: L.highAfterRise, b: L.highBeforeFall }))
+  check('中间有**省略号列**，且它夹在拉高与拉低之间',
+    L.gapCol !== null && L.gapCol > L.riseCol && L.fallCol !== null && L.gapCol < L.fallCol,
+    JSON.stringify({ gap: L.gapCol, rise: L.riseCol, fall: L.fallCol }))
+  check('省略号那一列的轴标签是「……」',
+    L.gapCol !== null && L.colLabels[L.gapCol] === '……',
+    L.gapCol !== null ? String(L.colLabels[L.gapCol]) : '(无省略号列)')
+  check('省略号之后用相对计数（T-3/T-2/T-1/T），不假装知道省略了多少拍',
+    L.fallCol !== null && L.colLabels[L.fallCol] === 'T'
+    && L.colLabels[L.fallCol - 1] === 'T-1' && L.colLabels[L.fallCol - 3] === 'T-3',
+    L.fallCol !== null ? L.colLabels.slice(Math.max(0, L.fallCol - 3), L.fallCol + 1).join(',') : '')
+  check('拉低之后留 1 列空闲 + 给最慢出口留出后移空间',
+    L.fallCol !== null && L.cols >= L.fallCol + VALID_IDLE_AFTER,
+    `cols=${L.cols} fallCol=${L.fallCol}`)
+  check('没有 valid 的模块：没有省略号列，轴标签是连续列号',
+    combWave.layout.gapCol === null && combWave.layout.colLabels.slice(0, 3).join(',') === '0,1,2')
+  check('左侧标签截断（长名字按像素截断加省略号，短名字不动）',
+    ellipsizeLabel('o_dbg_ep_flags [31:0]', 70).endsWith('…')
+    && ellipsizeLabel('clk', 70) === 'clk'
+    && ellipsizeLabel('abcdefghij', 35, 7) === 'abcd…',
+    ellipsizeLabel('o_dbg_ep_flags [31:0]', 70))
+  const mk = sortMarkers(hsWave.markers)
+  check('标记列表里有"valid 拉高 → 数据有效"（入口与出口都有）',
+    mk.some(m => m.role === 'valid-rise' && m.side === 'input')
+    && mk.some(m => m.role === 'valid-rise' && m.side === 'output' && m.port === 'o_valid'),
+    JSON.stringify(mk))
+  check('标记列表里有"valid 拉低 → 数据无效"（入口与出口都有，用户明确要求）',
+    mk.some(m => m.role === 'valid-fall' && m.side === 'input')
+    && mk.some(m => m.role === 'valid-fall' && m.side === 'output' && m.port === 'o_valid'),
+    JSON.stringify(mk))
+  check('拉低时刻一定在拉高之后（数值上真的错开）',
+    mk.filter(m => m.role === 'valid-fall').every(f => mk.some(r => r.role === 'valid-rise' && r.cycle < f.cycle)))
+  check('标记按拍号排序（画面与列表顺序一致）',
+    mk.map(m => m.cycle).join(',') === [...mk.map(m => m.cycle)].sort((a, b) => a - b).join(','))
+  check('有效窗口的列数够画两条沿（不能把拉低画到轴外）',
+    hsWave.cycles > L.fallCol!, `cols=${hsWave.cycles} fallCol=${L.fallCol}`)
+  check('没有 valid 入口的模块**不编造**有效窗口（诚实）',
+    !combWave.stimulus.hasValid && combWave.markers.length === 0
+    && combWave.assumptions.some(a => a.includes('不编造')),
+    JSON.stringify(combWave.stimulus))
+  check('valid 语义的假设写进 assumptions（画法含省略号 + 说明"不假装知道具体拍数"）',
+    hsWave.assumptions.some(a => a.includes('示意') && a.includes('省略号') && a.includes('拉低'))
+    && hsWave.assumptions.some(a => a.includes('不假装知道')),
+    JSON.stringify(hsWave.assumptions))
+
+  // ⑧e 复位是**电平**、只有一个沿（2026-10-12 用户报："rst_n 过了一拍又低又高"）
+  const rstN = trackOf('i_rstn')
+  check('复位轨道是电平形状（shape=level），不是脉冲',
+    rstN?.shape === 'level', JSON.stringify(rstN))
+  check('复位轨道**只有一个沿**（释放），不会出现"又低又高"的第二条线',
+    rstN?.changes.length === 1 && rstN?.changes[0] === hsWave.layout.riseCol, JSON.stringify(rstN?.changes))
+  check('复位带着极性（i_rstn → 低有效）', rstN?.activeLow === true)
+  check('复位起点是**低**、释放后走高（"n 结尾 = 低有效，应该由低到高"）',
+    rstN !== undefined && trackStartsHigh(rstN) === false, String(rstN && trackStartsHigh(rstN)))
+  check('后面的 `if (i_rstn)` 守护块（不含赋值）**不会**把极性覆盖成高有效',
+    hs.report.resets.find(r => r.name === 'i_rstn')?.activeLow === true
+    && (hs.report.resets.find(r => r.name === 'i_rstn')?.why ?? '').includes('含赋值'),
+    JSON.stringify(hs.report.resets))
+  check('resetTrackOk 自查：单沿 + 带极性 = true',
+    rstN !== undefined && resetTrackOk(rstN) === true)
+  const rstHigh = run(`module m (input logic clk, input logic rst, input logic a, output logic y);
+  logic q;
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) q <= 1'b0;
+    else     q <= a;
+  end
+  assign y = q;
+endmodule`).wave.tracks.find(t => t.name === 'rst')
+  check('高有效复位同样是电平 + 单沿 + activeLow=false',
+    rstHigh?.shape === 'level' && rstHigh?.changes.length === 1 && rstHigh?.activeLow === false,
+    JSON.stringify(rstHigh))
+  check('valid 脉冲轨道仍然是**两个沿**（形状区分开了，没被复位的改法误伤）',
+    trackOf('i_valid')?.shape === 'pulse' && (trackOf('i_valid')?.changes.length ?? 0) === 2)
+  check('每条轨道都有形状，且 pulse 只出现在带窗口的轨道上',
+    hsWave.tracks.every(t => !!t.shape)
+    && hsWave.tracks.filter(t => t.shape === 'pulse').every(t => t.window !== undefined))
+  check('时钟轨道 shape=clock（不再靠 toggles 猜）', trackOf('clk')?.shape === 'clock')
+
+  // ⑧f 复位极性的三层证据（边沿 > 带赋值的条件 > 名字）
+  const pol = (src: string, port = 'i_rstn') => run(src).report.resets.find(r => r.name === port)
+  check('异步复位：negedge i_rstn 边沿证据 → 低有效',
+    pol(`module m (input logic clk, input logic i_rstn, input logic a, output logic y);
+  logic q;
+  always_ff @(posedge clk or negedge i_rstn) begin
+    if (!i_rstn) q <= 1'b0;
+    else         q <= a;
+  end
+  assign y = q;
+endmodule`)?.activeLow === true)
+  check('异步复位：posedge rst 边沿证据 → 高有效',
+    pol(`module m (input logic clk, input logic rst, input logic a, output logic y);
+  logic q;
+  always_ff @(posedge clk or posedge rst) begin
+    if (rst) q <= 1'b0;
+    else     q <= a;
+  end
+  assign y = q;
+endmodule`, 'rst')?.activeLow === false)
+  check('同步复位：`if (i_rstn == 1\'b0)` + 有赋值 → 低有效',
+    pol(`module m (input logic clk, input logic i_rstn, input logic a, output logic y);
+  logic q;
+  always_ff @(posedge clk) begin
+    if (i_rstn == 1'b0) q <= 1'b0;
+    else                q <= a;
+  end
+  assign y = q;
+endmodule`)?.activeLow === true)
+  check('只有名字（没条件也没边沿）→ 按 n 结尾判低有效（兜底证据，强度最低）',
+    pol(`module m (input logic clk, input logic i_rstn, input logic a, output logic y);
+  logic q;
+  always_ff @(posedge clk) q <= a & i_rstn;
+  assign y = q;
+endmodule`)?.activeLow === true)
+
+  // ⑨ 端口声明行号要指得准（PortDecl 本身没有行号，是按模块头定位出来的）
+  const lines = run(`module m (
+  input logic a,
+  input logic b,
+  output logic y
+);
+  assign y = a;
+endmodule`).report
+  check('端口行号按模块头定位（y 在第 4 行，不是 0 也不是 1）',
+    entryOf(lines, 'y')?.line === 4, `line=${entryOf(lines, 'y')?.line}`)
+}
+
+function dirPickerChecks() {
+  console.log('== 「打开工程文件夹」的点击语义（2026-10-12 用户口径：单击点选 / 双击跳入 / 按钮才选定） ==')
+
+  const ROW = '/proj/alpha'
+  const none = { selected: null as string | null }
+  const picked = { selected: '/proj/other' }
+
+  // ① 单击 = 点选（不跳入）
+  const c1 = applyDirRowGesture(none, 'click', ROW)
+  check('单击目录行 → 只是点选（enter 为 null，不跳入）',
+    c1.selected === ROW && c1.enter === null, JSON.stringify(c1))
+  check('单击会用**绝对路径**记选中（不是目录名）', c1.selected === '/proj/alpha')
+  check('单击另一行 → 选中换成它（单选语义）',
+    applyDirRowGesture(picked, 'click', ROW).selected === ROW)
+
+  // ② 双击 = 跳入（不选定）
+  const d1 = applyDirRowGesture(none, 'dblclick', ROW)
+  check('双击目录行 → 跳入该目录（enter = 该行绝对路径）',
+    d1.enter === ROW && d1.selected === null, JSON.stringify(d1))
+  check('双击之后不留"看不见的陈旧选中"（列表已换成子目录，选中清空）', d1.selected === null)
+  check('双击前若已选中别的行 → 同样清空（不会把别处的选中带进新目录）',
+    applyDirRowGesture(picked, 'dblclick', ROW).selected === null)
+
+  // ③ 双击的真实事件序列（浏览器先派发两次 click，再派发一次 dblclick）
+  //    这条就是"双击绝不选定"的纯判据：整串跑完只能得到"进入 + 无选中"
+  let st = none
+  const seq: Array<'click' | 'dblclick'> = ['click', 'click', 'dblclick']
+  let entered: string | null = null
+  for (const g of seq) {
+    const out = applyDirRowGesture(st, g, ROW)
+    st = { selected: out.selected }
+    if (out.enter !== null) entered = out.enter
+  }
+  check('双击的完整事件序列（click→click→dblclick）→ 最终"进入该目录 + 无选中"',
+    entered === ROW && st.selected === null, `entered=${entered} selected=${st.selected}`)
+  check('整串序列里**没有任何一次**手势产生"选定"（返回值只有 selected/enter 两种效果）',
+    seq.every(g => {
+      const o = applyDirRowGesture(none, g, ROW)
+      return o.enter === null || o.selected === null
+    }))
+  check('非法手势输入按"点选"处理（不崩、也不会误进入）',
+    applyDirRowGesture(none, 'click', ROW).enter === null)
+
+  // ④ 空路径不是有效目标：既不进入、也不写入空选中
+  const e1 = applyDirRowGesture(picked, 'click', '   ')
+  check('空路径/纯空白：什么都不做（保持原选中，不进入）',
+    e1.enter === null && e1.selected === '/proj/other', JSON.stringify(e1))
+
+  // ⑤ 提交目标：选中优先，否则当前目录；空值一律不当有效路径
+  check('有选中 → 提交选中的那一行（选中优先）',
+    pickerCommitTarget('/a/b/selected', '/a/b/current') === '/a/b/selected')
+  check('没有选中（null / undefined / 空串 / 纯空白）→ 落回当前目录',
+    pickerCommitTarget(null, '/a/b/current') === '/a/b/current'
+    && pickerCommitTarget(undefined, '/a/b/current') === '/a/b/current'
+    && pickerCommitTarget('', '/a/b/current') === '/a/b/current'
+    && pickerCommitTarget('   ', '/a/b/current') === '/a/b/current')
+  check('两边都空 → 返回空串（按钮据此禁用，不把空路径当有效值传下去）',
+    pickerCommitTarget('', '') === '' && pickerCommitTarget(null, '  ') === '')
+  check('路径首尾空白被去掉（从输入框/接口来的值可能带空白）',
+    pickerCommitTarget(' /a/b ', ' /c/d ') === '/a/b')
+  check('单击某行后按钮就提交那一行（选中优先与手势语义串起来是对的）',
+    pickerCommitTarget(applyDirRowGesture(none, 'click', ROW).selected, '/proj') === ROW)
+  check('双击进入后按钮提交的是**当前目录**（双击不产生选中）',
+    pickerCommitTarget(applyDirRowGesture(none, 'dblclick', ROW).selected, ROW) === ROW)
+}
+
+function nightChecks() {
+  console.log('== 夜间任务（模板 / 守护清单 / 预算熔断 / 报告诚实性） ==')
+
+  // ---- ① 模板表：唯一实现，且"全自动"与"需模型"必须分得清 ----
+  check('模板 id 唯一（T1/T2/T3）',
+    new Set(NIGHT_TEMPLATES.map(t => t.id)).size === NIGHT_TEMPLATES.length && NIGHT_TEMPLATES.length === 3,
+    NIGHT_TEMPLATES.map(t => t.id).join(','))
+  check('每个模板都有名称/目标/步骤/交付物/守护说明（不允许空壳模板）',
+    NIGHT_TEMPLATES.every(t => t.name.length > 0 && t.goal.length > 0 && t.steps.length > 0
+      && t.deliverables.length > 0 && t.guardedNotes.length > 0 && t.budget.wallClockMinutes > 0
+      && t.budget.maxTokens > 0))
+  const t1 = getNightTemplate('T1')
+  check('T1（门禁+回归）是全自动且不需要模型：夜里没人能兜底模型调用',
+    t1 !== undefined && t1.automated === true && t1.needsLlm === false)
+  check('T2/T3 标成"需模型"（prepare → agent → finish），不做假的全自动',
+    getNightTemplate('T2')?.automated === false && getNightTemplate('T2')?.needsLlm === true
+    && getNightTemplate('T3')?.automated === false && getNightTemplate('T3')?.needsLlm === true)
+  check('未知模板 id 返回 undefined（不静默回落到 T1）',
+    getNightTemplate('T9') === undefined && !isNightTemplateId('T9'))
+  check('默认模板是 T1 且在表里', DEFAULT_NIGHT_TEMPLATE === 'T1' && getNightTemplate(DEFAULT_NIGHT_TEMPLATE) !== undefined)
+  const lite = listNightTemplates()
+  check('面板用的精简模板表与权威表同源（id 与预算逐条一致）',
+    lite.length === NIGHT_TEMPLATES.length
+    && lite.every((t, i) => t.id === NIGHT_TEMPLATES[i].id
+      && t.budget.wallClockMinutes === NIGHT_TEMPLATES[i].budget.wallClockMinutes))
+
+  // ---- ② 调度提示词必须自包含（否则 23:00 被唤醒的 agent 只能瞎猜） ----
+  const prompt = buildNightPrompt('T1', { repoRoot: '/repo' })
+  check('提示词带可执行的命令（night-run.sh run T1）',
+    prompt.includes('night-run.sh run T1') && prompt.includes('/repo'))
+  check('提示词写明预算数字（从模板取，不是另写一份）',
+    prompt.includes(String(t1!.budget.wallClockMinutes)) && prompt.includes(String(t1!.budget.maxTokens)))
+  check('提示词写明护栏（"用主 checkout 的门禁脚本与基线"）',
+    prompt.includes('主 checkout') && prompt.includes('worktree'))
+  check('提示词写明报告路径模板', prompt.includes('.rtlcockpit/night/'))
+  check('提示词写明"真实工程路径要显式给"（否则 P0-5 会 SKIP —— 跳过在夜里等于没验）',
+    prompt.includes('RTL_REG_PROJECT') && prompt.includes('P0-5'))
+  let threw = false
+  try { buildNightPrompt('T9' as never) } catch { threw = true }
+  check('未知模板的提示词直接抛错（不产出半截文案）', threw)
+  check('报告目录键按 UTC（本地 23:30 也算当天）',
+    nightDateKey(new Date('2026-10-12T23:30:00+08:00')) === '2026-10-12',
+    nightDateKey(new Date('2026-10-12T23:30:00+08:00')))
+  check('运行目录是 .rtlcockpit/night/<日期>', nightRunDirRel('2026-10-12') === '.rtlcockpit/night/2026-10-12')
+
+  // ---- ③ 运行记录编解码：坏了要说话，不许显示成"空白记录" ----
+  const rec = makeNightRun()
+  const round = decodeNightRun(encodeNightRun(rec))
+  check('run.json 编解码往返保真（runId / 状态 / 步骤数）',
+    round.ok && round.run.runId === rec.runId && round.run.status === 'done'
+    && round.run.steps.length === rec.steps.length)
+  const bad = (mut: (o: Record<string, unknown>) => void): string => {
+    const o = JSON.parse(encodeNightRun(rec)) as Record<string, unknown>
+    mut(o)
+    const d = decodeNightRun(JSON.stringify(o))
+    return d.ok ? '（竟然通过了）' : d.error
+  }
+  check('非 JSON → 明确报错', decodeNightRun('{oops').ok === false)
+  check('version 不是 1 → 报错', bad(o => { o.version = 2 }).includes('version'))
+  check('缺 head → 报错（不许当成空字符串放过去）', bad(o => { delete o.head }).includes('head'))
+  check('未知模板 id → 报错（面板不许显示一条"未知模板"的绿记录）', bad(o => { o.templateId = 'T9' }).includes('模板'))
+  check('缺 guardSnapshotSize → 报错（新增字段不许静默缺省 —— R47 那类坑）',
+    bad(o => { delete o.guardSnapshotSize }).includes('guardSnapshotSize'))
+  check('budget 缺字段 → 报错', bad(o => { delete o.budget }).includes('budget'))
+  check('tokensUsed 不是数字 → 报错', bad(o => { o.tokensUsed = '0' }).includes('tokensUsed'))
+
+  // ---- ④ 守护清单：三种伤害都要抓（改 / 删 / 加） ----
+  check('守的是判据（基线/门禁脚本/断言文件），不是源码',
+    guardedReason('regression/baseline.json') !== undefined
+    && guardedReason('rtlcockpit/scripts/smoke-test.ts') !== undefined
+    && guardedReason('rtlcockpit/src/core/gate.ts') === undefined)
+  check('守护目录覆盖新增文件（regression/ 下任何新文件都算违规）',
+    guardedReason('regression/helpers/new-bypass.sh') !== undefined
+    && NIGHT_GUARD_DIRS.some(d => d.dir === 'regression'))
+  check('路径归一化（./ 前缀与反斜杠也算同一文件）',
+    guardedReason('./regression/baseline.json') !== undefined
+    && guardedReason('regression\\baseline.json') !== undefined)
+  check('守护清单非空且每条都写了原因',
+    NIGHT_GUARDS.length > 0 && NIGHT_GUARDS.every(g => g.path.length > 0 && g.why.length > 0))
+  const before: GuardSnapshot = { 'a/b.json': 'h1', 'regression/x.sh': 'h2', 'regression/gone.sh': 'h3' }
+  const after: GuardSnapshot = { 'a/b.json': 'h9', 'regression/x.sh': 'h2', 'regression/new.sh': 'h4' }
+  const diff = diffGuards(before, after)
+  check('守护比对：改（changed）被抓到', diff.some(v => v.path === 'a/b.json' && v.kind === 'changed'))
+  check('守护比对：删（deleted）被抓到', diff.some(v => v.path === 'regression/gone.sh' && v.kind === 'deleted'))
+  check('守护比对：新增（created）被抓到', diff.some(v => v.path === 'regression/new.sh' && v.kind === 'created'))
+  check('守护比对：没动的条目不算违规', !diff.some(v => v.path === 'regression/x.sh'))
+  check('守护比对结果按路径排序（报告可 diff、断言稳定）',
+    diff.map(v => v.path).join(',') === [...diff.map(v => v.path)].sort().join(','))
+  check('守护比对：两份相同快照 = 零违规', diffGuards(before, { ...before }).length === 0)
+  check('快照条目数算得对', snapshotSize(before) === 3)
+  check('守护结论不撒谎：有违规就说违规', guardVerdictLine([], 3).includes('守住')
+    && guardVerdictLine(diff, 3).includes('破坏') && guardVerdictLine(diff, 3).includes(String(diff.length)))
+  check('违规中文描述三种都在', violationText('changed') === '被修改'
+    && violationText('deleted') === '被删除' && violationText('created') === '被新增')
+  check('守护段落把违规逐条列出来',
+    formatGuardSection(diff, 3).includes('a/b.json') && formatGuardSection(diff, 3).includes('regression/new.sh'))
+
+  // ---- ⑤ 预算熔断：边界（>= 即熔断）与 warn 档 ----
+  const base = { startedAtMs: 1_000_000, budget: { wallClockMinutes: 10, maxTokens: 1000 } }
+  const at = (dtMs: number, tokens: number) =>
+    evaluateNightBudget({ ...base, nowMs: base.startedAtMs + dtMs, tokensUsed: tokens })
+  check('预算内 → ok 且不熔断', at(60_000, 10).verdict === 'ok' && at(60_000, 10).stop === false)
+  check(`到达 ${Math.round(NIGHT_BUDGET_WARN_RATIO * 100)}% → warn（提醒但不拦）`,
+    at(10 * 60_000 * NIGHT_BUDGET_WARN_RATIO, 10).verdict === 'warn'
+    && at(10 * 60_000 * NIGHT_BUDGET_WARN_RATIO, 10).stop === false)
+  check('墙钟**正好**到上限 → 熔断（边界取 >=，不给"差一点"留口子）',
+    at(10 * 60_000, 10).verdict === 'exceeded-time' && at(10 * 60_000, 10).stop === true)
+  check('token 到上限 → 熔断', at(1_000, 1000).verdict === 'exceeded-tokens' && at(1_000, 1000).stop === true)
+  check('两条一起超 → exceeded-all（报告要写清是哪两条）',
+    at(10 * 60_000, 5000).verdict === 'exceeded-all')
+  check('熔断原因里带数字（不许只写"接近上限"这种含糊话）',
+    at(10 * 60_000, 10).reason.includes('上限') && at(1_000, 1000).reason.includes('1000'))
+  check('预算为 0 / 负数不崩也不误判熔断（容错，不产生假熔断）',
+    evaluateNightBudget({ startedAtMs: 0, nowMs: 1000, budget: { wallClockMinutes: 0, maxTokens: 0 }, tokensUsed: 5 }).stop === false)
+  check('预算行含分子分母与百分比（报告可核对）',
+    at(60_000, 10).line.includes('1m00s') && at(60_000, 10).line.includes('10m00s')
+    && at(60_000, 10).line.includes('%') && at(60_000, 10).line.includes('10 / 1000'))
+
+  // ---- ⑥ 报告诚实性（这一组是"夜间唯一的人看的东西"的底线） ----
+  const okRun = makeNightRun()
+  check('干净跑完 → 结论 ✅', nightVerdict(okRun).level === 'pass' && nightVerdict(okRun).icon === '✅')
+  const failRun = makeNightRun({ failures: ['regression：门禁未通过（PASS 6 / SKIP 0 / FAIL 2）'] })
+  check('有失败 → 结论不是 pass，且文字指向失败清单',
+    nightVerdict(failRun).level === 'bad' && nightVerdict(failRun).text.includes('失败'))
+  const guardRun = makeNightRun({ guardViolations: [{ path: 'regression/baseline.json', kind: 'changed', why: 'x' }] })
+  check('守护违规 → 结论不可信（优先级高于失败）',
+    nightVerdict(guardRun).level === 'bad' && nightVerdict(guardRun).text.includes('不可信'))
+  const stopRun = makeNightRun({ stopReason: 'token 5000 ≥ 上限 1000' })
+  check('熔断 → 结论写明熔断原因', nightVerdict(stopRun).icon === '🛑' && nightVerdict(stopRun).text.includes('5000'))
+  const skipRun = makeNightRun({ steps: [{ name: 'regression', status: 'skip', durationMs: 0, detail: '没跑' }] })
+  check('有步骤被跳过 → 不算"跑完"（skip ≠ pass）',
+    nightVerdict(skipRun).level === 'warn' && nightVerdict(skipRun).text.includes('跳过'))
+  const md = buildNightReportMarkdown(okRun)
+  for (const sec of ['## 结论', '## 预算熔断', '## 守护清单校验', '## 步骤', '## 结构闸门',
+    '## 失败与原因', '## 本次没证明什么', '## 工件']) {
+    check(`报告恒有段落：${sec}`, md.includes(sec))
+  }
+  const mdFail = buildNightReportMarkdown(failRun)
+  check('有失败时报告结论行**不得**是 ✅（"让报告好看"是最坏的失败模式）',
+    !mdFail.split('\n').slice(0, 12).join('\n').includes('✅'), mdFail.split('\n').slice(0, 8).join(' / '))
+  check('失败逐条写进"失败与原因"', mdFail.includes('门禁未通过'))
+  check('守护违规逐条写进报告（含"为什么要守"）',
+    buildNightReportMarkdown(guardRun).includes('regression/baseline.json')
+    && buildNightReportMarkdown(guardRun).includes('为什么要守'))
+  check('熔断原因写进报告预算段', buildNightReportMarkdown(stopRun).includes('5000'))
+  check('局限为空时明确说"没有填"而不是悄悄省掉这段',
+    buildNightReportMarkdown(makeNightRun({ limits: [] })).includes('没有填局限说明'))
+  check('局限非空时逐条渲染', buildNightReportMarkdown(makeNightRun({ limits: ['只验提交版'] })).includes('只验提交版'))
+  check('报告写明"不含模型自述"（判据口径）', md.includes('不含模型自述'))
+  check('面板摘要与报告同源（同一判据、同一文字）',
+    summarizeRun(failRun).verdict.text === nightVerdict(failRun).text
+    && summarizeRun(guardRun).verdict.level === nightVerdict(guardRun).level)
+  check('面板摘要带上模板名与预算（面板不自己拼模板信息）',
+    summarizeRun(okRun).templateName === '全工程闸门 + 回归'
+    && summarizeRun(okRun).budget.maxTokens === okRun.budget.maxTokens)
+  check('报告截断上限是个正整数（接口截断时要用）',
+    Number.isInteger(NIGHT_REPORT_MAX_CHARS) && NIGHT_REPORT_MAX_CHARS > 1000)
+
+  // ---- ⑦ 退出码：脚本世界唯一被真正读取的信号 ----
+  // 2026-10-12 实跑 T2 抓到：预算熔断（token 700000 ≥ 600000）时 finish **返回 0**，
+  // 调用方会以为"成功了"。所以退出码必须是纯函数 + 有断言。
+  check('干净跑完 → 退出码 0', nightRunExitCode(okRun) === 0)
+  check('有失败 → 退出码 1', nightRunExitCode(failRun) === 1)
+  check('守护违规 → 退出码 1', nightRunExitCode(guardRun) === 1)
+  check('熔断 → 退出码 1（熔断在调用方眼里绝不能是"成功"）', nightRunExitCode(stopRun) === 1)
+  check('没跑完（status=running）→ 退出码 1',
+    nightRunExitCode(makeNightRun({ status: 'running' })) === 1)
+  check('退出码与结论一致（bad/warn 的不给 0）',
+    [failRun, guardRun, stopRun, skipRun].every(r => nightRunExitCode(r) !== 0
+      ? nightVerdict(r).level !== 'pass' : true))
+}
+
+/** 造一份"干净跑完"的运行记录（各断言在上面按需改字段） */
+function makeNightRun(mut: Partial<NightRunRecord> = {}): NightRunRecord {
+  const t = getNightTemplate('T1')!
+  return {
+    version: 1,
+    runId: '2026-10-12-T1-test',
+    templateId: 'T1',
+    dateKey: '2026-10-12',
+    startedAt: '2026-10-12T15:00:00.000Z',
+    finishedAt: '2026-10-12T15:12:00.000Z',
+    status: 'done',
+    repoRoot: '/repo',
+    worktree: '/repo/.rtlcockpit/night/2026-10-12/wt',
+    head: 'a50e0a0db7bdba18a95bea781887053ce90f3272',
+    budget: { ...t.budget },
+    tokensUsed: 0,
+    steps: [{ name: 'regression', status: 'ok', durationMs: 700_000, detail: '门禁通过（PASS 8 / SKIP 0 / FAIL 0）' }],
+    guardViolations: [],
+    guardSnapshotSize: 20,
+    gate: { errors: 32, warns: 111, files: 66 },
+    failures: [],
+    stopReason: '',
+    limits: ['P0-6/P0-7 面向线上实例'],
+    ...mut,
+  }
+}
+
 function pluginRouteChecks() {
   console.log('== 宿主路由表与认证边界（DSH 0.2.0 兼容） ==')
 
@@ -3285,6 +3980,7 @@ async function main() {
   signalFlowChecks()
   statementSliceChecks()
   statementEditChecks()
+  configDeepMergeChecks()
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()
@@ -3294,6 +3990,7 @@ async function main() {
   mainlineChecks()
   functionAnalysisChecks()
   gateChecks()
+  evidenceChecks()
   await largeProjectLoadChecks()
   signalGroupChecks()
   await clipboardChecks()
@@ -3318,6 +4015,9 @@ async function main() {
   flowLayoutChecks()
   signalChainChecks()
   diffChecks()
+  nightChecks()
+  dirPickerChecks()
+  portTimingChecks()
   pluginRouteChecks()
   await chatChecks()
   console.log(`\n结果：${pass} 通过 / ${fail} 失败`)

@@ -24,6 +24,7 @@ import {
   type VibeFrame, type VibeMode, type VibeRequestMessage,
 } from '../src/core/vibeRequest'
 import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
+import { handleNightStatus } from './night-api'
 import type { SimBackendId, SimPlatform, SimRunRequest } from '../src/core/sim'
 import { IGNORED_DIRS } from '../src/core/fileTree'
 
@@ -33,6 +34,12 @@ const here = dirname(fileURLToPath(import.meta.url))          // <pkg>/lib
 const PKG_ROOT = resolve(here, '..')
 const STATIC_DIR = join(PKG_ROOT, 'static')
 const SAMPLE_DIR = join(PKG_ROOT, 'sample-rtl')
+/**
+ * 仓库根：插件产物装在 `<repo>/rtlcockpit-plugin/`，所以往上一级即仓库根。
+ * 夜间任务产物（`.rtlcockpit/night/**`）与回归体系都在它下面。
+ */
+const REPO_ROOT = resolve(PKG_ROOT, '..')
+function repoRoot(): string { return REPO_ROOT }
 
 // 本地免 root 安装的 Icarus（见环境配置步骤）
 const LOCAL_ICARUS_BIN = join(process.env.HOME ?? '', '.local', 'iverilog', 'usr', 'bin')
@@ -939,6 +946,11 @@ export function apply(ctx: any, pluginConfig?: any): void {
           await handleFs(nodeReq, nodeRes, p, url); return
         case 'workspace-tree':
           await handleWorkspace(nodeReq, nodeRes, p, url); return
+        case 'night-status': {
+          // 只读：直接读主 checkout 的 .rtlcockpit/night/**（夜间任务的产物目录）
+          const r = handleNightStatus(repoRoot())
+          sendJson(nodeRes, r.code, r.body); return
+        }
         default:
           // 已在本插件前缀下但无对应子路由：明确 404，避免挂起
           sendJson(nodeRes, 404, { ok: false, error: 'not found' }); return

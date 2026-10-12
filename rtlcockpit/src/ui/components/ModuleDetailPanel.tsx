@@ -46,6 +46,8 @@ interface Props {
   funcRunning?: boolean
   /** 只分析**当前模块**（详情页里的按钮） */
   onAnalyzeModule?: () => void
+  /** 打开「接口时序」浮层（静态推导的示意波形；常驻入口，不需要开关） */
+  onShowPortTiming?: () => void
   /** 保存整份文件新内容（由 App 写回磁盘/状态） */
   onSaveSource: (newSource: string) => Promise<void>
   onClose: () => void
@@ -391,6 +393,11 @@ export default function ModuleDetailPanel(p: Props) {
         <b>{p.target.moduleName}</b>
         <span className="detail-file" title={p.target.file}>{p.target.file}</span>
         <span className="spacer" />
+        <button className="mini-btn" data-testid="port-timing-open"
+                title="接口时序：从 assign/always 结构静态推导入口→出口隔了几级寄存器，弹层里上下两窗分别画入口/出口**示意**波形（示意，不是仿真）"
+                onClick={() => p.onShowPortTiming?.()}>
+          📈 接口时序
+        </button>
         <button className="mini-btn"
                 onClick={p.onViewInOverview}>
           在全览中展开

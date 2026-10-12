@@ -20,6 +20,7 @@ export type PluginRouteId =
   | 'fs-file-read'
   | 'fs-file-write'
   | 'workspace-tree'
+  | 'night-status'
   | 'api-not-found'
   | 'not-found'
 
@@ -34,6 +35,9 @@ export const PLUGIN_API_ROUTES: readonly { id: PluginRouteId; method: string; pa
   { id: 'fs-file-read', method: 'GET', path: '/api/rtlcockpit/fs/file' },
   { id: 'fs-file-write', method: 'POST', path: '/api/rtlcockpit/fs/file' },
   { id: 'workspace-tree', method: 'GET', path: '/api/rtlcockpit/workspace/tree' },
+  // 夜间任务的**只读**状态（昨晚跑了什么 / 花了多少 / 哪里失败）。夜间干活是
+  // `scripts/night-run.sh` 在本机跑，所以这里**故意没有**"启动夜间任务"的端点。
+  { id: 'night-status', method: 'GET', path: '/api/rtlcockpit/night/status' },
 ]
 
 export const PLUGIN_ROUTE_PREFIX = '/rtlcockpit'

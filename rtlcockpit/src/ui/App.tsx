@@ -5,6 +5,8 @@ import { loadIncludeClosure } from '../core/includeResolver'
 import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
 import { evaluateGate, type GateReport } from '../core/gate'
 import GateView from './components/GateView'
+import NightPanel from './components/NightPanel'
+import PortTimingView from './components/PortTimingView'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
   parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
@@ -583,6 +585,10 @@ export default function App() {
 
   /** 全工程体检：**浮层**（不占右侧框图位置，看完关掉）——R39 按用户口径调整 */
   const [showGatePanel, setShowGatePanel] = useState(false)
+  /** 夜间任务：只读浮层（数据来自 /api/rtlcockpit/night/status；调度在 DSH 宿主） */
+  const [showNightPanel, setShowNightPanel] = useState(false)
+  /** 端口时序（2408.08927）：静态推导的示意波形浮层（入口在模块详情面板里） */
+  const [showPortTiming, setShowPortTiming] = useState(false)
   const [fullGateReport, setFullGateReport] = useState<GateReport | null>(null)
   const [gateRunning, setGateRunning] = useState(false)
   const runFullGate = useCallback(() => {
@@ -913,6 +919,7 @@ export default function App() {
                 setShowGatePanel(true)
                 if (!fullGateReport) runFullGate()
               }}
+              onOpenNightPanel={() => setShowNightPanel(true)}
               onToggleGate={() => setCfg(prev => {
                 const enabled = !prev.enhancements.gate.enabled
                 return {
@@ -1039,13 +1046,14 @@ export default function App() {
                   onEdit(insight.mod.file, next)
                   await writeFileToDisk(insight.mod.file, next)
                 }}
-                onClose={() => setDetailTarget(null)}
+                onClose={() => { setDetailTarget(null); setShowPortTiming(false) }}
                 onViewInOverview={onViewInOverview}
                 funcEntry={moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)]}
                 funcStale={isStale(moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)],
                   moduleDigest(insight.src, insight.mod))}
                 funcRunning={!!funcProgress?.running}
                 onAnalyzeModule={() => void analyzeModules([insight.mod])}
+                onShowPortTiming={() => setShowPortTiming(true)}
               />
             )
           })()}
@@ -1135,6 +1143,29 @@ export default function App() {
         milestoneProgress={Object.fromEntries(milestones.map(m => [m.id, m.progress]))}
         onOpenConfig={() => setShowConfig(true)}
       />
+
+      {/* 端口时序（推导）浮层：只在模块详情里点开；目标模块一旦关闭就一起收掉 */}
+      {showPortTiming && detailTarget && (() => {
+        const insight = moduleInsights.get(moduleKey(detailTarget.file, detailTarget.moduleName))
+        if (!insight) return null
+        return (
+          <div className="pt-overlay" data-testid="port-timing-overlay">
+            <PortTimingView
+              mod={insight.mod}
+              source={insight.src}
+              onClose={() => setShowPortTiming(false)}
+              onJumpLine={line => { onReveal(insight.mod.file, line) }}
+            />
+          </div>
+        )
+      })()}
+
+      {/* 夜间任务只读浮层（固定右下角，默认不渲染 → 不影响任何既有布局/回归项） */}
+      {showNightPanel && (
+        <div className="night-overlay" data-testid="night-overlay">
+          <NightPanel onClose={() => setShowNightPanel(false)} />
+        </div>
+      )}
 
       {showConfig && <ConfigPage cfg={cfg} sdcFiles={sdcFiles}
                                   onChange={setCfg} onClose={() => setShowConfig(false)} />}

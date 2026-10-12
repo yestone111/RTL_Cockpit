@@ -7,6 +7,8 @@ rtlcockpit-plugin/sample-rtl/
 # 回归测试工具与产物（可随时重建，见 regression/README.md）
 regression/.tools/
 regression/artifacts/
+# 夜间任务产物（worktree 副本 / run.json / report.md；可随时重建，见 回归清单.md §Q）
+.rtlcockpit/
 # 本地缓存/日志
 *.log
 .DS_Store

@@ -27,6 +27,12 @@ export interface CockpitConfig {
      * （15 条启发式规则：CDC 同步 / 组合环 / 锁存器 / 多驱动 / 门控时钟…）接进来。
      * 默认**关闭**（像 SpecLens 一样需要勾选）；关闭时零占用、不跑任何检查。
      */
+    /**
+     * 证据与验收（2026-10-01，R46）：灵感来自 2609.30266（证据必须独立采集）
+     * 与 2609.20812（验收不许自述）。开着时，AI 回复里的"通过/已验证"类结论
+     * 必须能对上**独立证据**（工具调用产物），否则在消息上标"自述，未验证"。
+     */
+    evidence: { enabled: boolean }
     gate: {
       enabled: boolean
       strict: boolean
@@ -117,7 +123,7 @@ export interface CockpitConfig {
   }
 }
 
-export const CONFIG_VERSION = '1.7.4'
+export const CONFIG_VERSION = '1.7.5'
 
 /** 版本号比较（仅用于配置迁移判断） */
 function versionLt(a: string, b: string): boolean {
@@ -145,6 +151,7 @@ export function defaultConfig(): CockpitConfig {
     enhancements: {
       speclens: { enabled: false },
       tokenStats: { enabled: true },
+      evidence: { enabled: false },
       gate: { enabled: false, strict: false, sdcFile: '', rules: {} },
     },
     diagram: {
@@ -198,6 +205,24 @@ export function loadConfig(): CockpitConfig {
     for (const k of Object.keys(base) as (keyof CockpitConfig)[])
       if (typeof base[k] === 'object' && base[k] !== null && !Array.isArray(base[k]))
         (merged as Record<string, unknown>)[k] = { ...(base[k] as object), ...(j[k] ?? {}) }
+
+    /**
+     * 增强模块是**两层**结构（`enhancements.gate.rules` / `enhancements.gate.sdcFile` …）：
+     * 上面那层浅合并只会补 `enhancements` 的第一层键，**后来新增的子字段仍然缺失** →
+     * 界面一旦读到 `gate.rules[r.id]` 就抛异常、整页白屏
+     * （用户实测：在增强模块里点开「结构闸门」→ 页面变白 ✗）。这里对每个增强模块再合并一层。
+     */
+    const enhBase = base.enhancements as unknown as Record<string, unknown>
+    const enhSaved = (j.enhancements ?? {}) as Record<string, unknown>
+    const enhMerged = (merged.enhancements ?? {}) as Record<string, unknown>
+    for (const k of Object.keys(enhBase)) {
+      const b = enhBase[k]
+      const saved = enhSaved[k]
+      enhMerged[k] = (b && typeof b === 'object')
+        ? { ...(b as object), ...((saved && typeof saved === 'object') ? saved : {}) }
+        : (saved ?? b)
+    }
+    merged.enhancements = enhMerged as typeof base.enhancements
 
     // 弹幕区默认行数逐步缩短（只迁移“沿用旧默认值”的配置，逐级链式生效）：
     //   1.5.1：默认 5 → 4，整体缩短一行

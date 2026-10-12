@@ -578,6 +578,10 @@ body {
 .gate-chip.ok { color: #1f7a4d; background: #eefaf3; }
 .gate-chip.warn { color: #8a6520; background: #fdf6e6; }
 .gate-chip.err { color: #b23b3b; background: #fdf1f1; }
+/* 证据与验收徽标（R46） */
+.vibe-evidence { font-size: 10.5px; padding: 0 5px; border-radius: 4px; margin-left: 4px; }
+.vibe-evidence.ok { color: #1f7a4d; background: #eefaf3; }
+.vibe-evidence.warn { color: #8a6520; background: #fdf6e6; }
 .vibe-copy-row { display: flex; justify-content: flex-end; margin-top: 2px; }
 .vibe-copy {
   font-size: 10.5px; color: #6a7280; background: transparent; border: 1px solid transparent;
@@ -1047,10 +1051,18 @@ pre.signal-snippet-code mark.sig-hit-token {
   padding: 5px 8px; border-radius: 5px; font-size: 12.5px; color: #3a4452;
 }
 .dirpicker-row:hover { background: #eef3fc; }
+/* 被点中的目录行（2026-10-12 用户口径）：提交目标＝选中优先、否则当前目录。
+   正常点一行就会进入该目录，所以高亮主要出现在"浏览失败、列表还停在原处"这类场景 */
+.dirpicker-row.selected { background: #e3edff; box-shadow: inset 0 0 0 1px #b9d3ff; }
 .dirpicker-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dirpicker-footer {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
   padding: 9px 12px; border-top: 1px solid #e8e8ee; background: #f7f7fa;
+}
+/* 「将选择：」——把按钮会提交哪个目录明写出来（不许让用户猜） */
+.dirpicker-target {
+  font-family: monospace; font-size: 11px; color: #3a4452;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 300px;
 }
 .dirpicker-current {
   font-family: monospace; font-size: 11px; color: #6a6a76;
@@ -1095,3 +1107,105 @@ pre.signal-snippet-code mark.sig-hit-token {
 .flow-arrow-btn circle { fill: #fff; stroke: #4f8ef7; stroke-width: 1.4; }
 .flow-arrow-btn text { font-size: 13px; font-weight: 700; fill: #2f5da8; }
 .flow-arrow-btn:hover circle { fill: #e8f0ff; }
+
+/* ---- 夜间任务只读浮层（2026-10-12） -------------------------------------
+   固定右下角的浮层卡片：默认不渲染（不点「🌙 夜间」就不存在），因此不影响任何
+   既有布局与多视口回归项（R2/R7 的教训）。宽度用 min() 夹住，窄屏也不会溢出。 */
+.night-overlay { position: fixed; right: 12px; bottom: 12px; z-index: 40; }
+.night-panel { width: min(620px, calc(100vw - 24px)); max-height: min(72vh, 680px);
+  display: flex; flex-direction: column; background: #fff; color: #2a2f3a;
+  border: 1px solid #dcdce6; border-radius: 8px; box-shadow: 0 8px 28px rgba(0,0,0,.18);
+  font-size: 12px; overflow: hidden; }
+.night-head { display: flex; align-items: center; gap: 6px; padding: 7px 10px;
+  border-bottom: 1px solid #ececf2; background: #fafafc; }
+.night-head .spacer { flex: 1; }
+.night-sub { font-size: 10.5px; color: #8a93a3; }
+.night-body { padding: 8px 10px; overflow: auto; }
+.night-section { margin: 8px 0; }
+.night-section > b { display: block; margin-bottom: 3px; color: #4a5361; }
+.night-verdict { display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+  border-radius: 5px; background: #f6f7fb; }
+.night-verdict-icon { font-size: 15px; }
+.night-ok { color: #1f7a3d; }
+.night-warn { color: #a07a2c; }
+.night-bad { color: #b03030; }
+.night-verdict.night-ok { background: #f1faf3; }
+.night-verdict.night-warn { background: #fdf8ec; }
+.night-verdict.night-bad { background: #fdf1f1; }
+.night-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0; color: #4a5361; }
+.night-meta code, .night-run-id { font-family: ui-monospace, monospace; font-size: 10.5px; }
+.night-hint { color: #8a93a3; font-size: 11px; }
+.night-hint code, .night-empty code { margin-left: 4px; font-family: ui-monospace, monospace;
+  background: #f2f3f7; padding: 1px 4px; border-radius: 3px; }
+.night-report { max-height: 240px; overflow: auto; margin: 4px 0 0; padding: 8px;
+  background: #f8f9fc; border: 1px solid #ececf2; border-radius: 5px;
+  font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; }
+.night-warn-tag { margin-left: 6px; color: #a07a2c; font-size: 10.5px; }
+.night-run-row, .night-tpl-row, .night-guard-row { display: flex; align-items: baseline;
+  gap: 8px; padding: 2px 0; border-bottom: 1px dashed #f2f2f6; }
+.night-run-row > span:first-child { width: 14px; }
+.night-run-date { width: 82px; color: #4a5361; }
+.night-run-tpl { width: 24px; font-weight: 600; }
+.night-run-status { width: 62px; color: #8a93a3; }
+.night-run-num { width: 70px; color: #8a93a3; }
+.night-run-id { color: #8a93a3; }
+.night-tpl-name { font-weight: 600; }
+.night-guard-row code { min-width: 232px; font-family: ui-monospace, monospace; font-size: 10.5px; }
+.night-empty { padding: 6px 8px; background: #f8f9fc; border-radius: 5px; }
+.night-error { padding: 6px 8px; background: #fdf1f1; border-radius: 5px; color: #b03030; }
+.night-foot { margin-top: 8px; color: #9aa1ad; font-size: 10.5px; word-break: break-all; }
+.night-open { white-space: nowrap; }
+
+/* ---- 端口时序（2408.08927）：推导示意波形浮层（2026-10-12） ------------------
+   浮层铺在应用内（inset:0 的遮罩 + 居中卡片），默认不渲染 → 不影响任何既有布局。
+   卡片宽度用 min() 夹住，窄屏也不会横向撑破（R2/R7 的教训）。 */
+.pt-overlay { position: fixed; inset: 0; z-index: 45; background: rgba(20,24,33,.35);
+  display: flex; align-items: center; justify-content: center; padding: 12px; }
+.pt-panel { width: min(1080px, calc(100vw - 24px)); max-height: calc(100vh - 24px);
+  display: flex; flex-direction: column; background: #fff; border: 1px solid #dcdce6;
+  border-radius: 8px; box-shadow: 0 10px 34px rgba(0,0,0,.24); overflow: hidden; }
+.pt-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px;
+  border-bottom: 1px solid #ececf2; background: #fafafc; }
+.pt-head .spacer { flex: 1; }
+.pt-sub { font-size: 10.5px; color: #8a93a3; }
+.pt-body { padding: 10px 12px; overflow: auto; }
+.pt-disclaimer { padding: 7px 9px; border-radius: 5px; background: #fdf8ec;
+  border: 1px solid #f0e2c0; color: #7a5c1a; font-size: 11.5px; line-height: 1.5; }
+.pt-empty { padding: 12px; color: #9a9aa4; font-size: 12px; }
+.pt-svg { display: block; margin: 6px 0 4px; background: #fff; }
+.pt-assume { margin: 6px 0 10px; font-size: 11px; color: #6a7280; }
+.pt-assume ul { margin: 3px 0 0; padding-left: 18px; }
+.pt-section { margin: 10px 0; }
+.pt-section > b { display: block; margin-bottom: 4px; color: #4a5361; }
+.pt-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+.pt-table th, .pt-table td { border-bottom: 1px solid #f0f0f4; padding: 4px 6px; text-align: left; vertical-align: top; }
+.pt-table th { color: #6a7280; font-weight: 600; background: #fafafc; }
+.pt-table .mono, .pt-matrix .mono, .pt-unresolved .mono { font-family: ui-monospace, monospace; }
+.pt-kind { white-space: nowrap; }
+.pt-comb { color: #2f8f5b; }
+.pt-reg { color: #b06a1f; }
+.pt-cdc { color: #a05ac0; font-weight: 600; }
+.pt-unknown { color: #9a9aa4; }
+.pt-const { color: #8a7a4a; }
+.pt-ev { display: block; border: none; background: none; padding: 0; margin: 0 0 2px;
+  text-align: left; cursor: pointer; color: #4f8ef7; font-family: ui-monospace, monospace; font-size: 10.5px; }
+.pt-ev:hover { text-decoration: underline; }
+.pt-muted { color: #b6bcc6; }
+.pt-matrix-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 3px 0;
+  border-bottom: 1px dashed #f4f4f8; font-size: 11.5px; }
+.pt-matrix-out { min-width: 92px; color: #3a4452; }
+.pt-chip { background: #f2f5fb; border: 1px solid #e2e8f4; border-radius: 10px; padding: 1px 7px; font-size: 10.5px; color: #3a4452; }
+.pt-approx { color: #a07a2c; font-size: 10.5px; }
+.pt-unresolved { margin: 0; padding-left: 18px; font-size: 11.5px; color: #6a7280; }
+.pt-foot { margin-top: 8px; color: #9aa1ad; font-size: 10.5px; }
+
+/* 上下两个窗口：入口 / 出口 各一窗（2026-10-12 用户口径：一上一下两窗） */
+.pt-window { margin: 8px 0; border: 1px solid #e4e6ee; border-radius: 6px; background: #fff; }
+.pt-window-head { display: flex; align-items: baseline; gap: 8px; padding: 6px 9px;
+  border-bottom: 1px solid #eef0f5; background: #f8f9fc; border-radius: 6px 6px 0 0; }
+.pt-window-body { padding: 6px 9px 8px; }
+
+/* 接口时序：valid / 数据有效 语义图例（2026-10-12） */
+.pt-legend { margin: 8px 0; padding: 7px 9px; border-radius: 5px; background: #f2f8f4;
+  border: 1px solid #d6ead9; color: #2f5c3f; font-size: 11.5px; line-height: 1.5; }
+.pt-legend > b { display: block; margin-bottom: 2px; }
