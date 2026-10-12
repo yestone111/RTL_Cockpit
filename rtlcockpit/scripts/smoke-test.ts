@@ -503,6 +503,38 @@ function statementEditChecks() {
     multi.includes('module fifo (') && multi.trimEnd().endsWith('endmodule'))
 }
 
+/**
+ * 配置**二层**合并（2026-10-01，R47）。
+ *
+ * 用户报障："点击设置中增强模块的结构闸门，页面就变白了"。
+ * 根因：`loadConfig` 的合并只有**一层** —— 旧存档里 `enhancements.gate` 只有 `{ enabled }`，
+ * 后来新增的 `rules / sdcFile / strict` 不会被补上 → 打开增强模块勾选闸门后，
+ * 界面读 `gate.rules[r.id]` 在 `undefined` 上取属性 → 抛异常 → 整页白屏。
+ */
+function configDeepMergeChecks() {
+  console.log('== 配置二层合并：旧存档缺增强模块子字段也不能崩（R47） ==')
+  const store = new Map<string, string>()
+  ;(globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v) },
+    removeItem: (k: string) => { store.delete(k) },
+  }
+  // 模拟用户旧存档：gate 只有 enabled（R37/R38 之前写下的形状）
+  store.set('rtlcockpit.config', JSON.stringify({ version: '1.7.4', enhancements: { gate: { enabled: true } } }))
+  const c = loadConfig()
+  check('旧存档缺 gate.rules/sdcFile/strict → 合并后补齐（否则点开闸门就白屏）',
+    c.enhancements.gate.rules !== undefined
+      && typeof c.enhancements.gate.strict === 'boolean'
+      && typeof c.enhancements.gate.sdcFile === 'string',
+    JSON.stringify(c.enhancements.gate))
+  check('界面的崩点 `rules[R1]` 现在可安全读取（不再是 undefined 上取属性）',
+    (() => { try { void (c.enhancements.gate.rules ?? {}).R1; return true } catch { return false } })())
+  check('旧存档里用户自己设过的值不被覆盖（gate.enabled=true 保留）',
+    c.enhancements.gate.enabled === true)
+  check('后来新增的增强模块（evidence）在旧存档里也会补齐，默认关闭',
+    c.enhancements.evidence?.enabled === false, JSON.stringify(c.enhancements.evidence))
+}
+
 function configMigrationChecks() {
   console.log('== 配置迁移（弹幕行数默认 5 → 4 → 3，逐次缩短） ==')
   const store = new Map<string, string>()
@@ -3327,6 +3359,7 @@ async function main() {
   signalFlowChecks()
   statementSliceChecks()
   statementEditChecks()
+  configDeepMergeChecks()
   configMigrationChecks()
   generateInstanceChecks()
   moduleScopeChecks()

@@ -146,7 +146,7 @@ export default function ConfigPage(p: Props) {
         {c.enhancements.gate.enabled && (
           <>
             <Row label="闸门 SDC" tip="R5「时钟未在 SDC 中约束」需要 SDC。这里选用工程里的哪一份（默认第一份）；选「不使用」则 R5 标跳过。">
-              <Sel value={c.enhancements.gate.sdcFile || ''}
+              <Sel value={c.enhancements.gate?.sdcFile || ''}
                    options={[['', '自动（第一份）'], ['__none__', '不使用'], ...(p.sdcFiles ?? []).map(f => [f, f] as [string, string])]}
                    onChange={v => set('enhancements', {
                      ...c.enhancements,
@@ -157,16 +157,19 @@ export default function ConfigPage(p: Props) {
               闸门规则（{GATE_RULES.length} 条，取消勾选即不跑；带阈值项的数值可改）
             </div>
             {GATE_RULES.map(r => {
-              const ov = c.enhancements.gate.rules[r.id] ?? {}
+              // 防御：任何缺失都退化成"默认规则"，绝不因为配置形状异常白屏（R47）
+              const gateCfg = c.enhancements.gate ?? { rules: {} } as typeof c.enhancements.gate
+              const allRules = (gateCfg.rules ?? {}) as Record<string, { enabled?: boolean; params?: Record<string, number | string> }>
+              const ov = allRules[r.id] ?? {}
               const params = (r.params ?? {}) as Record<string, number | string>
               const setRule = (patch: { enabled?: boolean; params?: Record<string, number | string> }) => {
-                const cur = c.enhancements.gate.rules[r.id] ?? {}
+                const cur = (c.enhancements.gate.rules ?? {})[r.id] ?? {}
                 set('enhancements', {
                   ...c.enhancements,
                   gate: {
                     ...c.enhancements.gate,
                     rules: {
-                      ...c.enhancements.gate.rules,
+                      ...(c.enhancements.gate.rules ?? {}),
                       [r.id]: { ...cur, ...patch, params: { ...(cur.params ?? {}), ...(patch.params ?? {}) } },
                     },
                   },
@@ -200,7 +203,7 @@ export default function ConfigPage(p: Props) {
         <Row label="证据与验收（2609.30266 · 2609.20812）"
              tip="AI 回复里的结论必须能对上**独立证据**：&#10;· 2609.30266：证据要独立采集，Agent 自述不算证据&#10;· 2609.20812：验收不许自述（防夸大）&#10;开着时，没有独立证据支撑的结论会在消息里标「自述，未验证」。默认关闭。"
              hidden={!matches('证据') && !matches('2609') && !matches('evidence')}>
-          <Bool value={c.enhancements.evidence.enabled}
+          <Bool value={c.enhancements.evidence?.enabled ?? false}
                 onChange={v => set('enhancements', { ...c.enhancements, evidence: { enabled: v } })} />
         </Row>
         <Row label="SpecLens（2609.16729）" tip="spec → RTL 增强模块；关闭时零占用（v1.4）" hidden={!matches('speclens')}>

@@ -206,6 +206,24 @@ export function loadConfig(): CockpitConfig {
       if (typeof base[k] === 'object' && base[k] !== null && !Array.isArray(base[k]))
         (merged as Record<string, unknown>)[k] = { ...(base[k] as object), ...(j[k] ?? {}) }
 
+    /**
+     * 增强模块是**两层**结构（`enhancements.gate.rules` / `enhancements.gate.sdcFile` …）：
+     * 上面那层浅合并只会补 `enhancements` 的第一层键，**后来新增的子字段仍然缺失** →
+     * 界面一旦读到 `gate.rules[r.id]` 就抛异常、整页白屏
+     * （用户实测：在增强模块里点开「结构闸门」→ 页面变白 ✗）。这里对每个增强模块再合并一层。
+     */
+    const enhBase = base.enhancements as unknown as Record<string, unknown>
+    const enhSaved = (j.enhancements ?? {}) as Record<string, unknown>
+    const enhMerged = (merged.enhancements ?? {}) as Record<string, unknown>
+    for (const k of Object.keys(enhBase)) {
+      const b = enhBase[k]
+      const saved = enhSaved[k]
+      enhMerged[k] = (b && typeof b === 'object')
+        ? { ...(b as object), ...((saved && typeof saved === 'object') ? saved : {}) }
+        : (saved ?? b)
+    }
+    merged.enhancements = enhMerged as typeof base.enhancements
+
     // 弹幕区默认行数逐步缩短（只迁移“沿用旧默认值”的配置，逐级链式生效）：
     //   1.5.1：默认 5 → 4，整体缩短一行
     //   1.5.2：默认 4 → 3，再缩短一行
