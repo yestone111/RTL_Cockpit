@@ -72,6 +72,8 @@ interface Props {
   /** 打开全工程体检浮层（R39） */
   onOpenGatePanel?: () => void
   gateSummary?: { errors: number; warns: number } | null
+  /** 打开夜间任务只读浮层 */
+  onOpenNightPanel?: () => void
   onOpenConfig: () => void
 }
 
@@ -542,6 +544,7 @@ const WRAP_UP_NOTE = '（工具步数已达上限，请不要再调用任何工�
           onToggleGate={p.onToggleGate}
           onOpenGatePanel={p.onOpenGatePanel}
           gateSummary={p.gateSummary}
+          onOpenNightPanel={p.onOpenNightPanel}
           onOpenConfig={p.onOpenConfig}
         />
       )}

@@ -1,10 +1,12 @@
 // RTLCockpit 主组件（v1.4 布局六区 + 全部状态编排）
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
 import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
 import { evaluateGate, type GateReport } from '../core/gate'
 import GateView from './components/GateView'
+import NightPanel from './components/NightPanel'
+import PortTimingView from './components/PortTimingView'
 import {
   buildAnalysisPrompt, chunkModules, moduleDigest, isStale, moduleKey as funcKey,
   parseAnalysisResponse, parseStoredFunctions, funcStorageKey,
@@ -13,6 +15,8 @@ import {
 import { selectChatProvider } from './chatProvider'
 import { createWorkspace, readFilesTolerant } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
+import { preprocessProject, type DefineSet } from '../core/preprocess'
+import { DefineFilter } from './components/DefineFilter'
 import { computeDomains } from '../core/clock'
 import { moduleForFile } from '../core/cursorMap'
 import { computeMetrics } from '../core/metrics'
@@ -212,7 +216,28 @@ export default function App() {
   }, [])
 
   // ---- 派生：解析 → 索引 → 树 → 域 → 度量 ----
-  const project = useMemo(() => Object.keys(files).length > 0 ? buildProject(files) : null, [files])
+  /**
+   * 条件编译宏集合（2026-10-16，R50）：按**工程根**持久化 —— 不同工程的宏设置不能互相串。
+   * 用户切一个宏 → 下面 project 用新集合重算 → 框图/信号流自动跟着变。
+   */
+  const [defines, setDefines] = useState<DefineSet>(() => {
+    try { return JSON.parse(localStorage.getItem(`rtlcockpit.defines::${localStorage.getItem('rtlcockpit.projectRoot') ?? ''}`) ?? '{}') } catch { return {} }
+  })
+  useEffect(() => {
+    try { setDefines(JSON.parse(localStorage.getItem(`rtlcockpit.defines::${projectRoot}`) ?? '{}')) } catch { setDefines({}) }
+  }, [projectRoot])
+  useEffect(() => {
+    try { localStorage.setItem(`rtlcockpit.defines::${projectRoot}`, JSON.stringify(defines)) } catch { /* 存不下就算了 */ }
+  }, [defines, projectRoot])
+  /** buildProject 在真机 70 文件上约 250-300ms：用 deferred 值让界面不被这次重算卡住 */
+  const deferredDefines = useDeferredValue(defines)
+  const recomputingDefines = deferredDefines !== defines
+  /** 宏/条件的清单与禁用区间（纯预处理，真机 9-24ms，可随输入实时重算） */
+  const pre = useMemo(() => preprocessProject(files, deferredDefines), [files, deferredDefines])
+  const project = useMemo(
+    () => Object.keys(files).length > 0 ? buildProject(files, { defines: deferredDefines }) : null,
+    [files, deferredDefines],
+  )
   const domains = useMemo(() => project ? computeDomains(project) : new Map(), [project])
   const metrics = useMemo(() => project ? computeMetrics(project, files) : null, [project, files])
   // 模块内部分析 / 复杂度 / 描述（模块定义级，key = file::moduleName）
@@ -583,6 +608,10 @@ export default function App() {
 
   /** 全工程体检：**浮层**（不占右侧框图位置，看完关掉）——R39 按用户口径调整 */
   const [showGatePanel, setShowGatePanel] = useState(false)
+  /** 夜间任务：只读浮层（数据来自 /api/rtlcockpit/night/status；调度在 DSH 宿主） */
+  const [showNightPanel, setShowNightPanel] = useState(false)
+  /** 端口时序（2408.08927）：静态推导的示意波形浮层（入口在模块详情面板里） */
+  const [showPortTiming, setShowPortTiming] = useState(false)
   const [fullGateReport, setFullGateReport] = useState<GateReport | null>(null)
   const [gateRunning, setGateRunning] = useState(false)
   const runFullGate = useCallback(() => {
@@ -880,6 +909,7 @@ export default function App() {
                   onReveal={onReveal}
                   projectForLinks={project}
                   filesForLinks={files}
+              disabledRanges={pre.disabled[activeFile] ?? []}
                 />
               )}
           </div>
@@ -913,6 +943,7 @@ export default function App() {
                 setShowGatePanel(true)
                 if (!fullGateReport) runFullGate()
               }}
+              onOpenNightPanel={() => setShowNightPanel(true)}
               onToggleGate={() => setCfg(prev => {
                 const enabled = !prev.enhancements.gate.enabled
                 return {
@@ -939,49 +970,49 @@ export default function App() {
             onToggleCollapsed={() => setUi(prev => ({ ...prev, tickerCollapsed: !prev.tickerCollapsed}))}
             onManual={() => { clockRef.current.activity(); pushCommentary('manual') }}
           />
-          {speclensOn && (
-            <div className="right-tabs">
-              <button className={rightTab === 'diagram' ? 'tab active' : 'tab'}
-                      onClick={() => setUi(prev => ({ ...prev, rightTab: 'diagram' }))}>框图</button>
-              <button className={rightTab === 'speclens' ? 'tab active' : 'tab'}
-                      onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
-              <span className="spacer" />
-              <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
-              <button className="mini-btn" data-testid="analyze-all"
-                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
-                      disabled={!project || funcProgress?.running}
-                      title={funcProgress?.error
-                        ? `上次分析失败：${funcProgress.error}`
-                        : '用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」'}>
-                {funcProgress?.running
-                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
-                  : '🧠 全局功能分析'}
-              </button>
-              {funcProgress?.running && (
-                <button className="mini-btn" data-testid="analyze-stop"
-                        onClick={() => { funcCancelRef.current = true }}>停止</button>
-              )}
-            </div>
-          )}
-          {!speclensOn && (
-            <div className="right-tabs">
-              {/* 闸门是**独立**增强模块：SpecLens 关闭时也要能看到它的页签（R36） */}
-              <span className="spacer" />
-              <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
-              <button className="mini-btn" data-testid="analyze-all"
-                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
-                      disabled={!project || funcProgress?.running}
-                      title="用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」">
-                {funcProgress?.running
-                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
-                  : '🧠 全局功能分析'}
-              </button>
-              {funcProgress?.running && (
-                <button className="mini-btn" data-testid="analyze-stop"
-                        onClick={() => { funcCancelRef.current = true }}>停止</button>
-              )}
-            </div>
-          )}
+          <div className="right-tabs">
+            {speclensOn && (
+              <>
+                <button className={rightTab === 'diagram' ? 'tab active' : 'tab'}
+                        onClick={() => setUi(prev => ({ ...prev, rightTab: 'diagram' }))}>框图</button>
+                <button className={rightTab === 'speclens' ? 'tab active' : 'tab'}
+                        onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
+              </>
+            )}
+            <span className="spacer" />
+            {/* 条件编译宏设置（2026-10-16，R50）：与「找到我」同一行 —— 都是"这个面板显示什么"的工具。
+                合并前这一行在两个分支里各写了一遍（speclensOn 开/关），这里统一成一处。 */}
+            <DefineFilter
+              macros={pre.macros}
+              conditions={pre.conditions}
+              totals={pre.totals}
+              errors={pre.errors}
+              defines={defines}
+              onChange={setDefines}
+              counts={{
+                modules: project?.allModules.length ?? 0,
+                // 实例**出现次数**（与核心回归基线同一口径）；树节点数另列，两者含义不同
+                instances: project ? project.allModules.reduce((n, m) => n + m.instances.length, 0) : 0,
+                nodes: project?.nodeByPath.size ?? 0,
+              }}
+              recomputing={recomputingDefines}
+            />
+            <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
+            <button className="mini-btn" data-testid="analyze-all"
+                    onClick={() => { if (project) void analyzeModules(project.allModules) }}
+                    disabled={!project || funcProgress?.running}
+                    title={funcProgress?.error
+                      ? `上次分析失败：${funcProgress.error}`
+                      : '用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」'}>
+              {funcProgress?.running
+                ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
+                : '🧠 全局功能分析'}
+            </button>
+            {funcProgress?.running && (
+              <button className="mini-btn" data-testid="analyze-stop"
+                      onClick={() => { funcCancelRef.current = true }}>停止</button>
+            )}
+          </div>
           {rightTab === 'diagram' && project && (
             <DiagramPanel
               project={project}
@@ -1039,13 +1070,14 @@ export default function App() {
                   onEdit(insight.mod.file, next)
                   await writeFileToDisk(insight.mod.file, next)
                 }}
-                onClose={() => setDetailTarget(null)}
+                onClose={() => { setDetailTarget(null); setShowPortTiming(false) }}
                 onViewInOverview={onViewInOverview}
                 funcEntry={moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)]}
                 funcStale={isStale(moduleFuncs[funcKey(insight.mod.file, insight.mod.moduleName)],
                   moduleDigest(insight.src, insight.mod))}
                 funcRunning={!!funcProgress?.running}
                 onAnalyzeModule={() => void analyzeModules([insight.mod])}
+                onShowPortTiming={() => setShowPortTiming(true)}
               />
             )
           })()}
@@ -1135,6 +1167,29 @@ export default function App() {
         milestoneProgress={Object.fromEntries(milestones.map(m => [m.id, m.progress]))}
         onOpenConfig={() => setShowConfig(true)}
       />
+
+      {/* 端口时序（推导）浮层：只在模块详情里点开；目标模块一旦关闭就一起收掉 */}
+      {showPortTiming && detailTarget && (() => {
+        const insight = moduleInsights.get(moduleKey(detailTarget.file, detailTarget.moduleName))
+        if (!insight) return null
+        return (
+          <div className="pt-overlay" data-testid="port-timing-overlay">
+            <PortTimingView
+              mod={insight.mod}
+              source={insight.src}
+              onClose={() => setShowPortTiming(false)}
+              onJumpLine={line => { onReveal(insight.mod.file, line) }}
+            />
+          </div>
+        )
+      })()}
+
+      {/* 夜间任务只读浮层（固定右下角，默认不渲染 → 不影响任何既有布局/回归项） */}
+      {showNightPanel && (
+        <div className="night-overlay" data-testid="night-overlay">
+          <NightPanel onClose={() => setShowNightPanel(false)} />
+        </div>
+      )}
 
       {showConfig && <ConfigPage cfg={cfg} sdcFiles={sdcFiles}
                                   onChange={setCfg} onClose={() => setShowConfig(false)} />}

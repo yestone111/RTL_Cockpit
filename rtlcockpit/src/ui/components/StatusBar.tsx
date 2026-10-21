@@ -12,6 +12,8 @@ interface Props {
   /** 打开「全工程体检」浮层（只在闸门开启时显示按钮）——R39：不占右侧框图位置 */
   onOpenGatePanel?: () => void
   gateSummary?: { errors: number; warns: number } | null
+  /** 打开「夜间任务」只读浮层（调度在 DSH 宿主，这里只看昨晚跑了什么） */
+  onOpenNightPanel?: () => void
   onOpenConfig: () => void
 }
 
@@ -73,6 +75,13 @@ export default function StatusBar(p: Props) {
           🧱 体检
         </button>
       )}
+      {/* 夜间任务：**常驻**入口（不受任何增强模块开关影响）——用户口径"调度不能放在
+          被开发对象里"，但"看结果"必须随时点得到（R39 的教训：别把入口放在分支里）。 */}
+      <button className="mini-btn night-open" data-testid="night-open"
+              title="夜间任务（只读）：昨晚跑了什么、花了多少、哪里失败。调度在 DSH 宿主；这里只读本机 night-run.sh 写的报告"
+              onClick={() => p.onOpenNightPanel?.()}>
+        🌙 夜间
+      </button>
       <span className="model-info" title="模型统一继承 DSH（v1.2 原则一）；DSH 接入后自动侦测">
         模型: {p.cfg.model.displayName}（{strong ? '强' : '弱'}）
       </span>
