@@ -6,6 +6,13 @@ import { parseVerilog } from './parser/verilog'
 import { parseVhdl } from './parser/vhdl'
 import { evalExpr } from './exprEval'
 import { bindParams, type BoundParams } from './params'
+import { applyDefines, type DefineSet } from './preprocess'
+
+/** 构建工程时的选项（2026-10-16 新增 define 筛选） */
+export interface BuildOptions {
+  /** 条件编译宏集合：`` `ifdef `` 按它求值，被禁用的分支不进模型 */
+  defines?: DefineSet
+}
 
 export interface Project {
   /** moduleName → 定义列表（同名模块可能在多文件定义） */
@@ -22,20 +29,25 @@ export interface Project {
   parentOf: Map<string, InstanceNode>
 }
 
-export function parseProject(files: Record<string, string>): ModuleInfo[] {
+export function parseProject(files: Record<string, string>, opts: BuildOptions = {}): ModuleInfo[] {
   const all: ModuleInfo[] = []
+  const defines = opts.defines ?? {}
   for (const [file, src] of Object.entries(files)) {
     const lang = detectLanguage(file)
     if (!lang) continue
-    const mods = lang === 'vhdl' ? parseVhdl(src, file) : parseVerilog(src, file, lang)
+    // 条件编译：先把被禁用分支置空（**行数不变**，行号/写回定位不受影响）。
+    // ⚠ 空宏集合也要走预处理 —— "一个宏都不定义"是最常用的配置（所有 `ifdef 都关），
+    //    早期版本在这里加了 `keys.length > 0` 的捷径，导致空集合退化成"两边都算"的旧口径（已修）。
+    const text = applyDefines(src, defines).text
+    const mods = lang === 'vhdl' ? parseVhdl(text, file) : parseVerilog(text, file, lang)
     for (const m of mods) for (const inst of m.instances) inst.parentModule = m.moduleName
     all.push(...mods)
   }
   return all
 }
 
-export function buildProject(files: Record<string, string>): Project {
-  const allModules = parseProject(files)
+export function buildProject(files: Record<string, string>, opts: BuildOptions = {}): Project {
+  const allModules = parseProject(files, opts)
   const moduleIndex = new Map<string, ModuleInfo[]>()
   for (const m of allModules) {
     const list = moduleIndex.get(m.moduleName) ?? []
