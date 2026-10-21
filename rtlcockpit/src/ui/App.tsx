@@ -636,6 +636,39 @@ export default function App() {
    * SDC 目前不进工程模型（只加载 .v/.sv/.svh/.vh）→ 不传，规则 R5 会如实标"跳过"。
    */
   /** 工程里可用的 SDC 文件（`.sdc` 本来就在 files 里 —— /fs/tree 返回全部文件） */
+  /** 自动仿真（P2b）：宿主端生成 TB → verilator → 回写 lcov，然后重载覆盖率 */
+  const [simGen, setSimGen] = useState<{ running: boolean; message: string }>({ running: false, message: '' })
+  const runAutoSim = useCallback(() => {
+    const moduleName = current?.moduleName ?? ''
+    if (!moduleName) { setSimGen({ running: false, message: '没有选中模块：请把光标放到某个模块里，或先打开模块详情' }); return }
+    setSimGen({ running: true, message: `正在为 ${moduleName} 生成 TB 并编译运行（verilator，通常 5～20 秒）…` })
+    void fetch(`${API_BASE}/sim/gen-run`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectRoot, module: moduleName, defines, cycles: 32 }),
+    })
+      .then(async (r) => ({ status: r.status, body: await r.json() as Record<string, unknown> }))
+      .then(({ status, body }) => {
+        if (status === 404) {
+          setSimGen({ running: false, message: '宿主还没重启：/sim/gen-run 端点不存在（plugin-host 改动需重启 dsh web）' })
+          return
+        }
+        const ok = body.ok === true
+        const warn = Array.isArray(body.tbWarnings) && (body.tbWarnings as string[]).length > 0
+          ? `｜警告：${(body.tbWarnings as string[]).slice(0, 2).join('；')}` : ''
+        if (ok) {
+          setSimGen({
+            running: false,
+            message: `✅ 仿真完成（${body.durationMs} ms）｜TB: ${String(body.tbPath)}｜覆盖率: ${String(body.lcovPath)}`
+              + `｜时钟 ${(body.clocks as string[])?.join(',') || '无'}｜复位 ${(body.resets as { name: string }[])?.map(x => x.name).join(',') || '无'}${warn}`,
+          })
+          loadCoverageFrom(String(body.lcovPath ? `${projectRoot.replace(/\/$/, '')}/${String(body.lcovPath)}` : coveragePath))
+        } else {
+          const tail = String(body.compileTail ?? body.runTail ?? body.hint ?? '').slice(-600)
+          setSimGen({ running: false, message: `❌ ${String(body.error ?? '仿真失败')}${warn}\n${tail}` })
+        }
+      })
+      .catch((e: unknown) => setSimGen({ running: false, message: `❌ 请求失败：${String(e)}` }))
+  }, [current, projectRoot, defines, coveragePath, loadCoverageFrom])
   const sdcFiles = useMemo(
     () => Object.keys(files).filter(f => /\.sdc$/i.test(f)).sort(),
     [files],
@@ -1089,6 +1122,9 @@ export default function App() {
               }}
               onLoadText={(text, name) => setCov({ report: parseLcov(text), source: name, error: '', loading: false })}
               onLoadPath={(p) => loadCoverageFrom(p)}
+              currentModule={current?.moduleName ?? ''}
+              onSimulate={runAutoSim}
+              simState={simGen}
               defaultPath={coveragePath}
               onReload={() => { if (coveragePath) loadCoverageFrom(coveragePath) }}
             />

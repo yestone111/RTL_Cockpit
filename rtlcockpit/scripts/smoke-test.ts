@@ -44,6 +44,7 @@ import {
   parseLcov, coveragePercent, hitsAt, resolveCoveragePath, aggregateByModule, defineSetMismatch,
   metaComment,
 } from '../src/core/coverage'
+import { generateWrapperTb } from '../src/core/tbGen'
 import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
@@ -2150,6 +2151,60 @@ function mainlineChecks() {
  *
  * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
  */
+function tbGenChecks() {
+  console.log('== 自动 wrapper 测试台生成（P2b，R52） ==')
+  const src = [
+    'module dut (input wire clk, input wire rst_n, input wire i_vld,',
+    '            input wire [7:0] i_d, input wire [W-1:0] i_param, output wire o_vld,',
+    '            output wire [7:0] o_d, inout wire io_bus);',
+    '  assign o_d = i_d; assign o_vld = i_vld;',
+    'endmodule',
+    '',
+  ].join('\n')
+  const mod = buildProject({ 'dut.sv': src }).allModules.find(m => m.moduleName === 'dut')!
+  const g = generateWrapperTb(mod, { source: src, cycles: 16, resetCycles: 3, clkPeriodNs: 8 })
+
+  check('TB 模块名带 _auto_tb 后缀', g.tbName === 'dut_auto_tb', g.tbName)
+  check('时钟端口被识别并驱动（always #4 翻转）',
+    g.clocks.includes('clk') && g.code.includes('always #(4) clk = ~clk;'), g.clocks.join(','))
+  check('时钟**真的有 always 驱动**（没有它仿真不会推进，hits 会全 0）',
+    /^\s*always\s+#\(/.test(g.code.split('\n').find(l => l.includes('always #')) ?? ''))
+  check('复位端口识别 + 极性来自代码（rst_n 低有效）',
+    g.resets.length === 1 && g.resets[0].name === 'rst_n' && g.resets[0].activeLow === true,
+    JSON.stringify(g.resets))
+  check('valid 类端口单独归类（i_vld）', g.validish.includes('i_vld'), g.validish.join(','))
+  check('数据类端口进确定性激励（i_d）', g.dataInputs.includes('i_d'), g.dataInputs.join(','))
+  check('输出**不被驱动**（声明成 wire + _obs 后缀并接到例化）',
+    g.code.includes('wire  [7:0] o_d_obs;') && g.code.includes('.o_d(o_d_obs)')
+    && !/\bo_d\s*=/.test(g.code))
+  check('inout **不驱动**并明确警告（不许把双向口钉死）',
+    g.unsupported.includes('io_bus') && g.warnings.some(w => w.includes('io_bus') && w.includes('不驱动')),
+    JSON.stringify(g.warnings))
+  // 只查警告不够：要钉住"TB 里真的给 inout 声明了线并接到例化上"（否则编译就会失败）
+  // 注意：不能只查"出现过 io_bus_io"——例化里本来就有；要查**声明行**（Verilog 隐式线网会让缺声明也能编译）
+  check('inout 在 TB 里有**声明行**并连到例化（io_bus_io）',
+    /^\s*wire\s+.*\bio_bus_io\s*;/m.test(g.code) && g.code.includes('.io_bus(io_bus_io)'),
+    g.code.split('\n').filter(l => l.includes('io_bus')).join(' / '))
+  check('参数位宽（[W-1:0]）→ 兜底 8 bit 并如实警告',
+    g.widths.i_param === '[7:0]' && g.warnings.some(w => w.includes('i_param') && w.includes('兜底')),
+    JSON.stringify({ w: g.widths.i_param, warns: g.warnings }))
+  check('激励是确定性的（计数器序列，不用 $random）',
+    g.code.includes('__cnt * 7 + 1') && !g.code.includes('$random'))
+  check('拍数/复位拍数进 TB（16 拍、3 拍复位）',
+    g.code.includes('__cnt < 16') && g.code.includes('repeat (3)'), '')
+  check('有 timescale 与 $finish（能跑完不挂死）',
+    g.code.includes('`timescale 1ns/1ps') && g.code.includes('$finish'))
+  const vcd = generateWrapperTb(mod, { source: src, dumpVcd: true })
+  check('可选 VCD：开启时写 $dumpvars', vcd.code.includes('$dumpfile') && vcd.code.includes('$dumpvars'))
+  const noClk = buildProject({ 'comb.sv': 'module comb (input wire [7:0] a, output wire [7:0] y);\n assign y = a;\nendmodule\n' })
+    .allModules[0]
+  const g2 = generateWrapperTb(noClk, {})
+  check('没有时钟的模块照样生成，但**明确警告**激励不会推进',
+    g2.clocks.length === 0 && g2.warnings.some(w => w.includes('没有识别到时钟')), JSON.stringify(g2.warnings))
+  check('生成的 TB 行数可控（冒烟级，不生成巨型文件）', g.code.split('\n').length < 120,
+    String(g.code.split('\n').length))
+}
+
 function coverageChecks() {
   console.log('== 覆盖率（P1 只读）：LCOV 解析 / 路径归属 / 按模块汇总 / 宏集合比对 ==')
   // 夹具取自 **verilator 5.052 真机输出**（/tmp/cov-demo：--coverage-line --coverage-toggle →
@@ -4380,6 +4435,7 @@ async function main() {
   definitionIncludeChecks()
   preprocessChecks()
   coverageChecks()
+  tbGenChecks()
   projectIndexChecks()
   flowViewChecks()
   mainlineChecks()

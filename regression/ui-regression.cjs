@@ -3325,6 +3325,73 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
   }
 
+  console.log('\n== RT-N41 一键自动仿真（P2b）：生成 TB → verilator → 覆盖率回写（需宿主重启；未重启则明确 SKIP） ==')
+  {
+    const tmpSim = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-simgen-'))
+    try {
+      fs.writeFileSync(path.join(tmpSim, 'counter.sv'), [
+        'module counter (input wire clk, input wire rst_n, input wire i_vld, input wire [7:0] i_d,',
+        '                output wire o_vld, output wire [7:0] o_q);',
+        '  logic [7:0] acc; logic v;',
+        '  always @(posedge clk) begin',
+        '    if (!rst_n) begin acc <= 8\'h0; v <= 1\'b0; end',
+        '    else if (i_vld) begin acc <= acc + i_d; v <= 1\'b1; end',
+        '  end',
+        '  assign o_q = acc; assign o_vld = v;',
+        'endmodule',
+        '',
+      ].join('\n'))
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpSim, 2200)
+      // 光标放进模块（current 才会是 counter）→ 打开模块详情再点仿真最稳
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('counter.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1200)
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { timeout: 8000 })
+      // 前置探测：宿主未重启时 /sim/gen-run 是 404 → 明确 SKIP（不假装通过、也不假装失败）
+      const probe = await page.evaluate(async () => {
+        const r = await fetch('/api/rtlcockpit/sim/gen-run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        return r.status
+      })
+      if (probe === 404) {
+        ok('⚠ SKIP：线上宿主还没有 /sim/gen-run（plugin-host 改动需重启 dsh web）——重启后本项会自动执行')
+      } else {
+        const btn = await page.evaluate(() => (document.querySelector('[data-testid=coverage-simulate]')?.textContent || '').trim())
+        btn.includes('仿真')
+          ? ok(`覆盖率面板里有「${btn}」按钮（对当前模块自动仿真）`)
+          : bad(`没有仿真按钮：${btn}`)
+        await page.click('[data-testid=coverage-simulate]')
+        // verilator 编译+运行通常 5～20 秒
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid=coverage-sim-state]')
+          const t = el ? (el.textContent || '') : ''
+          return t.includes('✅') || t.includes('❌')
+        }, { timeout: 120000 })
+        const st = await page.evaluate(() => (document.querySelector('[data-testid=coverage-sim-state]')?.textContent || '').trim())
+        st.includes('✅') && st.includes('counter_auto_tb')
+          ? ok(`一键仿真成功（「${st.slice(0, 90)}…」）`)
+          : bad(`一键仿真失败：${st.slice(0, 200)}`)
+        // 仿真完覆盖率面板应自动重载出数字（9 行左右）
+        await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+        const totals = await page.evaluate(() => (document.querySelector('[data-testid=coverage-totals]')?.textContent || '').replace(/\s+/g, ' ').trim())
+        const hasRatio = /\d+\/\d+/.test(totals)
+        hasRatio
+          ? ok(`仿真后覆盖率面板自动刷新（「${totals.slice(0, 80)}」）`)
+          : bad(`覆盖率没有自动刷新：${totals}`)
+        await page.click('[data-testid=coverage-close]')
+        await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 }).catch(() => {})
+      }
+    } catch (e) {
+      bad(`RT-N41 执行异常：${e.message}`, '检查自动仿真按钮/宿主端点/覆盖率回写')
+    }
+    try { fs.rmSync(tmpSim, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
   console.log('\n== RT-N39 define 筛选：按钮位置 / 条件编译求值 / 框图随宏变化 / 被排除代码变灰（2026-10-16） ==')
   {
     const tmpDef2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-defines-'))

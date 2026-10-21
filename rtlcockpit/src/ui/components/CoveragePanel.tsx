@@ -36,6 +36,12 @@ export interface CoveragePanelProps {
   onLoadPath: (path: string) => void
   /** 默认路径（面板打开时预填：`<工程根>/.rtlcockpit/coverage/lcov.info`） */
   defaultPath: string
+  /** 当前光标所在模块（自动仿真用它生成 TB） */
+  currentModule: string
+  /** 点"对当前模块仿真"：宿主端生成 TB → verilator → 回写覆盖率 */
+  onSimulate: () => void
+  /** 仿真状态（运行中 / 成功摘要 / 失败原因——失败要显示编译输出尾部） */
+  simState: { running: boolean; message: string }
   /** 重新尝试自动载入 */
   onReload: () => void
 }
@@ -51,7 +57,8 @@ const fmtMeta = (m: CoverageMeta | null): string => {
 }
 
 export function CoveragePanel(props: CoveragePanelProps) {
-  const { report, source, error, loading, currentDefines, modules, onReveal, onLoadText, onLoadPath, defaultPath, onReload } = props
+  const { report, source, error, loading, currentDefines, modules, onReveal, onLoadText, onLoadPath,
+    defaultPath, currentModule, onSimulate, simState, onReload } = props
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'files' | 'modules' | 'missed'>('files')
   const [pathDraft, setPathDraft] = useState('')
@@ -115,9 +122,22 @@ export function CoveragePanel(props: CoveragePanelProps) {
                        }} />
               </label>
               <button className="mini-btn" data-testid="coverage-reload" onClick={onReload}>重新扫描</button>
+              <button className="mini-btn" data-testid="coverage-simulate"
+                      disabled={simState.running || !currentModule}
+                      title={currentModule
+                        ? `为模块 ${currentModule} 自动生成 wrapper TB 并用 verilator 跑一遍，产出覆盖率（冒烟级激励）`
+                        : '先把光标放到某个模块里（或打开模块详情）再点'}
+                      onClick={onSimulate}>
+                {simState.running ? '⏳ 仿真中…' : `🧪 对 ${currentModule || '当前模块'} 仿真`}
+              </button>
               <button className="mini-btn" data-testid="coverage-close" onClick={() => setOpen(false)}>关闭</button>
             </div>
 
+            {simState.message && (
+              <div className={`coverage-sim${simState.running ? ' running' : ''}`} data-testid="coverage-sim-state">
+                {simState.message}
+              </div>
+            )}
             <div className="coverage-note">
               覆盖率只说明"这些行被仿真执行过"，<b>不等于验证充分</b>（未覆盖 ≠ 有 bug，100% 行覆盖 ≠ 功能正确）。
             </div>

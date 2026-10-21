@@ -26,6 +26,7 @@ import {
 import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
 import { handleNightStatus } from './night-api'
 import { handleCoverageStatus } from './coverage-api'
+import { handleSimGen } from './sim-gen-api'
 import type { SimBackendId, SimPlatform, SimRunRequest } from '../src/core/sim'
 import { IGNORED_DIRS } from '../src/core/fileTree'
 
@@ -947,6 +948,16 @@ export function apply(ctx: any, pluginConfig?: any): void {
           await handleFs(nodeReq, nodeRes, p, url); return
         case 'workspace-tree':
           await handleWorkspace(nodeReq, nodeRes, p, url); return
+        case 'sim-gen-run': {
+          // 自动 TB + verilator + 覆盖率：**会长任务**（秒级~分钟级），前端要显示进度
+          try {
+            const body = JSON.parse((await readBody(nodeReq)) || '{}') as Record<string, unknown>
+            const r = await handleSimGen(body as never)
+            sendJson(nodeRes, r.code, r.body); return
+          } catch (e) {
+            sendJson(nodeRes, 400, { ok: false, error: errMsg(e) }); return
+          }
+        }
         case 'coverage-status': {
           // 覆盖率只读状态：工程根 + 默认文件名 → 200/400（**文件不存在也是 200**）
           const root = url.searchParams.get('root') ?? ''

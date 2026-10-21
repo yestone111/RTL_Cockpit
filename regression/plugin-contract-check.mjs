@@ -16,6 +16,9 @@
 // 退出码：0 全通过；1 有失败；3 产物不存在（未构建）
 
 import { createServer } from 'node:http'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 const HERE = new URL('.', import.meta.url).pathname.replace(/\/$/, '')
 const PLUGIN_DIR = process.argv[2]
@@ -155,6 +158,75 @@ async function withServer ({ rejection, config, llm, selection } = {}) {
   const covBad = await fetch(`${s.base}/api/rtlcockpit/coverage/status?root=${encodeURIComponent(process.cwd())}&file=../etc/passwd`)
   check('覆盖率状态端点拒绝路径穿越（file 含 .. → 400，不读任意文件）',
     covBad.status === 400, `HTTP ${covBad.status}`)
+  // 自动仿真（P2b，R52）：生成 TB → verilator 编译运行 → 写 LCOV。
+  // 这是"点一下就能仿真"的真实链路，**离线契约里真跑一次 verilator**（约 7 秒）。
+  {
+    const tmp = mkdtempSync(join(tmpdir(), 'rtl-simgen-'))
+    writeFileSync(join(tmp, 'counter.sv'), [
+      'module counter (input wire clk, input wire rst_n, input wire i_vld, input wire [7:0] i_d,',
+      '                output wire o_vld, output wire [7:0] o_q, inout wire io_bus);',
+      '  logic [7:0] acc; logic v;',
+      '  always @(posedge clk) begin',
+      '    if (!rst_n) begin acc <= 8\'h0; v <= 1\'b0; end',
+      '    else if (i_vld) begin acc <= acc + i_d; v <= 1\'b1; end',
+      '  end',
+      '  assign o_q = acc; assign o_vld = v;',
+      '  assign io_bus = 1\'bz;   // 双向口在冒烟 TB 里不被驱动（高阻）',
+      'endmodule',
+      '',
+    ].join('\n'))
+    const r = await fetch(`${s.base}/api/rtlcockpit/sim/gen-run`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectRoot: tmp, module: 'counter', cycles: 12 }),
+    })
+    const body = await r.json().catch(() => null)
+    check('POST /sim/gen-run 生成 TB 并跑通 verilator（ok=true、返回 stderr/仿真日志尾部）',
+      r.status === 200 && body?.ok === true && typeof body?.tbPath === 'string' && typeof body?.runTail === 'string',
+      `HTTP ${r.status} body=${JSON.stringify(body)?.slice(0, 300)}`)
+    check('自动仿真产出的 LCOV 只含**被验模块**（自动 TB 自己已被过滤）',
+      (() => {
+        try {
+          const p = join(tmp, body.lcovPath)
+          if (!existsSync(p)) return false
+          const txt = readFileSync(p, 'utf-8')
+          const sf = txt.split('\n').filter(l => l.startsWith('SF:'))
+          return sf.length === 1 && sf[0].includes('counter.sv') && txt.includes('DA:')
+        } catch { return false }
+      })(), (() => {
+        try {
+          const txt = readFileSync(join(tmp, body.lcovPath), 'utf-8')
+          return 'SF=' + JSON.stringify(txt.split('\n').filter(l => l.startsWith('SF:'))) + ' DA=' + JSON.stringify(txt.split('\n').filter(l => l.startsWith('DA:')).slice(0, 3))
+        } catch (e) { return String(e) }
+      })())
+    check('自动仿真在 LCOV 头写入元信息（工具版本/TB/采集时间/宏集合）',
+      (() => {
+        try {
+          const txt = readFileSync(join(tmp, body.lcovPath), 'utf-8')
+          return txt.startsWith('# rtlcockpit-meta:') && txt.includes('counter_auto_tb') && txt.includes('defines')
+        } catch { return false }
+      })())
+    check('仿真**真的执行了被测模块**（DUT 有 DA 且至少一行 hits > 0，不是只编译通过）',
+      (() => {
+        try {
+          const txt = readFileSync(join(tmp, body.lcovPath), 'utf-8')
+          const da = txt.split('\n').filter(l => l.startsWith('DA:')).map(l => Number(l.split(',')[1]))
+          return da.length >= 4 && da.some(n => n > 0)
+        } catch { return false }
+      })())
+    check('自动仿真在 TB 里认出了时钟与复位（低有效）',
+      Array.isArray(body?.clocks) && body.clocks.includes('clk')
+      && Array.isArray(body?.resets) && body.resets.some(x => x.name === 'rst_n' && x.activeLow === true),
+      JSON.stringify({ c: body?.clocks, r: body?.resets }))
+    const bad = await fetch(`${s.base}/api/rtlcockpit/sim/gen-run`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectRoot: tmp, module: 'no_such_module' }),
+    })
+    const badBody = await bad.json().catch(() => null)
+    check('找不到模块时明确报错并给"相近模块/模块总数"提示（不静默失败）',
+      bad.status === 400 && badBody?.ok === false && typeof badBody?.error === 'string',
+      `HTTP ${bad.status} body=${JSON.stringify(badBody)?.slice(0, 160)}`)
+    rmSync(tmp, { recursive: true, force: true })
+  }
   await s.close()
 }
 
