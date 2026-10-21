@@ -140,5 +140,25 @@ else
 fi
 
 echo
+echo "== IN-13 所有 shell 脚本必须语法正确（bash -n） =="
+# 背景（2026-10-21）：`regression/affected.sh` 里有一段"重复的 case 分支 + 没有 case 模式的 need"，
+# 脚本从 2026-10-09 起**就是坏的**（bash -n 直接报错），但因为门禁只用到它前半段的输出，
+# 一直没人发现——直到有人手动 `bash regression/affected.sh` 才暴露。
+# 这类问题不该靠"碰巧有人跑一下"来发现，所以把它变成红线。
+SH_BAD=0
+SH_N=0
+while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  SH_N=$((SH_N + 1))
+  if ! bash -n "$f" 2>/tmp/sh-syntax-err; then
+    bad "shell 语法错误：${f##*/regression/}（$(head -1 /tmp/sh-syntax-err)）"
+    SH_BAD=$((SH_BAD + 1))
+  fi
+done < <(find "$HERE" "$HERE/../rtlcockpit/scripts" -maxdepth 1 -name '*.sh' -type f 2>/dev/null | sort)
+if [ "$SH_BAD" -eq 0 ]; then
+  ok "全部 $SH_N 个 shell 脚本通过 bash -n（regression/ 与 rtlcockpit/scripts/）"
+fi
+
+echo
 printf '红线检查：\033[32m%d 通过\033[0m / \033[31m%d 失败\033[0m\n' "$pass" "$fail"
 [ "$fail" -eq 0 ] || exit 1
