@@ -4,6 +4,7 @@ import { simRunnerPlugin } from './vite/sim-runner'
 import { workspaceApiPlugin } from './vite/workspace-api'
 import { vibeApiPlugin } from './vite/vibe-api'
 import { fsApiPlugin } from './vite/fs-api'
+import { nightApiPlugin } from './vite/night-api'
 
 // 常规构建：base='/'（独立 Web 形态）；
 // DSH 插件构建：RTL_BASE=/rtlcockpit/ npm run build:plugin，
@@ -17,6 +18,6 @@ const buildId = new Date().toISOString().replace(/[-:T]/g, '').slice(2, 12)
 export default defineConfig({
   base: pluginBase,
   define: { __RTLCOCKPIT_BUILD__: JSON.stringify(buildId) },
-  plugins: [react(), simRunnerPlugin(), workspaceApiPlugin(), vibeApiPlugin(), fsApiPlugin()],
+  plugins: [react(), simRunnerPlugin(), workspaceApiPlugin(), vibeApiPlugin(), fsApiPlugin(), nightApiPlugin()],
   server: { port: 5173, open: false },
 })
