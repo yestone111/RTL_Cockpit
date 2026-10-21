@@ -3134,6 +3134,162 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
   }
 
+  console.log('\n== RT-N40 覆盖率（P1 只读 LCOV）：自动载入 / 汇总 / 按文件与模块 / 未覆盖行跳转 / 热图 / 无数据如实说 ==')
+  {
+    const tmpCov = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-cov-'))
+    const tmpCovEmpty = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-covnone-'))
+    try {
+      // 夹具：dut.sv（10 行）+ 真机 verilator 输出形态的 LCOV（含未覆盖行、含宏集合元信息）
+      fs.writeFileSync(path.join(tmpCov, 'dut.sv'), [
+        'module dut (input wire clk, input wire rst_n, input wire i_vld,',
+        '            input wire [7:0] i_d, output wire o_vld, output wire [7:0] o_d);',
+        '  reg [7:0] acc;',
+        '  always @(posedge clk) begin',
+        '    if (!rst_n) acc <= 8\'h0;',
+        '    else if (i_vld) acc <= acc + i_d;',
+        '  end',
+        '  assign o_d = acc;',
+        '  assign o_vld = i_vld;',
+        'endmodule',
+        '',
+      ].join('\n'))
+      fs.mkdirSync(path.join(tmpCov, '.rtlcockpit', 'coverage'), { recursive: true })
+      fs.writeFileSync(path.join(tmpCov, '.rtlcockpit', 'coverage', 'lcov.info'), [
+        'TN:verilator_coverage',
+        '# rtlcockpit-meta: {"tool":"verilator 5.052","tb":"tb.sv","collectedAt":"2026-10-21T08:10","defines":{"SYNTHESIS":"1"}}',
+        'SF:dut.sv',
+        'DA:1,26', 'DA:2,26', 'DA:3,7', 'DA:4,26', 'DA:5,3',
+        'DA:6,20', 'DA:7,19', 'DA:8,20', 'DA:9,0', 'DA:10,0',
+        'BRDA:1,0,o_vld:0->1,1', 'BRDA:1,0,o_vld:1->0,0',
+        'end_of_record',
+        '',
+      ].join('\n'))
+      // 另一个工程：没有覆盖率数据
+      fs.writeFileSync(path.join(tmpCovEmpty, 'dut.sv'), 'module dut (input wire a, output wire y);\n  assign y = a;\nendmodule\n')
+
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpCov, 2600)
+      // 打开 dut.sv（覆盖率热图要在活动文件上才看得到）
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1500)
+
+      // ① 懒加载：**打开面板之前**按钮上是"—"（还没查过数据，不假装知道）
+      const btnBefore = await page.evaluate(() => (document.querySelector('[data-testid=coverage-open]')?.textContent || '').trim())
+      btnBefore.includes('覆盖率') && btnBefore.includes('—')
+        ? ok(`打开面板前按钮显示"—"（还没查数据，不假装知道）：「${btnBefore}」`)
+        : bad(`打开前的按钮状态不对：${btnBefore}`)
+
+      // ③ 面板：打开时才去查 → 汇总 / 元信息 / 宏集合警告 / 按文件
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { timeout: 5000 })
+      // 面板打开时才去查数据（懒加载）→ 必须**等数据到位**再断言（固定 sleep 会偶发抢跑）
+      await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+      const panel = await page.evaluate(() => ({
+        totals: (document.querySelector('[data-testid=coverage-totals]')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        meta: (document.querySelector('[data-testid=coverage-meta]')?.textContent || '').trim(),
+        warn: (document.querySelector('[data-testid=coverage-defines-warn]')?.textContent || '').trim(),
+        source: (document.querySelector('[data-testid=coverage-source]')?.textContent || '').trim(),
+        files: document.querySelectorAll('[data-testid^="coverage-file-"]').length,
+      }))
+      panel.totals.includes('8/10') && panel.totals.includes('80%') && panel.totals.includes('2 行')
+        ? ok(`汇总正确（「${panel.totals}」）`)
+        : bad(`汇总不对：${JSON.stringify(panel)}`)
+      panel.meta.includes('verilator 5.052') && panel.meta.includes('tb.sv')
+        ? ok(`显示数据来源（工具/版本/TB/采集时间：「${panel.meta}」）`)
+        : bad(`没有显示来源信息：${panel.meta}`)
+      panel.warn.includes('宏集合不一致') && panel.warn.includes('SYNTHESIS')
+        ? ok(`宏集合不一致时明确警告（不硬套行号：「${panel.warn.slice(0, 60)}」）`)
+        : bad(`宏集合警告不对：${panel.warn}`)
+      panel.files >= 1 && panel.source.includes('lcov.info')
+        ? ok(`按文件列表有内容、并写明来源路径（${panel.source}）`)
+        : bad(`按文件列表或来源不对：${JSON.stringify(panel)}`)
+      const btnAfter = await page.evaluate(() => (document.querySelector('[data-testid=coverage-open]')?.textContent || '').trim())
+      btnAfter.includes('80%')
+        ? ok(`载入成功后按钮显示覆盖率（「${btnAfter}」）`)
+        : bad(`按钮上的覆盖率没更新：${btnAfter}`)
+      // 关闭面板，回到编辑器验热图（必须真点 + 等遮罩消失，否则后面点按钮会被遮罩挡住）
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 })
+      await page.waitForTimeout(300)
+      await page.evaluate(() => {
+        const ed = document.querySelector('.editor-host')
+        ed?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      })
+      await page.keyboard.press('Control+g'); await page.waitForTimeout(300)
+      await page.keyboard.type('9'); await page.keyboard.press('Enter'); await page.keyboard.press('Escape')
+      await page.waitForTimeout(900)
+      const heat2 = await page.evaluate(() => ({
+        hit: document.querySelectorAll('.rtl-cov-hit').length,
+        miss: document.querySelectorAll('.rtl-cov-miss').length,
+      }))
+      heat2.hit > 0 && heat2.miss > 0
+        ? ok(`编辑器热图（载入后）：命中 ${heat2.hit} 行绿、未命中 ${heat2.miss} 行红`)
+        : bad(`载入后热图仍没画出来：${JSON.stringify(heat2)}`)
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { timeout: 5000 })
+      await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+
+      // ④ 按模块：应出现 dut（用模块行范围聚合）
+      await page.click('[data-testid=coverage-tab-modules]')
+      await page.waitForTimeout(400)
+      const mods = await page.evaluate(() => Array.from(
+        document.querySelectorAll('[data-testid^="coverage-module-"]')).map(e => (e.textContent || '').replace(/\s+/g, ' ').trim()))
+      mods.some(t => t.startsWith('dut'))
+        ? ok(`按模块汇总有 dut（「${mods[0]}」）`)
+        : bad(`按模块汇总没有 dut：${JSON.stringify(mods)}`)
+
+      // ⑤ 未覆盖行：点一行 → 编辑器跳到该文件该行
+      await page.click('[data-testid=coverage-tab-missed]')
+      await page.waitForTimeout(400)
+      const missedRows = await page.evaluate(() => Array.from(
+        document.querySelectorAll('[data-testid^="coverage-missed-"]')).map(e => e.getAttribute('data-testid')))
+      const rowClicked = await page.evaluate(() => {
+        const r = document.querySelector('[data-testid^="coverage-missed-"]')
+        r?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return (r?.getAttribute('data-testid') || '')
+      })
+      await page.waitForTimeout(1200)
+      const afterJump = await page.evaluate(() => ({
+        file: (document.querySelector('[data-testid=file-current]')?.textContent || '').trim(),
+        lines: Array.from(document.querySelectorAll('.view-lines .view-line'))
+          .map(l => (l.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      missedRows.length >= 2 && afterJump.file.includes('dut.sv')
+        ? ok(`未覆盖行清单 ${missedRows.length} 条，点一条回到 dut.sv（${rowClicked}）`)
+        : bad(`未覆盖行跳转不对：${JSON.stringify({ missedRows, afterJump: afterJump.file })}`)
+      afterJump.lines.some(l => l.includes('assign o_vld = i_vld'))
+        ? ok('跳转后定位到未覆盖行附近（视野里能看到该行）')
+        : bad(`跳转落点不在未覆盖行：${JSON.stringify(afterJump.lines.slice(0, 5))}`)
+
+      // ⑥ 无数据工程：如实说"还没有"，**不显示 0%**
+      await page.evaluate(() => document.querySelector('[data-testid=coverage-close]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true })))
+      await loadProject(tmpCovEmpty, 2200)
+      const btn2 = await page.evaluate(() => (document.querySelector('[data-testid=coverage-open]')?.textContent || '').trim())
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForTimeout(600)
+      const emptyUi = await page.evaluate(() => ({
+        empty: !!document.querySelector('[data-testid=coverage-empty]'),
+        text: (document.querySelector('[data-testid=coverage-empty]')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        totals: !!document.querySelector('[data-testid=coverage-totals]'),
+      }))
+      emptyUi.empty && !emptyUi.totals && !btn2.includes('0%')
+        ? ok(`没有数据时如实说"还没有覆盖率数据"，按钮显示「${btn2}」而不是 0%（并按说明提示怎么生成）`)
+        : bad(`无数据状态不对：${JSON.stringify({ btn2, emptyUi }).slice(0, 240)}`)
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 }).catch(() => {})
+    } catch (e) {
+      bad(`RT-N40 执行异常：${e.message}`, '检查覆盖率自动载入/解析/热图/跳转/无数据态')
+    }
+    try { fs.rmSync(tmpCov, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { fs.rmSync(tmpCovEmpty, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
   console.log('\n== RT-N39 define 筛选：按钮位置 / 条件编译求值 / 框图随宏变化 / 被排除代码变灰（2026-10-16） ==')
   {
     const tmpDef2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-defines-'))

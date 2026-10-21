@@ -145,6 +145,16 @@ async function withServer ({ rejection, config, llm, selection } = {}) {
   const nightPost = await fetch(`${s.base}/api/rtlcockpit/night/status`, { method: 'POST' })
   check('夜间接口**故意没有**写入口（POST → 404，少一个能远程触发长任务的口子）',
     nightPost.status === 404, `HTTP ${nightPost.status}`)
+  // 覆盖率只读状态（2026-10-21，R51）：**文件不存在也是 200 + exists:false** ——
+  // 面板据此决定"要不要去读内容"，避免直接读不存在的文件让浏览器控制台刷 4xx。
+  const cov = await fetch(`${s.base}/api/rtlcockpit/coverage/status?root=${encodeURIComponent(process.cwd())}`)
+  const covBody = await cov.json().catch(() => null)
+  check('GET /coverage/status 被分派且返回 200 + exists 标志（不是 4xx）',
+    cov.status === 200 && covBody?.ok === true && typeof covBody?.exists === 'boolean',
+    `HTTP ${cov.status} body=${JSON.stringify(covBody)?.slice(0, 160)}`)
+  const covBad = await fetch(`${s.base}/api/rtlcockpit/coverage/status?root=${encodeURIComponent(process.cwd())}&file=../etc/passwd`)
+  check('覆盖率状态端点拒绝路径穿越（file 含 .. → 400，不读任意文件）',
+    covBad.status === 400, `HTTP ${covBad.status}`)
   await s.close()
 }
 

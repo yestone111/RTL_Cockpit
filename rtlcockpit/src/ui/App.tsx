@@ -15,8 +15,11 @@ import {
 import { selectChatProvider } from './chatProvider'
 import { createWorkspace, readFilesTolerant } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
+import { API_BASE } from '../core/apiBase'
 import { preprocessProject, type DefineSet } from '../core/preprocess'
 import { DefineFilter } from './components/DefineFilter'
+import { CoveragePanel } from './components/CoveragePanel'
+import { parseLcov, aggregateByModule, resolveCoveragePath, type CoverageReport } from '../core/coverage'
 import { computeDomains } from '../core/clock'
 import { moduleForFile } from '../core/cursorMap'
 import { computeMetrics } from '../core/metrics'
@@ -238,6 +241,65 @@ export default function App() {
     () => Object.keys(files).length > 0 ? buildProject(files, { defines: deferredDefines }) : null,
     [files, deferredDefines],
   )
+  /**
+   * 覆盖率（P1 只读，2026-10-21）：优先自动读 `<工程根>/.rtlcockpit/coverage/lcov.info`，
+   * 也可以由用户在面板里手动载入。**没有数据就是没有**（不显示 0%）。
+   */
+  const [cov, setCov] = useState<{ report: CoverageReport | null; source: string; error: string; loading: boolean }>(
+    { report: null, source: '', error: '', loading: false },
+  )
+  const loadCoverageFrom = useCallback((path: string) => {
+    setCov(prev => ({ ...prev, loading: true, error: '' }))
+    // 先问只读状态端点（**文件不存在也是 200**）：避免直接读不存在的文件让控制台刷 4xx
+    const apiRoot = path.replace(/\/\.rtlcockpit\/coverage\/lcov\.info$/, '')
+    void fetch(`${API_BASE}/coverage/status?root=${encodeURIComponent(apiRoot)}`)
+      .then(async (sr) => {
+        const sj = await sr.json() as { ok?: boolean; exists?: boolean; path?: string; error?: string }
+        if (sr.status === 404) {
+          // 旧宿主还没有 coverage/status（plugin-host 改动需重启 dsh web）→ 兜底直接读文件
+          return fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(path)}`)
+        }
+        if (sj.ok !== true || sj.exists !== true) {
+          setCov({ report: null, source: sj.path ?? path, error: sj.error ?? '', loading: false })
+          return null
+        }
+        return fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(path)}`)
+      })
+      .then(async (r) => {
+        if (r === null) return
+        return r.json().then((j: { ok?: boolean; content?: string; error?: string }) => {
+          if (j.ok !== true || typeof j.content !== 'string') {
+            setCov({ report: null, source: path, error: j.error ?? '读取失败', loading: false })
+            return
+          }
+          setCov({ report: parseLcov(j.content), source: path, error: '', loading: false })
+        })
+      })
+      .catch((e: unknown) => setCov({ report: null, source: path, error: String(e), loading: false }))
+  }, [])
+  /** 覆盖率数据路径（面板打开时才去查 —— 不再随工程加载无条件请求） */
+  const coveragePath = useMemo(
+    () => (projectRoot ? `${projectRoot.replace(/\/$/, '')}/.rtlcockpit/coverage/lcov.info` : ''),
+    [projectRoot],
+  )
+  /** 覆盖率行标记：只在"工程内文件"能对上时给（对不上就不画，避免错行） */
+  const coverageMarks = useMemo(() => {
+    const rep = cov.report
+    if (!rep || !activeFile) return []
+    const keys = Object.keys(files)
+    const out: { line: number; hits: number }[] = []
+    for (const f of rep.files) {
+      if (resolveCoveragePath(f.sf, keys).key !== activeFile) continue
+      for (const l of f.lines) out.push({ line: l.line, hits: l.hits })
+    }
+    return out
+  }, [cov.report, activeFile, files])
+  /** 按模块汇总（用工程里已解析的模块行范围） */
+  const coverageModules = useMemo(() => {
+    if (!cov.report || !project) return []
+    return aggregateByModule(cov.report, project.allModules, Object.keys(files))
+  }, [cov.report, project, files])
+
   const domains = useMemo(() => project ? computeDomains(project) : new Map(), [project])
   const metrics = useMemo(() => project ? computeMetrics(project, files) : null, [project, files])
   // 模块内部分析 / 复杂度 / 描述（模块定义级，key = file::moduleName）
@@ -910,6 +972,7 @@ export default function App() {
                   projectForLinks={project}
                   filesForLinks={files}
               disabledRanges={pre.disabled[activeFile] ?? []}
+              coverageMarks={coverageMarks}
                 />
               )}
           </div>
@@ -996,6 +1059,20 @@ export default function App() {
                 nodes: project?.nodeByPath.size ?? 0,
               }}
               recomputing={recomputingDefines}
+            />
+            <CoveragePanel
+              report={cov.report}
+              source={cov.source}
+              error={cov.error}
+              loading={cov.loading}
+              currentDefines={defines}
+              modules={coverageModules}
+              onReveal={(file, line) => {
+                const key = resolveCoveragePath(file, Object.keys(files)).key
+                if (key) setReveal({ file: key, line, nonce: Date.now() })
+              }}
+              onLoadText={(text, name) => setCov({ report: parseLcov(text), source: name, error: '', loading: false })}
+              onReload={() => { if (coveragePath) loadCoverageFrom(coveragePath) }}
             />
             <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
             <button className="mini-btn" data-testid="analyze-all"

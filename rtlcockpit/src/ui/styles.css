@@ -1250,3 +1250,35 @@ pre.signal-snippet-code mark.sig-hit-token {
 /* 编辑器：被条件编译排除的代码 → 变灰（整行淡底 + 文本灰） */
 .rtl-def-disabled-line { background: rgba(140,140,140,.10); }
 .rtl-def-disabled-text { color: #9aa0a6 !important; font-style: italic; }
+
+/* ── 覆盖率（P1 只读，2026-10-21，R51） ─────────────────────────── */
+.mini-btn.coverage-open.active { background: #245a7a; color: #fff; }
+.coverage-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.35); z-index: 61; display: flex; align-items: center; justify-content: center; }
+.coverage-box { width: min(1080px, 94vw); max-height: 86vh; overflow: auto; background: #fff; color: #222; border-radius: 8px; box-shadow: 0 10px 40px rgba(0,0,0,.35); font-size: 12.5px; display: flex; flex-direction: column; }
+.coverage-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #e3e3e3; }
+.coverage-head .spacer, .coverage-totals .spacer { flex: 1 1 auto; }
+.coverage-meta { color: #666; }
+.coverage-load { cursor: pointer; }
+.coverage-note { padding: 6px 12px; background: #fff8e6; border-bottom: 1px solid #f0e0b8; color: #6b5a1f; }
+.coverage-empty { padding: 14px 12px; color: #444; }
+.coverage-hint { color: #666; margin-top: 6px; line-height: 1.6; }
+.coverage-hint code, .coverage-empty code { background: #f2f4f7; padding: 0 4px; border-radius: 3px; }
+.coverage-totals { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 12px; border-bottom: 1px solid #eee; }
+.coverage-src { color: #888; }
+.coverage-warn { padding: 5px 12px; color: #2f6f4f; border-bottom: 1px solid #eee; }
+.coverage-warn.bad { background: #fdecec; color: #a02020; }
+.coverage-tabs { display: flex; gap: 4px; padding: 6px 12px; border-bottom: 1px solid #eee; }
+.coverage-tabs .tab { background: none; border: 0; padding: 3px 8px; cursor: pointer; font: inherit; border-radius: 4px; }
+.coverage-tabs .tab.active { background: #e8eef5; font-weight: 600; }
+.coverage-body { padding: 6px 12px 12px; }
+.coverage-row { display: flex; align-items: center; gap: 10px; padding: 2px 0; }
+.coverage-row.link { cursor: pointer; }
+.coverage-row.link:hover { background: #f2f6fa; }
+.coverage-name { min-width: 260px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.coverage-bar { flex: 1 1 auto; height: 8px; background: #eee; border-radius: 4px; overflow: hidden; }
+.coverage-bar i { display: block; height: 100%; background: #2f8f5b; }
+.coverage-pct { width: 52px; text-align: right; }
+.coverage-tests { color: #888; white-space: nowrap; }
+/* 编辑器覆盖率热图 */
+.rtl-cov-hit { background: rgba(47,143,91,.10); border-left: 3px solid #2f8f5b; }
+.rtl-cov-miss { background: rgba(176,48,48,.12); border-left: 3px solid #b03030; }

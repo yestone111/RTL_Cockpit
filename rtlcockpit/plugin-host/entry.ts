@@ -25,6 +25,7 @@ import {
 } from '../src/core/vibeRequest'
 import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
 import { handleNightStatus } from './night-api'
+import { handleCoverageStatus } from './coverage-api'
 import type { SimBackendId, SimPlatform, SimRunRequest } from '../src/core/sim'
 import { IGNORED_DIRS } from '../src/core/fileTree'
 
@@ -946,6 +947,13 @@ export function apply(ctx: any, pluginConfig?: any): void {
           await handleFs(nodeReq, nodeRes, p, url); return
         case 'workspace-tree':
           await handleWorkspace(nodeReq, nodeRes, p, url); return
+        case 'coverage-status': {
+          // 覆盖率只读状态：工程根 + 默认文件名 → 200/400（**文件不存在也是 200**）
+          const root = url.searchParams.get('root') ?? ''
+          const file = url.searchParams.get('file') ?? undefined
+          const covRes = handleCoverageStatus(root, file)
+          sendJson(nodeRes, covRes.code, covRes.body); return
+        }
         case 'night-status': {
           // 只读：直接读主 checkout 的 .rtlcockpit/night/**（夜间任务的产物目录）
           const r = handleNightStatus(repoRoot())

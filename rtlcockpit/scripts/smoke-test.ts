@@ -41,6 +41,10 @@ import {
   applyDefines, mergeRanges, isDisabled, preprocessProject, projectDefinedMacros,
 } from '../src/core/preprocess'
 import {
+  parseLcov, coveragePercent, hitsAt, resolveCoveragePath, aggregateByModule, defineSetMismatch,
+  metaComment,
+} from '../src/core/coverage'
+import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
 } from '../src/core/definition'
@@ -2146,6 +2150,108 @@ function mainlineChecks() {
  *
  * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
  */
+function coverageChecks() {
+  console.log('== 覆盖率（P1 只读）：LCOV 解析 / 路径归属 / 按模块汇总 / 宏集合比对 ==')
+  // 夹具取自 **verilator 5.052 真机输出**（/tmp/cov-demo：--coverage-line --coverage-toggle →
+  // verilator_coverage --write-info），不是手编的假数据
+  const lcov = [
+    'TN:verilator_coverage',
+    '# rtlcockpit-meta: {"tool":"verilator 5.052","tb":"tb.sv","collectedAt":"2026-10-21T08:10","defines":{"SYNTHESIS":"1"}}',
+    'SF:dut.sv',
+    'DA:1,26', 'DA:2,7', 'DA:3,26', 'DA:4,3', 'DA:5,3',
+    'DA:9,19', 'DA:10,20', 'DA:11,0',   // 第 11 行从未执行
+    'BRDA:1,0,o_vld:0->1,1', 'BRDA:1,0,o_vld:1->0,0', 'BRDA:1,0,o_d[0]:0->1,5',
+    'end_of_record',
+    'SF:tb.sv',
+    'DA:2,26', 'DA:3,10', 'DA:4,0',
+    'end_of_record',
+    '',
+  ].join('\n')
+  const rep = parseLcov(lcov)
+  check('解析出 2 个文件、总仪表化 11 行', rep.files.length === 2 && rep.totals.lf === 11,
+    JSON.stringify(rep.totals))
+  check('命中行数与未覆盖行数算对（9 命中 / 2 未覆盖）',
+    rep.totals.lh === 9 && rep.totals.missed === 2, JSON.stringify(rep.totals))
+  check('百分比按 3 位小数取整（81.8%）', rep.totals.percent === 81.8, String(rep.totals.percent))
+  check('未覆盖行清单按文件/行号排序（dut.sv:11 在 tb.sv:4 之前那就错了）',
+    JSON.stringify(rep.uncovered) === JSON.stringify([
+      { sf: 'dut.sv', line: 11 }, { sf: 'tb.sv', line: 4 },
+    ]), JSON.stringify(rep.uncovered))
+  check('元信息（工具/版本/TB/采集时间/宏集合）能读出来',
+    rep.meta?.tool === 'verilator 5.052' && rep.meta?.tb === 'tb.sv'
+    && rep.meta?.collectedAt === '2026-10-21T08:10' && rep.meta?.defines?.SYNTHESIS === '1',
+    JSON.stringify(rep.meta))
+  // 3 条 BRDA：taken=1 / taken=0 / taken=5 → 命中 2 条
+  check('BRDA 的翻转/分支统计算对（3 条、2 条命中）',
+    rep.totals.branchTotal === 3 && rep.totals.branchHit === 2,
+    `${rep.totals.branchHit}/${rep.totals.branchTotal}`)
+  check('LF/LH 缺失时按 DA 自己算（Verilator 就不写 LF/LH）', rep.files[0].lf === 8 && rep.files[0].lh === 7)
+  check('hitsAt 取到某行命中数（11 行 = 0，12 行 = null 未仪表化）',
+    hitsAt(rep, 'dut.sv', 11) === 0 && hitsAt(rep, 'dut.sv', 12) === null)
+
+  // 诚实边界：0 行仪表化 → percent 必须是 null（"没有数据"≠"0%"）
+  check('没有仪表化行时 percent = null（不显示 0%）', coveragePercent(0, 0) === null)
+  const empty = parseLcov('TN:x\n')
+  check('空报告不崩：files 为空、percent = null',
+    empty.files.length === 0 && empty.totals.percent === null)
+
+  // 坏数据：不认识的行进 warnings（不静默丢弃）
+  const bad = parseLcov('SF:a.sv\nDA:notanumber,3\nDA:2,1\nWHAT:1\nend_of_record\n')
+  check('坏行/不认识的行进 warnings（不静默吞掉）',
+    bad.warnings.length >= 2 && bad.files[0].lines.length === 1, JSON.stringify(bad.warnings))
+  const lfMismatch = parseLcov('SF:a.sv\nDA:1,1\nLF:99\nend_of_record\n')
+  check('LF 声明与 DA 条目不一致 → 警告并按 DA 计算',
+    lfMismatch.warnings.some(w => w.includes('LF')) && lfMismatch.files[0].lf === 1,
+    JSON.stringify(lfMismatch.warnings))
+
+  // 路径归属：精确 / 后缀 / 同名唯一 / 歧义不猜
+  const keys = ['ep/ep_fpga_top.sv', 'ebl/ebl_ep_link.sv', 'a/top.sv', 'b/top.sv']
+  check('路径精确匹配', resolveCoveragePath('ep/ep_fpga_top.sv', keys).key === 'ep/ep_fpga_top.sv')
+  check('路径后缀匹配（/home/x/rtl/ep/ep_fpga_top.sv → ep/ep_fpga_top.sv）',
+    resolveCoveragePath('/home/x/rtl/ep/ep_fpga_top.sv', keys).key === 'ep/ep_fpga_top.sv')
+  check('同名唯一时按 basename 匹配', resolveCoveragePath('ebl_ep_link.sv', keys).key === 'ebl/ebl_ep_link.sv')
+  check('同名多处 → 不猜，返回警告',
+    (() => { const r = resolveCoveragePath('top.sv', keys); return r.key === null && !!r.warning })())
+  check('工程里找不到 → 返回警告（不硬塞）',
+    (() => { const r = resolveCoveragePath('ghost.sv', keys); return r.key === null && !!r.warning })())
+
+  // 按模块汇总：只算模块行范围内、且被仪表化的行
+  const mods = [
+    { moduleName: 'dut', file: 'dut.sv', lineRange: [1, 8] as [number, number] },
+    { moduleName: 'leaf', file: 'tb.sv', lineRange: [1, 3] as [number, number] },
+    { moduleName: 'nomatch', file: 'zzz.sv', lineRange: [1, 9] as [number, number] },
+  ]
+  const per = aggregateByModule(rep, mods, ['dut.sv', 'tb.sv', 'zzz.sv'])
+  // dut 的行范围 [1,8] 内只有 DA 1..5（共 5 行，全命中）；第 11 行的未覆盖**不在模块范围内**
+  check('按模块汇总只算模块行范围内被仪表化的行（dut：5/5）',
+    per.length === 2 && per.find(m => m.moduleName === 'dut')?.lf === 5
+    && per.find(m => m.moduleName === 'dut')?.lh === 5, JSON.stringify(per))
+  check('按模块汇总：leaf（tb.sv 行 1-3）= 2 行全命中',
+    per.find(m => m.moduleName === 'leaf')?.lf === 2
+    && per.find(m => m.moduleName === 'leaf')?.lh === 2, JSON.stringify(per))
+  check('没有覆盖率数据的模块不出现在汇总里（nomatch 被跳过）',
+    !per.some(m => m.moduleName === 'nomatch'))
+  check('按模块汇总：覆盖率低的排前面（便于先看最差）',
+    (per[0]?.percent ?? 100) <= (per[per.length - 1]?.percent ?? 0), JSON.stringify(per))
+
+  // 宏集合比对（`ifdef 会改变行号/仪表化行 → 不一致必须警告）
+  check('宏集合一致 → ok', defineSetMismatch(rep, { SYNTHESIS: '1' }).ok === true)
+  const mm = defineSetMismatch(rep, {})
+  check('宏集合不一致 → 不 ok 且写明两边各是什么',
+    mm.ok === false && mm.message.includes('SYNTHESIS') && mm.message.includes('当前是 [空]'), mm.message)
+  const noMeta = parseLcov('SF:a.sv\nDA:1,1\nend_of_record\n')
+  check('没有元信息 → 说明"行号可能对不上"而不是假装一致',
+    defineSetMismatch(noMeta, {}).message.includes('行号可能对不上'))
+
+  // 元信息注释格式（P2 写回用，这里钉住格式）
+  const line = metaComment({ tool: 'verilator 5.052', defines: { A: '1' } })
+  check('metaComment 生成可被自己解析回来的注释行',
+    parseLcov(`TN:x\n${line}\nSF:a.sv\nDA:1,1\nend_of_record\n`).meta?.tool === 'verilator 5.052')
+  check('meta 不是合法 JSON → 警告但不崩',
+    parseLcov('TN:x\n# rtlcockpit-meta: {bad json\nSF:a.sv\nDA:1,1\nend_of_record\n')
+      .warnings.some(w => w.includes('meta')))
+}
+
 function preprocessChecks() {
   console.log('== 条件编译预处理器（`ifdef 求值 + 禁用区间 + 宏表；R50） ==')
   const src = [
@@ -4273,6 +4379,7 @@ async function main() {
   definitionChecks()
   definitionIncludeChecks()
   preprocessChecks()
+  coverageChecks()
   projectIndexChecks()
   flowViewChecks()
   mainlineChecks()
