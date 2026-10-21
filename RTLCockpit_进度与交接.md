@@ -10,7 +10,7 @@
 ```bash
 cd /home/yeshi/work/RTL_Cockpit_work/fpga_work_plant
 cat AGENTS.md                       # 强制流程：每次改动六件事
-RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh   # 交付前必跑（0 FAIL）
+RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regression/run-all.sh   # 交付前必跑（0 FAIL）
 ```
 
 - 应用源码：`rtlcockpit/`（`src/core/**` 纯逻辑、`src/ui/**` 界面、`plugin-host/**` 宿主端）
@@ -22,11 +22,12 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 
 | 项 | 值 |
 | --- | --- |
-| 最新提交 | `bb01673` fix(配置): 修"点开结构闸门整页白屏"（R47） |
-| 最近门禁 | **8 PASS / 0 FAIL / 0 SKIP**，构建号 `2610120145` |
-| 断言下限（`regression/baseline.json`）| `smokeMin 615` / `smokeStaticMin 607` / `uiAssertMin 386` / `coreAssertMin 13` |
-| 真实工程基线 | `modules 66 / instances 241 / nodes 1279 / signals 3290`，摘要 `05ddbe8c` / `cfab9479` |
-| 工作区 | 干净（要接手先 `git status` 确认）|
+| 最新提交 | `a50e0a0` docs(交接): 新增《RTLCockpit 开发进度与交接》 |
+| 最近门禁 | **8 PASS / 0 FAIL / 0 SKIP**，构建号 `2610160931`（define 筛选：条件编译求值 + 框图随宏重算 + 灰显，见 `测试记录.md` 第 66 条；产物 `regression/artifacts/20261016-173140`） |
+| 断言下限（`regression/baseline.json`）| `smokeMin 822` / `smokeStaticMin 806` / `uiAssertMin 534` / `coreAssertMin 13`（2026-10-16 define 筛选后按纪律上调） |
+| 真实工程基线 | **2026-10-16 重立（define 口径变更）**：`modules 69 / instances 247 / nodes 1287 / signals 3516 / snippets 9910 / portSnippets 1178`，摘要 `9b53492f` / `599a3ff2`；口径＝**无命令行宏**（被 `ifdef 排除的分支不进模型）—— 与 2026-10-16 早些时候的 70/256/1297/3555/10029/1178（`60d7b9a4`/`82904541`，当时还是"两边都算"）不可直接比较，见 测试记录 第 66 条 |
+| 工作区 | **有未提交改动**（夜间任务那一版；`git status` 确认后再接手）|
+| 夜间调度 | DSH 宿主级 `daily 23:00 Asia/Shanghai` 已建（`schedule-2a431174-…`）；执行器 `rtlcockpit/scripts/night-run.sh`；产物 `.rtlcockpit/night/<UTC日期>/`（gitignore） |
 
 ## 3. 增强模块现状（`cfg.enhancements`）
 
@@ -35,6 +36,7 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 | 结构闸门（2610.11030）| NOMOS | ✅ 15 条规则（`core/gate.ts` 从 Python `rtl-gate` 移植，双向验收对齐）+ 严格模式**真的拦住** AI 改动 + 全工程体检**浮层** + 规则阈值可调 + SDC 选用（R5 生效）|
 | 证据与验收（2609.30266 · 2609.20812）| 证据独立采集 / 验收不许自述 | ✅ `core/evidence.ts`：认"结论性自述"→ 对不上独立证据就标「自述，未验证」；AI 消息上 `data-testid=vibe-evidence` 徽标 |
 | SpecLens（2609.16729）| SpecLens | ⚠ 只有雏形；**待升级到论文方法**（采样 N 份 → 差分找分歧 → 派生规格约束）|
+| **接口时序**（视图，**不挂论文编号**） | — | ✅ 静态推导入口→出口级数（组合 / 寄存 N 拍 / 跨时钟域 / 常量 / 未知）+ **valid 拉高=数据有效 / 拉低=数据无效**（两个时刻都画）；右侧工具行有「🔧 define 筛选」（`ifdef 宏设置：框图/信号流随宏重算、被排除代码在编辑器变灰，按工程持久化；纯逻辑在 `core/preprocess.ts`）。编辑器「F12/Ctrl+点击」现支持**三类**：例化 module、`` `include `` 文件、**声明在 include 文件里的信号**（2026-10-16，R49；同文件信号仍不带线）。详情页「📈 接口时序」弹**上下两窗**示意波形（共用时间轴、出口标 +N 列；valid 段式＝1 空→拉高→3 列→……→3 列→拉低→1 空；复位按极性画成"释放后一直保持"，极性由 边沿 > 带赋值的条件 > 名字 三层证据判定）；**默认开启、不进增强模块列表**（用户口径 2026-10-12）；**是推导不是仿真**（真波形待做：自动生成 wrapper TB → VCD） |
 | TokenStats | — | 既有 |
 
 **硬性约定：新增增强模块的开关标签必须带论文编号**（像「结构闸门（2610.11030）」）。
@@ -63,10 +65,23 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 
 1. **P1 会话回放（2609.20625 Chronicle）** —— 把一次 AI 会话＋工具调用录制成**可回放用例**，一键重放做回归（接现有回归体系；开关标签 `会话回放（2609.20625）`）
 2. **P2 升级 SpecLens 到论文方法（2609.16729）** —— 采样 N 份 → 差分找分歧 → 派生规格约束（现有开关标签已带编号）
-3. **夜间自动开发**：
-   - **DSH 侧已就绪** ✓：`schedule_create/list/update/delete` 工具已在本会话可见（`@deepseek-ai/dsh-schedule`，支持 `daily 23:00` / cron，**投递回创建它的那条会话**，Host 重启后仍在，错过只补最近一次）
-   - **RTLCockpit 侧要做的四件事**：夜间任务**模板** / **守护清单 + git worktree 隔离**（夜间只改副本，主 checkout 与你白天用的 `dsh web` 不受影响）/ **门的独立性**（用主 checkout 的门禁脚本与基线）/ **预算熔断 + 报告落盘 + 只读面板**
-   - ⚠ 关键原则：**调度不能放在被开发对象里**（否则改坏插件 = 定时器一起死）；调度用 DSH 宿主级 ✓，干活在 worktree ✓
+3. **夜间自动开发** —— ✅ **已落地**（2026-10-12，见 `回归清单.md` §Q、`测试记录.md` 第 56 条）：
+   - **DSH 侧（调度）**：profile 的 `dsh.profile.bundles` 已加 `@deepseek-ai/dsh-experimental-schedule-bundle`
+     （**热生效、不用重启**；客户端 UI 刷新页面即可见）；已建 `daily 23:00 Asia/Shanghai` 任务
+     `schedule-2a431174-0ac3-4247-831d-426c40b4e777`，prompt 就是 `night-run.sh --prompt T1` 的正文
+   - **RTLCockpit 侧（跑什么 + 护栏 + 记录 + 展示）**：`src/core/night.ts`（模板/提示词/运行记录）、
+     `nightGuard.ts`（守护清单）、`nightBudget.ts`（预算熔断）、`nightReport.ts`（报告 + 退出码）、
+     `scripts/night-run.ts|sh`（执行器：worktree 隔离 + 用主 checkout 的门禁与基线 + 报告落盘）、
+     `plugin-host/night-api.ts` + `/api/rtlcockpit/night/status`（**只读**）、`ui/components/NightPanel.tsx`（浮层）
+   - **日常操作**：看模板 `bash rtlcockpit/scripts/night-run.sh --list`；看提示词 `--prompt T1`；
+     手动跑一夜 `run T1`（要真实工程回归就带 `RTL_REG_PROJECT=<rtl目录>`）；改/停调度用 DSH 的
+     `schedule_update` / `schedule_delete`（id 见上一行）；结果看 `RTLCockpit · 🌙 夜间` 浮层或
+     `.rtlcockpit/night/<UTC日期>/report.md`
+   - **三处诚实局限**（写在每份报告里）：① worktree 从 HEAD 建 → 未提交改动不在夜间验证范围；
+     ② token 预算是**事后判定**（拦得住后续步骤，拦不住已发生的模型调用）；③ 结构闸门只记绝对数，未做隔夜增量对比
+   - ⚠ **宿主半改动要重启 `dsh web`**：夜间只读端点 `night/status` 是宿主代码，本次新增后**必须重启一次**
+     才在线上生效（重启前浮层会如实显示"读取失败"，不是静默空白）
+   - **下一步（想做再做）**：T2/T3 的会话侧流程真跑一遍；闸门做"与上一夜对比"；把更多产物纳入面板
 4. **设计范围（`.acxprj` / `filelist_*.tcl`）**：解析出 `{文件集合, top}` → 顶层候选优先 + 范围外淡显 + include 精确解析（`.f` 只有 `+define+`，**不用管**）
 5. 小遗留：闸门浮层"点命中跳源码"缺端到端断言；`PortDecl.type` 未在模块详情端口表显示；`.f/.tcl` 之外的非 RTL 文本不加载（已定：不做）
 
@@ -90,4 +105,4 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 > 先读 `RTLCockpit_进度与交接.md`（新会话入口）与 `AGENTS.md`（§2 六件事强制），再 `git status` 确认工作区。
 > 先做 §5 的第 1 项（P1 会话回放 2609.20625），做完再按顺序推进 §5。
 > 硬性：每个增强模块开关标签带论文编号；断言只增不减；每项都要补断言 + 负向验证 + 跑
-> `RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh`（0 FAIL）+ 登记 `Rx` + 写 `测试记录.md`。
+> `RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regression/run-all.sh`（0 FAIL）+ 登记 `Rx` + 写 `测试记录.md`。

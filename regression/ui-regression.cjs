@@ -2820,6 +2820,930 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { fs.rmSync(tmpEv, { recursive: true, force: true }) } catch { /* ignore */ }
   }
 
+  console.log('\n== RT-N37 接口时序（示意）：详情入口（默认开启）+ 上下两窗 + 诚实边界 + 多视口不溢出 ==')
+  // 这一项守三件事：① 模块开启后入口**真的出现**在模块详情里；② 浮层里画出来的东西是"图"而不是一片空白
+  // （clk + 至少一个出口轨道 + 结论表）；③ **"不是仿真"的诚实边界必须可见**（推导图最危险的误用就是被当成仿真）。
+  // 关闭开关时零占用，也一并验证（不许常驻）。
+  {
+    const openDetail = async () => {
+      const clicked = await page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll('.diagram-svg text'))
+          .find(t => (t.textContent || '').trim() === 'i')?.closest('g')
+        if (!btn) return false
+        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return true
+      })
+      await page.waitForTimeout(700)
+      return clicked && !!(await page.$('.module-detail-panel'))
+    }
+    try {
+      await page.setViewportSize({ width: 1400, height: 900 })
+      // 起点必须是**能渲染出来**的工程：上一个用例可能把临时工程删了、localStorage 里还留着它，
+      // 直接 reload 会落到 `.boot-error`（没有 .diagram-svg）→ 后面全是超时（2026-10-12 实测踩过）
+      await loadProject(PROJECT, 2000)
+      // ① 默认开启：不动任何配置，详情里就该有入口（用户口径 2026-10-12：默认开启、不进增强模块）
+      const opened = await openDetail()
+      opened ? ok('打开模块详情（框图 ⓘ）') : bad('框图里点不开模块详情')
+      const btnOn = await page.$('[data-testid=port-timing-open]')
+      btnOn ? ok('未动配置就有「📈 接口时序」入口（默认开启，不需要开关）') : bad('没有「📈 接口时序」入口（默认开启没生效）')
+
+      // ①b 增强模块列表里**不该**出现它（用户明确要求不占增强模块位）
+      let cfgHasIt = '（没打开配置页）'
+      try {
+        await page.click('.gear')
+        await page.waitForSelector('.config-page', { timeout: 8000 })
+        await page.waitForTimeout(500)
+        cfgHasIt = await page.evaluate(() => (document.querySelector('.config-page')?.textContent || ''))
+        // 关闭按钮的文字是「关闭」（不是 ✕）；关不掉会让后面的点击被 config-overlay 挡住
+        await page.evaluate(() => {
+          Array.from(document.querySelectorAll('.config-header button'))
+            .find(b => (b.textContent || '').trim() === '关闭')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        })
+        await page.waitForFunction(() => !document.querySelector('.config-overlay'), null, { timeout: 8000 })
+      } catch { /* 打不开配置页就跳过这条（下面断言会体现） */ }
+      const cfgLists = typeof cfgHasIt === 'string' && (cfgHasIt.includes('接口时序') || cfgHasIt.includes('2408.08927'))
+      !cfgLists ? ok('配置页的增强模块列表里没有「接口时序」（不占增强模块位、不挂论文编号）')
+                : bad('配置页里仍然列出了「接口时序」（用户要求去掉）')
+
+      if (btnOn) await page.click('[data-testid=port-timing-open]')
+      await page.waitForSelector('[data-testid=port-timing-panel]', { timeout: 10000 })
+      ok('点入口弹出端口时序浮层')
+      const shape = await page.evaluate(() => {
+        const txt = (s) => (document.querySelector(s)?.textContent || '').trim()
+        const tracks = Array.from(document.querySelectorAll('[data-testid^=port-timing-track-]'))
+        const rectOf = (sel) => {
+          const el = document.querySelector(sel)
+          if (!el) return null
+          const b = el.getBoundingClientRect()
+          return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, w: b.width, h: b.height }
+        }
+        return {
+          hasSvgIn: !!document.querySelector('[data-testid=port-timing-svg-in]'),
+          hasSvgOut: !!document.querySelector('[data-testid=port-timing-svg-out]'),
+          inRect: rectOf('[data-testid=port-timing-in-window]'),
+          outRect: rectOf('[data-testid=port-timing-out-window]'),
+          inRoles: tracks.filter(t => t.closest('[data-testid=port-timing-in-window]') !== null).map(t => t.getAttribute('data-role')),
+          outRoles: tracks.filter(t => t.closest('[data-testid=port-timing-out-window]') !== null).map(t => t.getAttribute('data-role')),
+          trackCount: tracks.length,
+          roles: tracks.map(t => t.getAttribute('data-role') + ':' + (t.getAttribute('data-kind') || '')),
+          clockTracks: tracks.filter(t => t.getAttribute('data-role') === 'clock').length,
+          outTracks: tracks.filter(t => t.getAttribute('data-role') === 'output').length,
+          rows: document.querySelectorAll('[data-testid^=port-timing-row-]').length,
+          kinds: Array.from(document.querySelectorAll('[data-testid^=port-timing-row-]')).map(r => r.getAttribute('data-kind')),
+          notes: Array.from(document.querySelectorAll('[data-testid^=port-timing-row-]'))
+            .map(r => (r.getAttribute('data-note') || '').trim()),
+          disclaimer: txt('[data-testid=port-timing-disclaimer]'),
+          matrix: txt('[data-testid=port-timing-matrix]').length,
+        }
+      })
+      shape.hasSvgIn && shape.hasSvgOut && shape.trackCount >= 2
+        ? ok(`浮层里真的画了波形（${shape.trackCount} 条轨道：${shape.roles.join(' ')}）`)
+        : bad(`浮层里没有波形（inSvg=${shape.hasSvgIn} outSvg=${shape.hasSvgOut} tracks=${shape.trackCount}）`)
+      shape.clockTracks >= 1 && shape.outTracks >= 1
+        ? ok('至少一条时钟轨道 + 至少一条出口轨道（不是只有空轴）')
+        : bad(`轨道类型不完整（clock=${shape.clockTracks} output=${shape.outTracks}）`)
+      // 用户口径：**上下两个窗口**，入口一窗、出口一窗，且出口窗里不许混进时钟/入口轨道
+      shape.inRoles.length >= 1 && shape.inRoles.every(r => r !== 'output')
+        ? ok(`上窗只放入口侧（${shape.inRoles.join('/')}）`)
+        : bad(`上窗内容不对：${JSON.stringify(shape.inRoles)}`)
+      shape.outRoles.length >= 1 && shape.outRoles.every(r => r === 'output')
+        ? ok(`下窗只放出口（${shape.outRoles.join('/')}）`)
+        : bad(`下窗混进了入口侧：${JSON.stringify(shape.outRoles)}`)
+      shape.inRect && shape.outRect && shape.outRect.top >= shape.inRect.bottom - 1
+        ? ok('两窗一上一下（下窗顶边在上窗底边之下）')
+        : bad(`两窗不是上下排列：in=${JSON.stringify(shape.inRect)} out=${JSON.stringify(shape.outRect)}`)
+      shape.inRect && shape.outRect && Math.abs(shape.inRect.w - shape.outRect.w) <= 2
+        ? ok('两窗等宽（同一条时间轴才能上下对齐着量拍数）')
+        : bad(`两窗宽度不一致：${shape.inRect?.w} vs ${shape.outRect?.w}`)
+      shape.rows >= 1 && shape.kinds.every(k => !!k)
+        ? ok(`出口结论表逐口一行（${shape.rows} 行：${shape.kinds.join('/')}）`)
+        : bad(`出口结论表不对（rows=${shape.rows} kinds=${JSON.stringify(shape.kinds)}）`)
+      // 顶层模块常常"只有例化"：这时全判 unknown 是**对的**，但必须给出明确原因
+      // （"由子模块 u_xxx 驱动"），不许只剩一句含糊的"没找到驱动"。
+      const explained = shape.notes.length > 0 && shape.notes.every(n => n.includes('子模块') || n.includes('未支持的写法') || n.includes('黑盒'))
+      shape.kinds.some(k => k === 'comb' || k === 'reg' || k === 'cdc' || k === 'const') || explained
+        ? ok(`出口结论要么能定性、要么给出了明确原因（${shape.kinds.join('/')}；原因示例：${(shape.notes[0] || '').slice(0, 46)}）`)
+        : bad(`出口全判未知且没有明确原因：${JSON.stringify(shape.notes).slice(0, 160)}`)
+      shape.disclaimer.includes('不是仿真') && shape.disclaimer.includes('静态推导')
+        ? ok('浮层顶部有诚实边界：「静态推导…不是仿真」')
+        : bad(`诚实边界文案缺失/不完整（${shape.disclaimer.slice(0, 80)}）`)
+      shape.matrix > 0 ? ok('「入口 → 出口 级数」矩阵有内容') : bad('级数矩阵是空的')
+
+      // ③ 多视口：不溢出、宽度夹在视口内、关闭后不留残影
+      const vps = [[810, 400], [520, 320], [1440, 900]]
+      const problems = []
+      for (const [w, h] of vps) {
+        await page.setViewportSize({ width: w, height: h })
+        await page.waitForTimeout(300)
+        const r = await page.evaluate(() => {
+          const el = document.querySelector('[data-testid=port-timing-panel]')
+          if (!el) return null
+          const b = el.getBoundingClientRect()
+          return { x: b.x, y: b.y, w: b.width, h: b.height, right: b.right, bottom: b.bottom, vw: window.innerWidth, vh: window.innerHeight }
+        })
+        if (!r) { problems.push(`${w}×${h}: 浮层不在 DOM`); continue }
+        if (r.w < 240 || r.h < 120) problems.push(`${w}×${h}: 尺寸塌陷 ${Math.round(r.w)}×${Math.round(r.h)}`)
+        else if (r.x < -1 || r.y < -1 || r.right > r.vw + 1 || r.bottom > r.vh + 1) {
+          problems.push(`${w}×${h}: 溢出视野 ${JSON.stringify(r)}`)
+        }
+      }
+      problems.length === 0
+        ? ok(`浮层在 ${vps.map(v => v.join('×')).join('、')} 都不塌陷、不出视野、不横向撑破`)
+        : bad(`浮层在多视口下有问题：${problems.join('；')}`)
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await page.waitForTimeout(200)
+      await page.click('[data-testid=port-timing-close]')
+      await page.waitForTimeout(400)
+      !(await page.$('[data-testid=port-timing-panel]'))
+        ? ok('点「关闭」浮层消失（不留残影）')
+        : bad('关闭后浮层还在')
+    } catch (e) {
+      bad(`RT-N37 执行异常：${e.message}`, '检查端口时序浮层')
+    }
+  }
+
+  console.log('\n== RT-N37b 接口时序：valid 拉高=数据有效 / valid 拉低=数据无效（两个时刻都要在图上） ==')
+  // 用一个**专门的夹具工程**（有 i_valid / i_data / o_valid / o_data）保证确定性：
+  // 真实工程的顶层不一定有 valid，而这条是用户明确要求的语义，必须有断言钉住。
+  {
+    const tmpHs = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-handshake-'))
+    try {
+      // 夹具照抄真机 ep_act_ingress 的写法：**同步复位** + `if (~i_rstn)`（波浪号）+ 后面一段
+      // 只有 $error 的 `if (i_rstn)` 守护块（旧实现会被它覆盖成"高有效" → 画成由高到低）
+      fs.writeFileSync(path.join(tmpHs, 'dut.sv'), [
+        'module dut (input wire clk, input wire i_rstn, input wire i_valid, input wire [7:0] i_data,',
+        '            output wire o_valid, output wire [7:0] o_data);',
+        '  reg v1, v2; reg [7:0] d1;',
+        '  always @(posedge clk) begin',
+        '    if (~i_rstn) begin v1 <= 1\'b0; d1 <= 8\'h0; end',
+        '    else         begin v1 <= i_valid; d1 <= i_data; end',
+        '  end',
+        '  always @(posedge clk) v2 <= v1;',
+        '  assign o_valid = v2;',
+        '  assign o_data = d1;',
+        '`ifndef SYNTHESIS',
+        '  always @(posedge clk) begin',
+        '    if (i_rstn) begin',
+        '      if (i_valid && i_data == 8\'hFF) $error("dut: bad");',
+        '    end',
+        '  end',
+        '`endif',
+        'endmodule',
+        '',
+      ].join('\n'))
+      await loadProject(tmpHs, 2200)
+      const opened = await (async () => {
+        const clicked = await page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll('.diagram-svg text'))
+            .find(t => (t.textContent || '').trim() === 'i')?.closest('g')
+          if (!btn) return false
+          btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+          return true
+        })
+        await page.waitForTimeout(700)
+        return clicked && !!(await page.$('.module-detail-panel'))
+      })()
+      opened ? ok('夹具工程打开模块详情') : bad('夹具工程点不开模块详情')
+      await page.click('[data-testid=port-timing-open]')
+      await page.waitForSelector('[data-testid=port-timing-panel]', { timeout: 10000 })
+      await page.waitForTimeout(600)
+      const hs = await page.evaluate(() => {
+        const g = (id, port) => {
+          const sel = port ? `[data-testid=${id}][data-port=${port}]` : `[data-testid=${id}]`
+          const el = document.querySelector(sel)
+          return el ? { cycle: Number(el.getAttribute('data-cycle')) } : null
+        }
+        const track = (n) => {
+          const el = document.querySelector(`[data-testid=port-timing-track-${n}]`)
+          return el ? { changes: el.getAttribute('data-changes'), window: el.getAttribute('data-window') } : null
+        }
+        return {
+          riseIn: g('port-timing-marker-valid-rise-input'),
+          fallIn: g('port-timing-marker-valid-fall-input'),
+          riseOut: g('port-timing-marker-valid-rise-output', 'o_valid'),
+          fallOut: g('port-timing-marker-valid-fall-output', 'o_valid'),
+          riseOutData: g('port-timing-marker-valid-rise-output', 'o_data'),
+          fallOutData: g('port-timing-marker-valid-fall-output', 'o_data'),
+          vIn: track('i_valid'), dIn: track('i_data'),
+          vOut: track('o_valid'), dOut: track('o_data'),
+          legend: (document.querySelector('[data-testid=port-timing-valid-legend]')?.textContent || '').trim(),
+          outWindowText: (document.querySelector('[data-testid=port-timing-out-window]')?.textContent || ''),
+        }
+      })
+      // 用户口径的列布局：1 列空闲 → 拉高 → 3 列 → 「……」→ 3 列 → 拉低 → 1 列空闲
+      const RISE = 1, FALL = 9          // 夹具最慢出口 2 拍 → 前段自动取 max(3, 2+1)=3 列；gapCol=5、fallCol=9
+      hs.vIn?.changes === `${RISE},${FALL}`
+        ? ok(`入口 valid 画成高电平窗口（拉高第 ${RISE} 列 → 拉低第 ${FALL} 列；含省略号段）`)
+        : bad(`入口 valid 的窗口不对：${JSON.stringify(hs.vIn)}`)
+      hs.dIn?.window === `${RISE},${FALL}`
+        ? ok('入口 data 用同一个有效窗口（窗口内=有效数据）')
+        : bad(`入口 data 窗口不对：${JSON.stringify(hs.dIn)}`)
+      hs.vOut?.changes === `${RISE + 2},${FALL + 2}`
+        ? ok(`出口 valid 的两个沿各后移 2 列（拉高第 3 列 → 拉低第 11 列）`)
+        : bad(`出口 valid 的窗口不对：${JSON.stringify(hs.vOut)}`)
+      hs.dOut?.changes === `${RISE + 1},${FALL + 1}`
+        ? ok('出口 data 的两沿后移它自己的 1 列（2 → 10）')
+        : bad(`出口 data 的窗口不对：${JSON.stringify(hs.dOut)}`)
+      hs.riseIn && hs.fallIn && hs.riseIn.cycle === RISE && hs.fallIn.cycle === FALL
+        ? ok(`入口侧有"valid 拉高→数据有效"（第 ${RISE} 列）与"valid 拉低→数据无效"（第 ${FALL} 列）两个时刻`)
+        : bad(`入口侧两个时刻不全：${JSON.stringify([hs.riseIn, hs.fallIn])}`)
+      hs.riseOut && hs.fallOut && hs.riseOut.cycle === RISE + 2 && hs.fallOut.cycle === FALL + 2
+        ? ok('出口侧同样有两个时刻（o_valid：3 列拉高、11 列拉低），且都晚于入口')
+        : bad(`出口侧两个时刻不全：${JSON.stringify([hs.riseOut, hs.fallOut])}`)
+      hs.riseOutData && hs.fallOutData && hs.riseOutData.cycle === RISE + 1 && hs.fallOutData.cycle === FALL + 1
+        ? ok('不同出口各按自己的列数后移（o_data 1 列 → 2/10 列，与 o_valid 的 3/11 列错开）')
+        : bad(`出口标记没有按端口区分：${JSON.stringify([hs.riseOutData, hs.fallOutData])}`)
+      // 用户报的遮挡问题：① 左侧信号名不许压到波形上；② 轴标签与标记标签不许互相压住
+      const geo = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=port-timing-svg-in]')
+        if (!svg) return null
+        const x0 = Number(svg.getAttribute('data-wave-x0'))
+        const labelRight = Math.max(...Array.from(svg.querySelectorAll('text'))
+          .filter(t => Number(t.getAttribute('x')) === 10)
+          .map(t => t.getBoundingClientRect().right))
+        const axis = Array.from(svg.querySelectorAll('text')).filter(t => Number(t.getAttribute('y')) === 14)
+        const marks = Array.from(svg.querySelectorAll('[data-testid^=port-timing-marker-] text'))
+        const svgLeft = svg.getBoundingClientRect().left
+        return {
+          x0,
+          labelRight: Math.round(labelRight - svgLeft),
+          axisBottom: axis.length ? Math.max(...axis.map(t => t.getBoundingClientRect().bottom)) : 0,
+          markTop: marks.length ? Math.min(...marks.map(t => t.getBoundingClientRect().top)) : 0,
+          gaps: document.querySelectorAll('[data-testid=port-timing-gap]').length,
+        }
+      })
+      geo && geo.labelRight <= geo.x0 - 2
+        ? ok(`左侧信号名不压波形（名字右边界 ${geo.labelRight} ≤ 波形起点 ${geo.x0} - 2）`)
+        : bad(`左侧信号名压到了波形上：${JSON.stringify(geo)}`)
+      geo && geo.markTop >= geo.axisBottom - 0.5
+        ? ok(`轴标签与标记标签不重叠（轴底 ${Math.round(geo.axisBottom)} ≤ 标记顶 ${Math.round(geo.markTop)}）`)
+        : bad(`轴标签与标记标签重叠：${JSON.stringify(geo)}`)
+      geo && geo.gaps === 2
+        ? ok('上下两窗各画了一列省略号（断线 + 「……」），两窗位置一致')
+        : bad(`省略号列数量不对（两窗应各一列）：${JSON.stringify(geo)}`)
+
+      // 复位画错（用户报的"过了一拍又低又高"）：根因是同一个轨道画了两条线。
+      // 这里直接查 DOM：每条轨道组里最多一条 <path>，复位恰好一条且是"一沿到底"（3 段 L）。
+      const lines = await page.evaluate(() => {
+        const win = document.querySelector('[data-testid=port-timing-in-window]')
+        const groups = Array.from(win?.querySelectorAll('[data-testid^=port-timing-track-]') ?? [])
+        const info = groups.map(g => ({
+          name: (g.getAttribute('data-testid') || '').replace('port-timing-track-', ''),
+          shape: g.getAttribute('data-shape'),
+          activeLow: g.getAttribute('data-active-low'),
+          changes: g.getAttribute('data-changes'),
+          paths: g.querySelectorAll('path').length,
+          segments: Array.from(g.querySelectorAll('path')).map(p => (p.getAttribute('d') || '').split('L').length - 1),
+        }))
+        return info
+      })
+      const multi = lines.filter(l => l.paths > 1)
+      multi.length === 0
+        ? ok(`每条轨道最多画一条线（${lines.length} 条轨道都没出现"同一时刻又低又高"）`)
+        : bad(`有轨道被画了多条线：${JSON.stringify(multi)}`)
+      const rst = lines.find(l => l.name === 'i_rstn')
+      rst && rst.shape === 'level' && rst.activeLow === 'true' && rst.paths === 1 && rst.changes.split(',').length === 1
+        ? ok(`复位 i_rstn：电平形状 + **低有效** + 只有一个释放沿（changes=${rst.changes}），释放后一直保持高`)
+        : bad(`复位轨道不对（i_rstn 应判低有效）：${JSON.stringify(rst)}`)
+      rst && rst.segments[0] === 3
+        ? ok('复位的线是"起点电平 → 一个沿 → 之后一直保持"（3 段），没有多余的回落段')
+        : bad(`复位的线段数不对：${JSON.stringify(rst?.segments)}`)
+      // 用户 2026-10-12 的原话：n 结尾 = 低有效，**应该是由低到高**
+      const rstGeom = await page.evaluate(() => {
+        const g = document.querySelector('[data-testid=port-timing-track-i_rstn]')
+        const d = g?.querySelector('path')?.getAttribute('d') || ''
+        const nums = d.match(/-?\d+(?:\.\d+)?/g)?.map(Number) || []
+        return { d, startY: nums[1], endY: nums[nums.length - 1] }
+      })
+      rstGeom.startY > rstGeom.endY
+        ? ok(`复位是**由低到高**（起点 y=${rstGeom.startY} 在下、终点 y=${rstGeom.endY} 在上），与"n 结尾 = 低有效"一致`)
+        : bad(`复位画反了（起点 y=${rstGeom.startY}、终点 y=${rstGeom.endY}；应为起点更低）`)
+      hs.legend.includes('数据有效') && hs.legend.includes('数据无效')
+        && hs.legend.includes('省略号') && hs.legend.includes('T-3')
+        ? ok('图例写清 valid/数据有效语义 + 省略号含义（含 T-3 相对计数口径）')
+        : bad(`图例不对（缺 数据有效/数据无效/省略号/T-3 之一）：${hs.legend.slice(0, 160)}`)
+      hs.outWindowText.includes('无效')
+        ? ok('出口窗里画出了"无效（x）"时刻（数据无效段有标注）')
+        : bad('出口窗里没有"无效"标注（数据无效时刻没体现）')
+      await page.click('[data-testid=port-timing-close]')
+      await page.waitForTimeout(300)
+    } catch (e) {
+      bad(`RT-N37b 执行异常：${e.message}`, '检查 valid/数据有效语义')
+    }
+    try { fs.rmSync(tmpHs, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N39 define 筛选：按钮位置 / 条件编译求值 / 框图随宏变化 / 被排除代码变灰（2026-10-16） ==')
+  {
+    const tmpDef2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-defines-'))
+    try {
+      fs.writeFileSync(path.join(tmpDef2, 'dut.sv'), [
+        'module dut (input wire i_clk, input wire i_a, output wire o_q);',
+        '`ifdef EXTRA',
+        '  child u_extra (.i_clk(i_clk), .i_a(i_a), .o_q(o_q));',   // L3：EXTRA 关时被排除（要变灰）
+        '`else',
+        '  assign o_q = i_a;',                                        // L5：EXTRA 开时被排除
+        '`endif',
+        'endmodule',
+        '',
+      ].join('\n'))
+      fs.writeFileSync(path.join(tmpDef2, 'child.sv'), [
+        'module child (input wire i_clk, input wire i_a, output wire o_q);',
+        '  assign o_q = i_a;',
+        'endmodule',
+        '',
+      ].join('\n'))
+
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpDef2, 2200)
+      // 应用默认打开的不一定是 dut.sv（树里第一个文件）—— 灰色断言必须先把 dut.sv 打开
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1500)
+
+      // ① 位置：define 筛选在「找到我」左边、同一行（.right-tabs）
+      const order = await page.evaluate(() => {
+        const row = document.querySelector('.right-tabs')
+        const btns = Array.from(row?.querySelectorAll('button') ?? [])
+        return {
+          di: btns.findIndex(b => b.getAttribute('data-testid') === 'defines-open'),
+          fi: btns.findIndex(b => (b.textContent || '').includes('找到我')),
+          labels: btns.map(b => (b.textContent || '').trim().slice(0, 14)),
+        }
+      })
+      order.di >= 0 && order.fi >= 0 && order.di < order.fi
+        ? ok(`「🔧 define 筛选」在「找到我」左边同一行（${order.labels.join(' | ')}）`)
+        : bad(`define 按钮位置不对：${JSON.stringify(order)}`)
+
+      // ② 默认（无宏）：被排除的代码行变灰，且灰的是**被排除的那一行**
+      const readGray = () => page.evaluate(() => ({
+        lines: document.querySelectorAll('.rtl-def-disabled-line').length,
+        // Monaco 行内空格是 \u00a0：断言前必须归一化
+        texts: Array.from(document.querySelectorAll('.rtl-def-disabled-text'))
+          .map(e => (e.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      const gray0 = await readGray()
+      gray0.lines > 0 && gray0.texts.some(t => t.includes('u_extra'))
+        ? ok(`无宏时被排除的代码变灰，且正是被排除那行（灰行 ${gray0.lines}：「${(gray0.texts.find(t => t.includes('u_extra')) || '').slice(0, 40)}」）`)
+        : bad(`被排除的代码没有变灰或灰错行：${JSON.stringify(gray0).slice(0, 200)}`)
+      !gray0.texts.some(t => t.includes('o_q = i_a'))
+        ? ok('生效分支（`else` 里的 assign）没有被画灰')
+        : bad(`生效分支也被画灰了：${JSON.stringify(gray0.texts)}`)
+
+      // 展开框图根框（折叠时实例框根本不画，"看不到"会是假通过）
+      const expandDiagram = async () => {
+        await page.evaluate(() => {
+          const plus = Array.from(document.querySelectorAll('.diagram-svg text'))
+            .find(t => (t.textContent || '').trim() === '+')
+          plus?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        })
+        await page.waitForTimeout(900)
+      }
+      await expandDiagram()
+
+      // ③ 无宏时框图里**没有** u_extra（框架图按真正会编译的代码算）
+      const dia0 = await page.evaluate(readDiagramNodes)
+      !dia0.some(t => t.includes('u_extra'))
+        ? ok('无宏时框图里没有 u_extra（被排除的分支不进模型）')
+        : bad(`无宏时框图仍出现被排除的例化：${JSON.stringify(dia0.slice(0, 6))}`)
+
+      // ④ 打开面板：上栏有宏清单、下栏有按文件的条件与"走哪一支"
+      await page.click('[data-testid=defines-open]')
+      await page.waitForSelector('[data-testid=defines-panel]', { timeout: 5000 })
+      const countsBefore = await page.evaluate(() =>
+        (document.querySelector('[data-testid=defines-counts]')?.textContent || '').trim())
+      const panel = await page.evaluate(() => ({
+        macro: !!document.querySelector('[data-testid=defines-macro-EXTRA]'),
+        impact: (document.querySelector('[data-testid=defines-impact]')?.textContent || '').trim(),
+        counts: (document.querySelector('[data-testid=defines-counts]')?.textContent || '').trim(),
+      }))
+      panel.macro
+        ? ok('弹层上栏列出工程里的宏（EXTRA）')
+        : bad(`弹层没有列出宏：${JSON.stringify(panel)}`)
+      // ⚠ 这里必须先赋值：上一行以 `)` 结尾，直接以正则字面量开头会被 ASI 当成**除法**
+      const impactOk = /将排除 \d+ 行/.test(panel.impact)
+      impactOk
+        ? ok(`弹层给出影响面（「${panel.impact}」）`)
+        : bad(`影响面没算出来：${panel.impact}`)
+      await page.click('[data-testid="defines-file-dut.sv"]')
+      await page.waitForTimeout(300)
+      const cond = await page.evaluate(() => {
+        const row = document.querySelector('[data-testid^="defines-cond-dut.sv-"]')
+        return row ? (row.textContent || '').replace(/\s+/g, ' ').trim() : ''
+      })
+      cond.includes('被排除') && cond.includes('EXTRA')
+        ? ok(`下栏按文件列出条件与当前走哪一支（「${cond.slice(0, 60)}」）`)
+        : bad(`下栏没有条件信息：${JSON.stringify(cond)}`)
+
+      // ⑤ 打开 EXTRA：框图**实时**出现 u_extra、灰行消失
+      await page.click('[data-testid=defines-macro-EXTRA] input')
+      await page.waitForTimeout(1500)
+      await expandDiagram()
+      const dia1 = await page.evaluate(readDiagramNodes)
+      const counts1 = await page.evaluate(() =>
+        (document.querySelector('[data-testid=defines-counts]')?.textContent || '').trim())
+      const gray1 = await readGray()
+      dia1.some(t => t.includes('u_extra'))
+        ? ok('打开 EXTRA 后框图上出现 u_extra（框架图随宏实时重算）')
+        : bad(`打开 EXTRA 后框图没变：${JSON.stringify(dia1.slice(0, 6))}`)
+      // 更硬的一条：喂给框图/信号流的**工程模型本身**变了（instances 数变化）
+      // 同样避开"语句以正则开头"的 ASI 坑
+      const instOf = (t) => (/(?:^|· )instances (\d+)/.exec(t) ?? [])[1]
+      const countsOk = instOf(counts1) !== undefined && instOf(counts1) !== instOf(countsBefore)
+      countsOk
+        ? ok(`工程模型随宏重算（弹层计数：${countsBefore} → ${counts1}）`)
+        : bad(`工程模型没有随宏变化：${countsBefore} → ${counts1}`)
+      !gray1.texts.some(t => t.includes('u_extra')) && gray1.texts.some(t => t.includes('o_q = i_a'))
+        ? ok('灰色跟着翻面：原被排除的行恢复、另一支被排除')
+        : bad(`灰色没有跟着宏翻面：${JSON.stringify(gray1.texts).slice(0, 200)}`)
+
+      // ⑥ 按钮上显示当前集合（不然用户会忘了开着什么）
+      const btnText = await page.evaluate(() => (document.querySelector('[data-testid=defines-open]')?.textContent || '').trim())
+      btnText.includes('EXTRA')
+        ? ok(`按钮上显示当前宏集合（「${btnText}」）`)
+        : bad(`按钮没显示当前集合：${btnText}`)
+
+      // ⑦ 设置按工程持久化：reload 后宏集合还在（按工程根分开存，不能串台）
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page.waitForSelector('.editor-host', { timeout: 30000 })
+      await page.waitForTimeout(2000)
+      const afterReload = await page.evaluate(() => ({
+        btn: (document.querySelector('[data-testid=defines-open]')?.textContent || '').trim(),
+        dia: Array.from(document.querySelectorAll('.diagram-svg text'))
+          .map(t => (t.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      afterReload.btn.includes('EXTRA') && afterReload.dia.some(t => t.includes('u_extra'))
+        ? ok('宏设置按工程持久化：刷新后仍生效（按钮与框图都还对）')
+        : bad(`刷新后宏设置丢了：${JSON.stringify(afterReload).slice(0, 200)}`)
+
+      // reload 后应用打开的是树里第一个文件（child.sv）—— 灰色断言前必须重新打开 dut.sv
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1200)
+
+      // ⑧ 「按工程默认」：一键回到空集合（灰行回来、框图回到 else 支）
+      await page.click('[data-testid=defines-open]')
+      await page.waitForSelector('[data-testid=defines-panel]', { timeout: 5000 })
+      await page.click('[data-testid=defines-default]')
+      await page.waitForTimeout(1500)
+      await expandDiagram()
+      const afterDefault = await page.evaluate(() => ({
+        btn: (document.querySelector('[data-testid=defines-open]')?.textContent || '').trim(),
+        dia: Array.from(document.querySelectorAll('.diagram-svg text')).map(t => (t.textContent || '').trim()),
+        gray: Array.from(document.querySelectorAll('.rtl-def-disabled-text'))
+          .map(e => (e.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      !afterDefault.btn.includes('EXTRA') && !afterDefault.dia.some(t => t.includes('u_extra'))
+        && afterDefault.gray.some(t => t.includes('u_extra'))
+        ? ok('「按工程默认」复位生效（宏清空、框图回 else 支、灰行回来）')
+        : bad(`复位没生效：${JSON.stringify(afterDefault).slice(0, 220)}`)
+      await page.click('[data-testid=defines-close]')
+      await page.waitForTimeout(300)
+      const closed = await page.evaluate(() => !document.querySelector('[data-testid=defines-panel]'))
+      closed ? ok('弹层能关闭（不留残影）') : bad('弹层关不掉')
+    } catch (e) {
+      bad(`RT-N39 执行异常：${e.message}`, '检查 define 筛选的求值/渲染/持久化')
+    }
+    try { fs.rmSync(tmpDef2, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N38 跨文件（include）信号的下划线与跳转（2026-10-16 用户要求） ==')
+  // 用户场景：**端口表整个被 `include 进来**（Certara/ioring 风格），顶层只引用信号。
+  // 这里用夹具工程在真实浏览器里验证：① 悬停出现指向 .svh 的链接提示；② Ctrl+点击真的切到 .svh 的声明行；
+  // ③ **同文件声明**的信号保持不带下划线（R33 的收窄不能被这次改动放回来）。
+  {
+  const tmpDefInc = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-definc-'))
+  try {
+    fs.writeFileSync(path.join(tmpDefInc, 'user_port_list.svh'), [
+      '// 用户设计端口表（被顶层 include）',
+      '    input wire  [3:0] pci_express_x16_status_flr_pf_active,',
+      '    output wire       o_jtag_out',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpDefInc, 'dut.sv'), [
+      'module dut (',
+      '  input wire i_clk,',
+      '`include "user_port_list.svh"',
+      ');',
+      '  logic [3:0] local_sig;',                       // 同文件声明的信号（R33：不带下划线）
+      '  always @(posedge i_clk) local_sig <= pci_express_x16_status_flr_pf_active;',
+      '  assign o_jtag_out = local_sig[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await loadProject(tmpDefInc, 2200)
+    // 打开 dut.sv
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const cur = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid=file-current]')
+      return el ? el.textContent.trim() : ''
+    })
+    cur.includes('dut.sv') ? ok('夹具工程里打开了 dut.sv') : bad(`打开的文件不对：${cur}`)
+
+    // 定位 Monaco 里某个词的位置：**按文本范围取坐标**，不依赖它怎么切 span
+    // （实测 Monaco 会把 ` local_sig <= pci_xxx` 整段放进一个 span，按 span 精确匹配取不到）
+    const tokenBox = async (word, lineContains) => page.evaluate(([w, lc]) => {
+      const norm = (x) => (x || '').replace(/\u00a0/g, ' ')
+      const lines = Array.from(document.querySelectorAll('.view-lines .view-line'))
+      for (const ln of lines) {
+        if (lc && !norm(ln.textContent).includes(lc)) continue
+        const walker = document.createTreeWalker(ln, NodeFilter.SHOW_TEXT)
+        let node
+        while ((node = walker.nextNode())) {
+          const idx = norm(node.textContent).indexOf(w)
+          if (idx < 0) continue
+          const r = document.createRange()
+          try { r.setStart(node, idx); r.setEnd(node, idx + w.length) } catch { continue }
+          const b = r.getBoundingClientRect()
+          if (b.width === 0) continue
+          return { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+        }
+      }
+      return null
+    }, [word, lineContains])
+
+    // Monaco 会把隐藏的悬停框**留在 DOM 里**（旧提示不消失、只是不可见）→ 只能读"可见"的那个
+    const hoverText = () => page.evaluate(() => Array.from(
+      document.querySelectorAll('.monaco-hover, .monaco-editor-hover'))
+      .filter(h => { const b = h.getBoundingClientRect(); return b.width > 2 && b.height > 2 })
+      .map(h => (h.textContent || '').trim()).filter(Boolean).join(' | '))
+
+    // ① 悬停引用处 → 出现指向 .svh 的链接提示
+    const boxUse = await tokenBox('pci_express_x16_status_flr_pf_active', 'local_sig <=')
+    boxUse ? ok('在编辑器里定位到引用处的信号 token') : bad('找不到引用处的 token（编辑器没渲染或取词失败）')
+    if (boxUse) {
+      // 实测：单次"跳到词上"不触发 Monaco 的链接提示，必须**先靠近再进入**（鼠标在词内移动一次）
+      await page.mouse.move(boxUse.x - 60, boxUse.y)
+      await page.waitForTimeout(250)
+      await page.mouse.move(boxUse.x, boxUse.y)
+      await page.waitForTimeout(1100)
+    }
+    const tip = await hoverText()
+    tip.includes('user_port_list.svh') && tip.includes('Ctrl+点击')
+      ? ok(`悬停出现链接提示并指向被包含文件（「${tip.slice(0, 60)}」）`)
+      : bad(`悬停没有出现指向 .svh 的链接提示：${JSON.stringify(tip.slice(0, 120))}`)
+
+    // ② Ctrl+点击 → 切到 .svh 并把声明行reveal出来
+    const curFile = () => page.evaluate(() =>
+      (document.querySelector('[data-testid=file-current]')?.textContent || '').trim())
+    let via = ''
+    if (boxUse) {
+      // 先试 Ctrl+点击（实测序列：先按住 Control，再移动、按下、松开）
+      await page.keyboard.down('Control')
+      await page.mouse.move(boxUse.x, boxUse.y)
+      await page.mouse.down()
+      await page.waitForTimeout(60)
+      await page.mouse.up()
+      await page.keyboard.up('Control')
+      await page.waitForTimeout(1200)
+      if ((await curFile()).includes('user_port_list.svh')) via = 'Ctrl+点击'
+      else {
+        // 兜底：把光标放到词上按 F12
+        await page.mouse.click(boxUse.x, boxUse.y)
+        await page.waitForTimeout(400)
+        await page.keyboard.press('F12')
+        await page.waitForTimeout(1200)
+        if ((await curFile()).includes('user_port_list.svh')) via = 'F12'
+      }
+    }
+    const after = await page.evaluate(() => ({
+      file: (document.querySelector('[data-testid=file-current]')?.textContent || '').trim(),
+      lines: Array.from(document.querySelectorAll('.view-lines .view-line')).map(l => (l.textContent || '').trim()),
+    }))
+    after.file.includes('user_port_list.svh')
+      ? ok(`跳转生效（${via || '未知方式'}）：当前文件＝${after.file}`)
+      : bad(`Ctrl+点击与 F12 都没有跳转：当前文件＝${after.file}`)
+    const norm = (x) => (x || '').replace(/\u00a0/g, ' ')
+    const sawDecl = after.lines.some(l => norm(l).includes('input wire') && norm(l).includes('pci_express_x16_status_flr_pf_active'))
+    const sawDut = after.lines.some(l => norm(l).includes('always @(posedge i_clk) local_sig'))
+    sawDecl && !sawDut
+      ? ok('跳过去后看到的是**被包含文件里的声明行**（不是原文件里的引用行）')
+      : bad(`跳转落点不对：sawDecl=${sawDecl} sawDut=${sawDut} lines=${JSON.stringify(after.lines.slice(0, 4))}`)
+
+    // ③ R33 保持：同文件声明的 local_sig 不带链接（悬停不出现提示）
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1200)
+    const boxLocal = await tokenBox('local_sig', 'local_sig <=' )
+    if (boxLocal) {
+      // 先把鼠标挪开并**确认悬停框已消失**：否则会读到上一次（pci）的陈旧提示 → 假失败/假通过
+      await page.mouse.move(5, 5)
+      await page.waitForTimeout(500)
+      const cleared = (await hoverText()) === ''
+      cleared
+        ? ok('悬停框能被移开清掉（下面"无提示"的判定才可信）')
+        : bad('悬停框没被清掉 → 下面"无提示"的断言不可信')
+      // 再真的触发一次悬停：同文件声明的 local_sig 不该有链接
+      await page.mouse.move(boxLocal.x - 60, boxLocal.y)
+      await page.waitForTimeout(250)
+      await page.mouse.move(boxLocal.x, boxLocal.y)
+      await page.waitForTimeout(1000)
+      const tip2 = await hoverText()
+      !tip2.includes('Ctrl+点击')
+        ? ok('同文件声明的信号**没有**链接提示（R33 的收窄没有被放回来）')
+        : bad(`同文件信号也出现了链接提示：${JSON.stringify(tip2.slice(0, 100))}`)
+    } else {
+      bad('找不到同文件信号 local_sig 的 token（无法验证 R33 保持）')
+    }
+  } catch (e) {
+    bad(`RT-N38 执行异常：${e.message}`, '检查跨文件信号的下划线与跳转')
+  }
+  try { fs.rmSync(tmpDefInc, { recursive: true, force: true }) } catch { /* ignore */ }
+  try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N36 「打开工程文件夹」的点击语义（2026-10-12 用户口径：单击点选 / 双击跳入 / 按钮才选定） ==')
+  // 用户口径三句话：**单击＝点选（不跳入）**、**双击＝跳入（不选定）**、**选定只由右下角按钮做**。
+  // 事件用**显式派发**（对行元素 dispatchEvent click/dblclick），时序完全可控：
+  // 真实 page.dblclick() 的两次 mouse 事件之间会插一次异步 browse，行元素在"加载中"阶段被卸载，
+  // dblclick 有时根本不派发 —— 用它会得到"假绿"（2026-10-12 实测踩过，见 测试记录 第 57 条）。
+  const tmpPick = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-picker-'))
+  try {
+    fs.mkdirSync(path.join(tmpPick, 'alpha', 'inner'), { recursive: true })
+    fs.mkdirSync(path.join(tmpPick, 'beta'), { recursive: true })
+    fs.writeFileSync(path.join(tmpPick, 'alpha', 'inner', 'pickmark.sv'),
+      'module pickmark (input wire clk, output wire q);\n  assign q = clk;\nendmodule\n')
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await loadProject(PROJECT, 2000)   // 已知良好起点（RT-N34 把它的临时工程删了）
+    if (!(await page.$('.open-folder-btn'))) {
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.explorer-collapsed button'))[0]
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(600)
+    }
+    await page.click('.open-folder-btn')
+    await page.waitForSelector('.dirpicker', { timeout: 10000 })
+    ok('点「📂 打开」弹出「打开工程文件夹」对话框')
+
+    const curOf = () => page.evaluate(() => (document.querySelector('.dirpicker-current')?.textContent || '').trim())
+    const targetOf = () => page.evaluate(() =>
+      (document.querySelector('[data-testid=dirpicker-target]')?.textContent || '').replace(/^将选择：/, '').trim())
+    const selectedRows = () => page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid=dirpicker-row]'))
+        .filter(r => r.getAttribute('data-selected') === 'true')
+        .map(r => (r.textContent || '').trim()))
+    const fire = async (name, type) => {
+      const h = await page.evaluateHandle((n) => Array.from(document.querySelectorAll('[data-testid=dirpicker-row]'))
+        .find(r => (r.textContent || '').includes(n)), name)
+      await page.evaluate(([el, t]) => {
+        if (!el) throw new Error(`目录行不存在：${t}`)
+        el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true }))
+      }, [h, type])
+      await page.waitForTimeout(type === 'dblclick' ? 900 : 250)
+    }
+    const jump = async (dir) => {
+      await page.fill('.dirpicker-pathrow input', dir)
+      await page.evaluate(() => Array.from(document.querySelectorAll('.dirpicker-pathrow button'))
+        .find(b => (b.textContent || '').trim() === '跳转')?.click())
+      await page.waitForFunction((d) => (document.querySelector('.dirpicker-current')?.textContent || '').trim() === d,
+        dir, { timeout: 15000 })
+    }
+    await jump(tmpPick)
+
+    // ① 单击 = 点选，**不跳入**
+    await fire('alpha', 'click')
+    const curAfterClick = await curOf()
+    curAfterClick === tmpPick
+      ? ok('单击目录行**不跳入**（当前目录仍是上一层）')
+      : bad(`单击就跳进去了：${curAfterClick}（期望 ${tmpPick}）`)
+    const selAfterClick = await selectedRows()
+    selAfterClick.length === 1 && selAfterClick[0].includes('alpha')
+      ? ok('单击把该行**点选**（高亮；旧版没有"选中"这个概念）')
+      : bad(`单击后选中态不对：${JSON.stringify(selAfterClick)}`)
+    const tAfterClick = await targetOf()
+    tAfterClick === path.join(tmpPick, 'alpha')
+      ? ok('「将选择」＝点选的那一行（提交目标可见且正确）')
+      : bad(`「将选择」不对：${tAfterClick}`)
+
+    // ② 双击 = 跳入，**不选定**
+    await fire('alpha', 'dblclick')
+    const stillOpen = await page.evaluate(() => !!document.querySelector('.dirpicker'))
+    stillOpen
+      ? ok('双击目录行**不选定**（对话框仍开着 —— 旧实现会直接选定并关闭）')
+      : bad('双击把对话框关掉了（＝又变成"双击选定"）')
+    const curAfterDbl = await curOf()
+    curAfterDbl === path.join(tmpPick, 'alpha')
+      ? ok(`双击**跳入**了该目录（${curAfterDbl}）`)
+      : bad(`双击后的当前目录不对：${curAfterDbl}（期望 ${path.join(tmpPick, 'alpha')}）`)
+    const selAfterDbl = await selectedRows()
+    selAfterDbl.length === 0
+      ? ok('双击进入后不留陈旧选中（列表换成子目录，选中已清空）')
+      : bad(`双击后还有选中：${JSON.stringify(selAfterDbl)}`)
+
+    // ③ 进入之后再点选子目录 → 按钮提交的是**子目录**（选中优先真的生效）
+    await fire('inner', 'click')
+    const curAfterInner = await curOf()
+    curAfterInner === path.join(tmpPick, 'alpha')
+      ? ok('在新目录里单击子行也不跳入（单击语义一致）')
+      : bad(`单击子行跳进去了：${curAfterInner}`)
+    const tAfterInner = await targetOf()
+    tAfterInner === path.join(tmpPick, 'alpha', 'inner')
+      ? ok('「将选择」跟着点选走（＝选中优先的那个子目录）')
+      : bad(`「将选择」没跟着点选走：${tAfterInner}`)
+
+    // ④ 选定只有按钮一个入口：点它 → 提交点选的子目录 + 工程真的切过去
+    const willPick = await targetOf()
+    await page.click('[data-testid=dirpicker-commit]')
+    await page.waitForFunction(() => !document.querySelector('.dirpicker'), null, { timeout: 10000 })
+    const stored = await page.evaluate(() => localStorage.getItem('rtlcockpit.projectRoot'))
+    stored === willPick && willPick === path.join(tmpPick, 'alpha', 'inner')
+      ? ok(`「选择此文件夹」唯一入口：提交的正是**只单击点选过**的那个子目录（${stored}）`)
+      : bad(`提交的目录不对：${stored}（期望 ${willPick}）`)
+    let sawMark = true
+    try {
+      await page.waitForFunction(() => Array.from(document.querySelectorAll('.explorer-row.file'))
+        .some(r => (r.textContent || '').includes('pickmark.sv')), null, { timeout: 20000 })
+    } catch { sawMark = false }
+    sawMark
+      ? ok('选定后工程真的切到那个目录（树里出现它的 pickmark.sv）')
+      : bad('选定后树里没有 pickmark.sv（工程没真的切过去）')
+  } catch (e) {
+    bad(`RT-N36 执行异常：${e.message}`, '检查「打开工程文件夹」的点击语义')
+  }
+  try { fs.rmSync(tmpPick, { recursive: true, force: true }) } catch { /* ignore */ }
+  try { await loadProject(PROJECT, 2000) } catch { /* 恢复失败不影响后续（RT-N35 会自救） */ }
+
+  console.log('\n== RT-N35 夜间任务：常驻入口 + 只读浮层可见性（2026-10-12 新增） ==')
+  // 本项守两件事：
+  //   ① **入口常驻**（R39 的教训：别把入口放在"当前分支不渲染"的位置）——三个视口都要点得到；
+  //   ② 浮层**看得见且不溢出**（R2/R7：jsdom 证明不了"看得见"）。
+  // 端点载荷的严格断言在 P0-8（plugin-contract-check.mjs：离线、真起 http、真调 apply()）；
+  // 宿主半改动**必须重启 dsh web** 才生效，所以这里不把"数据已渲染"当唯一判据，
+  // 但**不允许**静默空白：要么有报告，要么明确说"读取失败"。
+  try {
+    // 起点必须是一个**能渲染出来**的应用：RT-N34 结束时删掉了临时工程目录，
+    // 直接 reload 会落到 `.boot-error`（工程加载失败）而**不是**应用本体 ——
+    // 那样就变成"拿别的用例的残留状态当基线"（本项目踩过跨用例串台）。这里显式复位。
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForFunction(() => !!document.querySelector('.vibe-chat') || !!document.querySelector('.boot-error'),
+      null, { timeout: 30000 })
+    if (await page.evaluate(() => !!document.querySelector('.boot-error'))) {
+      await page.evaluate(() => {
+        Array.from(document.querySelectorAll('.boot-error-actions button'))
+          .find(b => (b.textContent || '').includes('恢复示例工程'))
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForFunction(() => !!document.querySelector('.vibe-chat'), null, { timeout: 30000 })
+    }
+    await page.waitForSelector('.vibe-input textarea', { timeout: 30000 })
+    await page.waitForTimeout(1200)
+
+    // 状态栏只在 Vibe Coding 窗口展开时渲染：必要时先展开（入口常驻的前提是它被渲染出来）
+    const ensureBar = async () => {
+      const has = await page.evaluate(() => !!document.querySelector('[data-testid=night-open]'))
+      if (has) return true
+      await page.evaluate(() => {
+        const b = document.querySelector('.vibe-collapse')
+        if (b && (b.textContent || '').includes('▶')) {
+          b.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        }
+      })
+      await page.waitForTimeout(600)
+      return page.evaluate(() => !!document.querySelector('[data-testid=night-open]'))
+    }
+    const rectOf = (sel) => page.evaluate((s) => {
+      const el = document.querySelector(s)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      return { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom,
+        vw: window.innerWidth, vh: window.innerHeight }
+    }, sel)
+    const clickTestId = (id) => page.evaluate((i) => {
+      document.querySelector(`[data-testid=${i}]`)?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    }, id)
+
+    const NIGHT_VPS = [[810, 400], [520, 320], [1440, 900]]
+    const entryProblems = []
+    const scrolledVps = []
+    for (const [w, h] of NIGHT_VPS) {
+      await page.setViewportSize({ width: w, height: h })
+      await page.waitForTimeout(250)
+      const shown = await ensureBar()
+      if (!shown) {
+        // 诊断信息：入口不在时，到底是"状态栏没渲染"还是"按钮没进构建"
+        const diag = await page.evaluate(() => ({
+          title: document.title,
+          chat: !!document.querySelector('.vibe-chat'),
+          bar: !!document.querySelector('.status-bar'),
+          input: !!document.querySelector('.vibe-input textarea'),
+          collapse: document.querySelector('.vibe-collapse')?.textContent || '',
+          barLen: (document.querySelector('.status-bar')?.innerHTML || '').length,
+          testids: Array.from(document.querySelectorAll('.status-bar [data-testid]')).map(e => e.getAttribute('data-testid')),
+        }))
+        entryProblems.push(`${w}×${h}: 状态栏里没有夜间入口 ${JSON.stringify(diag)}`)
+        continue
+      }
+      const r = await rectOf('[data-testid=night-open]')
+      if (!r) { entryProblems.push(`${w}×${h}: 入口不在 DOM`); continue }
+      if (r.w < 20 || r.h < 8) { entryProblems.push(`${w}×${h}: 入口尺寸 ${Math.round(r.w)}×${Math.round(r.h)}`); continue }
+      // 状态栏在极窄视口下**本来就是横向滚动条**（overflow-x:auto，齿轮也一样在视野外），
+      // 所以判据是"可达"：先 scrollIntoView，再看它是否真的进了视口。
+      // 不允许的是"滚了也点不到"（那才是 R39 那类"控制台里点不到的按钮"）。
+      const needScroll = r.x < -1 || r.right > r.vw + 1
+      await page.evaluate(() => {
+        document.querySelector('[data-testid=night-open]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      })
+      await page.waitForTimeout(200)
+      const after = await rectOf('[data-testid=night-open]')
+      const inside = after && after.x >= -1 && after.y >= -1 && after.right <= after.vw + 1 && after.bottom <= after.vh + 1
+      if (!inside) entryProblems.push(`${w}×${h}: 滚动后仍在视口外 ${JSON.stringify(after)}`)
+      else if (needScroll) scrolledVps.push(`${w}×${h}`)
+    }
+    entryProblems.length === 0
+      ? ok(`夜间入口常驻且可达（${NIGHT_VPS.map(v => v.join('×')).join('、')}`
+        + `${scrolledVps.length > 0 ? `；${scrolledVps.join('、')} 需横向滚动状态栏（该宽度下状态栏本来就是滚动条）` : ''}）`)
+      : bad(`夜间入口在部分视口不可用：${entryProblems.join('；')}`)
+
+    // 用最窄视口验"浮层不溢出"（最容易被撑破的那种）
+    await page.setViewportSize({ width: 520, height: 320 })
+    await page.waitForTimeout(250)
+    await ensureBar()
+    await clickTestId('night-open')
+    await page.waitForTimeout(1200)
+    const box = await rectOf('[data-testid=night-panel]')
+    box ? ok('点「🌙 夜间」弹出只读浮层') : bad('点了夜间入口没有浮层（按钮没接上或渲染分支不对）')
+    if (box) {
+      // 高度门槛按**内容状态**给：报错/空态本来就短（内容驱动高度），
+      // 但无论哪种都必须容得下标题栏 + 一段正文，不能是一条缝。
+      const headBox = await rectOf('[data-testid=night-panel] .night-head')
+      const hasAnyBody = await page.evaluate(() => !!document.querySelector(
+        '[data-testid=night-report], [data-testid=night-empty], [data-testid=night-error]'))
+      const minH = hasAnyBody ? 80 : 60
+      box.w > 240 && box.h >= minH && (headBox?.h ?? 0) >= 18
+        ? ok(`浮层尺寸可用（${Math.round(box.w)}×${Math.round(box.h)}；标题栏 ${Math.round(headBox?.h ?? 0)}px）`)
+        : bad(`浮层塌了（${Math.round(box.w)}×${Math.round(box.h)}，标题栏 ${Math.round(headBox?.h ?? 0)}px，门槛 ${minH}）`)
+      box.x >= -1 && box.y >= -1 && box.right <= box.vw + 1 && box.bottom <= box.vh + 1
+        ? ok(`浮层不出视野（视口 ${box.vw}×${box.vh}）`)
+        : bad(`浮层溢出视野：${JSON.stringify(box)}`)
+      box.w <= box.vw + 1
+        ? ok('浮层宽度夹在视口内（窄屏不会横向撑破）')
+        : bad(`浮层比视口还宽：${Math.round(box.w)} > ${box.vw}`)
+    }
+
+    const content = await page.evaluate(() => {
+      const q = (s) => document.querySelector(s)
+      const txt = (s) => (q(s)?.textContent || '').trim()
+      return {
+        hasReport: !!q('[data-testid=night-report]'),
+        hasEmpty: !!q('[data-testid=night-empty]'),
+        hasError: !!q('[data-testid=night-error]'),
+        report: txt('[data-testid=night-report]'),
+        empty: txt('[data-testid=night-empty]'),
+        error: txt('[data-testid=night-error]'),
+        templates: txt('[data-testid=night-templates]'),
+        guards: txt('[data-testid=night-guards]'),
+        verdict: txt('[data-testid=night-verdict-text]'),
+      }
+    })
+    ;(content.hasReport || content.hasEmpty || content.hasError)
+      ? ok('浮层不静默空白（报告 / 空态 / 明确报错 三者其一）')
+      : bad('浮层空白：既没报告也没说明（"点了没反应"那类缺陷）')
+
+    if (content.hasReport) {
+      content.report.includes('## 结论') && content.report.includes('守护清单校验')
+        ? ok(`报告结构完整（结论 + 守护校验；判定「${content.verdict || '—'}」）`)
+        : bad(`报告缺段落（${content.report.slice(0, 120)}）`)
+      content.templates.includes('T1') && content.guards.includes('regression/baseline.json')
+        ? ok('模板表与守护清单都从接口取到（不是前端写死的假表）')
+        : bad(`模板/守护清单不完整（templates=${content.templates.slice(0, 60)} / guards=${content.guards.slice(0, 60)}）`)
+    } else if (content.hasEmpty) {
+      content.empty.includes('night-run.sh')
+        ? ok('无记录时给出可操作命令（不编数据）')
+        : bad(`空态没给出怎么跑（${content.empty.slice(0, 120)}）`)
+    } else {
+      content.error.includes('读取失败') && content.error.includes('dsh web')
+        ? ok('读取失败时如实报错并给出可操作提示（宿主半改动需重启 dsh web；载荷断言由 P0-8 离线覆盖）')
+        : bad(`报错文案不含排查提示（${content.error.slice(0, 160)}）`)
+    }
+
+    await clickTestId('night-close')
+    await page.waitForTimeout(400)
+    const still = await page.evaluate(() => !!document.querySelector('[data-testid=night-panel]'))
+    !still ? ok('点「关闭」浮层消失（不留残影）') : bad('关闭后面板还在')
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.waitForTimeout(200)
+  } catch (e) {
+    bad(`RT-N35 执行异常：${e.message}`, '检查夜间任务浮层与入口')
+  }
+
   await page.screenshot({ path: path.join(outDir, 'final-state.png') })
   await browser.close()
   console.log(`\n截图已存：${path.relative(process.cwd(), outDir)}/`)

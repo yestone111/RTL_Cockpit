@@ -21,7 +21,7 @@ bash regression/affected.sh           # 本次改动该跑哪些项（run-all.sh
 真实工程回归**必须显式给工程路径**，否则 P0-5 / P0-7 会 SKIP：
 
 ```bash
-RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh
+RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regression/run-all.sh
 ```
 
 ## 2. 每次改动必须做的六件事（缺一件 = 未完成）

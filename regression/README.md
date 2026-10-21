@@ -44,7 +44,7 @@ RTL_REG_STRICT=1 bash regression/run-all.sh   # 严格模式：SKIP 也算失败
 bash regression/run-all.sh --list       # 只列出检查项，不执行
 
 # 带真实工程的完整口径（否则 P0-5/P0-7 会 SKIP）
-RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh
+RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regression/run-all.sh
 ```
 
 > **给 AI agent / 新人的强制流程在 [`../AGENTS.md`](../AGENTS.md)**（每次改动必做的六件事）。

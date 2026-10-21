@@ -132,6 +132,19 @@ async function withServer ({ rejection, config, llm, selection } = {}) {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
   })
   check('POST /vibe/chat/stream 被分派（不是 404）', stream.status !== 404, `HTTP ${stream.status}`)
+  // 夜间任务：只有**只读**状态端点。它读主 checkout 的 .rtlcockpit/night/**。
+  // 为什么单独查：路由表里加了一行而忘了在 apply() 里接线时，这里会给出 404
+  // （纯函数的路由表断言查不出这种"忘了接线"）。
+  const night = await fetch(`${s.base}/api/rtlcockpit/night/status`)
+  const nightBody = await night.json().catch(() => null)
+  check('GET /night/status 被分派且返回只读载荷（ok/runs/templates/guards）',
+    night.status === 200 && nightBody?.ok === true && Array.isArray(nightBody?.runs)
+    && Array.isArray(nightBody?.templates) && Array.isArray(nightBody?.guards)
+    && nightBody?.templates.length >= 1 && nightBody?.guards.length >= 1,
+    `HTTP ${night.status} body=${JSON.stringify(nightBody)?.slice(0, 200)}`)
+  const nightPost = await fetch(`${s.base}/api/rtlcockpit/night/status`, { method: 'POST' })
+  check('夜间接口**故意没有**写入口（POST → 404，少一个能远程触发长任务的口子）',
+    nightPost.status === 404, `HTTP ${nightPost.status}`)
   await s.close()
 }
 
@@ -146,7 +159,7 @@ async function withServer ({ rejection, config, llm, selection } = {}) {
   const shell = await fetch(`${s.base}/rtlcockpit/`)
   check('未认证不影响静态站点（页面仍可打开）', shell.ok, `HTTP ${shell.status}`)
   for (const p of ['/api/rtlcockpit/fs/file', '/api/rtlcockpit/fs/tree', '/api/rtlcockpit/sim/run',
-    '/api/rtlcockpit/workspace/tree', '/api/rtlcockpit/vibe/chat']) {
+    '/api/rtlcockpit/workspace/tree', '/api/rtlcockpit/vibe/chat', '/api/rtlcockpit/night/status']) {
     const r = await fetch(`${s.base}${p}`)
     check(`未认证时 ${p} 被拦（读/写/执行面都覆盖）`, r.status === 401, `HTTP ${r.status}`)
   }
