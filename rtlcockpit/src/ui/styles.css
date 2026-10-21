@@ -1282,3 +1282,4 @@ pre.signal-snippet-code mark.sig-hit-token {
 /* 编辑器覆盖率热图 */
 .rtl-cov-hit { background: rgba(47,143,91,.10); border-left: 3px solid #2f8f5b; }
 .rtl-cov-miss { background: rgba(176,48,48,.12); border-left: 3px solid #b03030; }
+.coverage-path { flex: 0 1 380px; min-width: 180px; padding: 3px 6px; border: 1px solid #ccc; border-radius: 4px; font: inherit; }

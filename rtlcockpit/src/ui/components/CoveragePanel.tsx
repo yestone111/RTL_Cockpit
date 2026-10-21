@@ -30,8 +30,12 @@ export interface CoveragePanelProps {
   modules: ModuleCoverageRow[]
   /** 点未覆盖行 → 跳到源码（复用 App 的 reveal 通路） */
   onReveal: (file: string, line: number) => void
-  /** 用户手动载入一份 .info */
+  /** 用户手动载入一份 .info（文件对话框；**注意**：原生对话框默认隐藏 `.xxx` 目录） */
   onLoadText: (text: string, name: string) => void
+  /** 按**路径**读取（推荐：直接读 `.rtlcockpit/coverage/lcov.info`，不用翻隐藏目录） */
+  onLoadPath: (path: string) => void
+  /** 默认路径（面板打开时预填：`<工程根>/.rtlcockpit/coverage/lcov.info`） */
+  defaultPath: string
   /** 重新尝试自动载入 */
   onReload: () => void
 }
@@ -47,9 +51,11 @@ const fmtMeta = (m: CoverageMeta | null): string => {
 }
 
 export function CoveragePanel(props: CoveragePanelProps) {
-  const { report, source, error, loading, currentDefines, modules, onReveal, onLoadText, onReload } = props
+  const { report, source, error, loading, currentDefines, modules, onReveal, onLoadText, onLoadPath, defaultPath, onReload } = props
   const [open, setOpen] = useState(false)
   const [tab, setTab] = useState<'files' | 'modules' | 'missed'>('files')
+  const [pathDraft, setPathDraft] = useState('')
+  const effectivePath = pathDraft || defaultPath
 
   const mismatch = useMemo(
     () => (report ? defineSetMismatch(report, currentDefines) : { ok: true, message: '' }),
@@ -88,8 +94,16 @@ export function CoveragePanel(props: CoveragePanelProps) {
               <b>📊 覆盖率</b>
               <span className="coverage-meta" data-testid="coverage-meta">{fmtMeta(report?.meta ?? null)}</span>
               <span className="spacer" />
-              <label className="mini-btn coverage-load">
-                载入 .info
+              <input className="coverage-path" data-testid="coverage-path-input"
+                     value={effectivePath}
+                     onChange={e => setPathDraft(e.target.value)}
+                     onKeyDown={e => { if (e.key === 'Enter' && effectivePath.trim()) onLoadPath(effectivePath.trim()) }}
+                     placeholder="<工程根>/.rtlcockpit/coverage/lcov.info（也可以填任意绝对路径）"
+                     title="按路径直接读（推荐）。系统文件对话框默认隐藏 .rtlcockpit 这类以点开头的目录，所以别用「选文件」去找它们" />
+              <button className="mini-btn" data-testid="coverage-path-load"
+                      onClick={() => { if (effectivePath.trim()) onLoadPath(effectivePath.trim()) }}>读取</button>
+              <label className="mini-btn coverage-load" title="系统对话框默认隐藏以点开头的目录（GTK 里按 Ctrl+H 才显示）——推荐用左边的路径输入框">
+                选文件…
                 <input type="file" accept=".info,.txt,text/plain" style={{ display: 'none' }}
                        data-testid="coverage-file-input"
                        onChange={(e) => {
@@ -114,7 +128,9 @@ export function CoveragePanel(props: CoveragePanelProps) {
                 <div className="coverage-hint">
                   生成方法（LCOV 格式）：<code>verilator --binary --coverage-line --coverage-toggle …</code> →
                   跑仿真 → <code>verilator_coverage --write-info lcov.info coverage.dat</code>，
-                  然后放到 <code>&lt;工程根&gt;/.rtlcockpit/coverage/lcov.info</code>（或点右上「载入 .info」）。
+                  然后放到 <code>&lt;工程根&gt;/.rtlcockpit/coverage/lcov.info</code>
+                  （已在上面路径框里预填，直接点「读取」即可；**别用「选文件」去找 `.rtlcockpit`** ——
+                  系统对话框默认隐藏以点开头的目录）。
                 </div>
                 {source && <div className="coverage-hint">已尝试：{source}{error ? `（${error}）` : ''}</div>}
                 {!source && error && <div className="coverage-hint">读取失败：{error}</div>}

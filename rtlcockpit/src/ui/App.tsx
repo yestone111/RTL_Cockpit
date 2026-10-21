@@ -250,6 +250,22 @@ export default function App() {
   )
   const loadCoverageFrom = useCallback((path: string) => {
     setCov(prev => ({ ...prev, loading: true, error: '' }))
+    // 只有"约定路径"（<root>/.rtlcockpit/coverage/lcov.info）才先问状态端点；
+    // 用户填的任意绝对路径直接读（状态端点只服务约定位置）。
+    const isCanonical = /\/\.rtlcockpit\/coverage\/lcov\.info$/.test(path)
+    if (!isCanonical) {
+      void fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(path)}`)
+        .then(async (r) => {
+          const j = await r.json() as { ok?: boolean; content?: string; error?: string }
+          if (!r.ok || j.ok !== true || typeof j.content !== 'string') {
+            setCov({ report: null, source: path, error: j.error ?? `HTTP ${r.status}`, loading: false })
+            return
+          }
+          setCov({ report: parseLcov(j.content), source: path, error: '', loading: false })
+        })
+        .catch((e: unknown) => setCov({ report: null, source: path, error: String(e), loading: false }))
+      return
+    }
     // 先问只读状态端点（**文件不存在也是 200**）：避免直接读不存在的文件让控制台刷 4xx
     const apiRoot = path.replace(/\/\.rtlcockpit\/coverage\/lcov\.info$/, '')
     void fetch(`${API_BASE}/coverage/status?root=${encodeURIComponent(apiRoot)}`)
@@ -1072,6 +1088,8 @@ export default function App() {
                 if (key) setReveal({ file: key, line, nonce: Date.now() })
               }}
               onLoadText={(text, name) => setCov({ report: parseLcov(text), source: name, error: '', loading: false })}
+              onLoadPath={(p) => loadCoverageFrom(p)}
+              defaultPath={coveragePath}
               onReload={() => { if (coveragePath) loadCoverageFrom(coveragePath) }}
             />
             <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>

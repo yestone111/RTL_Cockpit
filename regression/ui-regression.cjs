@@ -3265,7 +3265,42 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok('跳转后定位到未覆盖行附近（视野里能看到该行）')
         : bad(`跳转落点不在未覆盖行：${JSON.stringify(afterJump.lines.slice(0, 5))}`)
 
-      // ⑥ 无数据工程：如实说"还没有"，**不显示 0%**
+      // ⑥ 路径输入：预填约定路径 + 按路径读取（**这是"系统对话框隐藏 .rtlcockpit 目录"的绕道**）
+      //    注意：输入框在面板里，必须在面板**打开时**读取
+      const pathUi = await page.evaluate(() => {
+        const inp = document.querySelector('[data-testid=coverage-path-input]')
+        return {
+          hasInput: !!inp,
+          prefilled: (inp && 'value' in inp) ? String(inp.value) : '',
+          hasLoadBtn: !!document.querySelector('[data-testid=coverage-path-load]'),
+          hasFileInput: !!document.querySelector('[data-testid=coverage-file-input]'),
+        }
+      })
+      pathUi.hasInput && pathUi.hasLoadBtn && pathUi.hasFileInput
+        && pathUi.prefilled.includes('.rtlcockpit/coverage/lcov.info')
+        ? ok(`路径框已预填约定路径（${pathUi.prefilled}）并可一键「读取」；「选文件」保留为兜底`)
+        : bad(`路径输入不对：${JSON.stringify(pathUi)}`)
+      // 用"任意绝对路径"读取（模拟用户把覆盖率放在别处）：改成另一个工程的 .info 再点读取
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 })
+      await loadProject(tmpCovEmpty, 2200)
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-empty]', { timeout: 8000 })
+      const otherPath = path.join(tmpCov, '.rtlcockpit', 'coverage', 'lcov.info')
+      await page.fill('[data-testid=coverage-path-input]', otherPath)
+      await page.click('[data-testid=coverage-path-load]')
+      await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+      const byPath = await page.evaluate(() => ({
+        totals: (document.querySelector('[data-testid=coverage-totals]')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        src: (document.querySelector('[data-testid=coverage-source]')?.textContent || '').trim(),
+      }))
+      byPath.totals.includes('8/10') && byPath.src.includes('lcov.info')
+        ? ok(`按**路径**直接读取成功（不用文件对话框，也就不会被隐藏目录挡住：「${byPath.src}」）`)
+        : bad(`按路径读取失败：${JSON.stringify(byPath)}`)
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 })
+
+      // ⑦ 无数据工程：如实说"还没有"，**不显示 0%**
       await page.evaluate(() => document.querySelector('[data-testid=coverage-close]')?.dispatchEvent(
         new MouseEvent('click', { bubbles: true, cancelable: true })))
       await loadProject(tmpCovEmpty, 2200)
