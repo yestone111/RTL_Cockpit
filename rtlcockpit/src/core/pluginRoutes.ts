@@ -15,6 +15,8 @@ export type PluginRouteId =
   | 'vibe-chat-stream'
   | 'vibe-chat'
   | 'sim-run'
+  | 'sim-gen-run'
+  | 'coverage-status'
   | 'fs-browse'
   | 'fs-tree'
   | 'fs-file-read'
@@ -30,6 +32,10 @@ export const PLUGIN_API_ROUTES: readonly { id: PluginRouteId; method: string; pa
   { id: 'vibe-chat-stream', method: 'POST', path: '/api/rtlcockpit/vibe/chat/stream' },
   { id: 'vibe-chat', method: 'POST', path: '/api/rtlcockpit/vibe/chat' },
   { id: 'sim-run', method: 'POST', path: '/api/rtlcockpit/sim/run' },
+  // 自动 TB + verilator + 覆盖率（P2b，2026-10-21，R52）
+  { id: 'sim-gen-run', method: 'POST', path: '/api/rtlcockpit/sim/gen-run' },
+  // 覆盖率只读状态（2026-10-21，R51）：**200 + exists**，不存在的文件不制造 4xx
+  { id: 'coverage-status', method: 'GET', path: '/api/rtlcockpit/coverage/status' },
   { id: 'fs-browse', method: 'GET', path: '/api/rtlcockpit/fs/browse' },
   { id: 'fs-tree', method: 'GET', path: '/api/rtlcockpit/fs/tree' },
   { id: 'fs-file-read', method: 'GET', path: '/api/rtlcockpit/fs/file' },

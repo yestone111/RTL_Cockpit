@@ -34,6 +34,16 @@ interface Props {
   /** 工程与文件内容（链接线索枚举用；两者都可能为空） */
   projectForLinks: unknown
   filesForLinks: Record<string, string>
+  /**
+   * 当前文件里**被条件编译禁用**的行区间（1 基闭区间；2026-10-16 define 筛选）。
+   * 编辑器把这些行画灰 —— 与宏求值同源（core/preprocess.ts），不另算一套。
+   */
+  disabledRanges: readonly [number, number][]
+  /**
+   * 覆盖率行标记（P1 只读，2026-10-21）：命中=绿、未命中=红。
+   * 只画"工程内文件能对上"的那些行（App 侧已按文件过滤），对不上就不画，避免错行。
+   */
+  coverageMarks: readonly { line: number; hits: number }[]
   /** 跳到某个文件的某一行（与框图跳转共用通路） */
   onReveal: (file: string, line: number) => void
   /** 最近打开的文件（按打开时间倒序） */
@@ -84,6 +94,10 @@ export default function EditorPanel(p: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
   const modelsRef = useRef(new Map<string, monaco.editor.ITextModel>())
+  /** 条件编译禁用行的 decoration 集合（灰色） */
+  const decoRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null)
+  /** 覆盖率热图的 decoration 集合 */
+  const covDecoRef = useRef<monaco.editor.IEditorDecorationsCollection | null>(null)
   // 链接线索的数据源（模块级 ref 让全局注册的 provider 能拿到最新工程数据）
   linkLister = (file: string) => listDefinitionLinksRef.current(file)
   /** 每个文件上次的视图状态（滚动 + 光标）：切回来还停在原来看的那一行（R28） */
@@ -134,6 +148,9 @@ export default function EditorPanel(p: Props) {
       links: true,
     })
     editorRef.current = ed
+    // 条件编译禁用行的灰色标记（整行底色 + 文本变灰）
+    decoRef.current = ed.createDecorationsCollection([])
+    covDecoRef.current = ed.createDecorationsCollection([])
     ensureLinkProvider()
 
     // Ctrl/Cmd+S → 保存当前文件（浏览器默认的"保存网页"由 App 里的全局监听拦掉）
@@ -229,6 +246,36 @@ export default function EditorPanel(p: Props) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [p.activeFile])
+
+  // 条件编译禁用行 → 灰色（2026-10-16 define 筛选）
+  useEffect(() => {
+    const coll = decoRef.current
+    if (!coll) return
+    const decos = p.disabledRanges.map(([a, b]) => ({
+      range: new monaco.Range(a, 1, b, 1),
+      options: {
+        isWholeLine: true,
+        className: 'rtl-def-disabled-line',
+        inlineClassName: 'rtl-def-disabled-text',
+        hoverMessage: { value: '这段代码在当前 define 设置下**不会编译**（被 `` `ifdef ``/`` `else `` 排除）' },
+      },
+    }))
+    coll.set(decos)
+  }, [p.activeFile, p.disabledRanges])
+
+  // 覆盖率热图（命中绿 / 未命中红）
+  useEffect(() => {
+    const coll = covDecoRef.current
+    if (!coll) return
+    coll.set(p.coverageMarks.map(m => ({
+      range: new monaco.Range(m.line, 1, m.line, 1),
+      options: {
+        isWholeLine: true,
+        className: m.hits > 0 ? 'rtl-cov-hit' : 'rtl-cov-miss',
+        hoverMessage: { value: m.hits > 0 ? `覆盖率：命中 ${m.hits} 次` : '覆盖率：这一行从未执行（未被仿真覆盖）' },
+      },
+    })))
+  }, [p.activeFile, p.coverageMarks])
 
   // 外部内容同步（编辑自己触发的除外：Monaco 已是源头）
   useEffect(() => {

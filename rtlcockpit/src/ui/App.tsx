@@ -1,6 +1,6 @@
 // RTLCockpit 主组件（v1.4 布局六区 + 全部状态编排）
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { loadIncludeClosure } from '../core/includeResolver'
 import { resolveDefinitionAt, type DefinitionTarget } from '../core/definition'
 import { evaluateGate, type GateReport } from '../core/gate'
@@ -15,6 +15,11 @@ import {
 import { selectChatProvider } from './chatProvider'
 import { createWorkspace, readFilesTolerant } from '../core/workspace'
 import { buildProject, expandPathTo } from '../core/project'
+import { API_BASE } from '../core/apiBase'
+import { preprocessProject, type DefineSet } from '../core/preprocess'
+import { DefineFilter } from './components/DefineFilter'
+import { CoveragePanel } from './components/CoveragePanel'
+import { parseLcov, aggregateByModule, resolveCoveragePath, type CoverageReport } from '../core/coverage'
 import { computeDomains } from '../core/clock'
 import { moduleForFile } from '../core/cursorMap'
 import { computeMetrics } from '../core/metrics'
@@ -214,7 +219,103 @@ export default function App() {
   }, [])
 
   // ---- 派生：解析 → 索引 → 树 → 域 → 度量 ----
-  const project = useMemo(() => Object.keys(files).length > 0 ? buildProject(files) : null, [files])
+  /**
+   * 条件编译宏集合（2026-10-16，R50）：按**工程根**持久化 —— 不同工程的宏设置不能互相串。
+   * 用户切一个宏 → 下面 project 用新集合重算 → 框图/信号流自动跟着变。
+   */
+  const [defines, setDefines] = useState<DefineSet>(() => {
+    try { return JSON.parse(localStorage.getItem(`rtlcockpit.defines::${localStorage.getItem('rtlcockpit.projectRoot') ?? ''}`) ?? '{}') } catch { return {} }
+  })
+  useEffect(() => {
+    try { setDefines(JSON.parse(localStorage.getItem(`rtlcockpit.defines::${projectRoot}`) ?? '{}')) } catch { setDefines({}) }
+  }, [projectRoot])
+  useEffect(() => {
+    try { localStorage.setItem(`rtlcockpit.defines::${projectRoot}`, JSON.stringify(defines)) } catch { /* 存不下就算了 */ }
+  }, [defines, projectRoot])
+  /** buildProject 在真机 70 文件上约 250-300ms：用 deferred 值让界面不被这次重算卡住 */
+  const deferredDefines = useDeferredValue(defines)
+  const recomputingDefines = deferredDefines !== defines
+  /** 宏/条件的清单与禁用区间（纯预处理，真机 9-24ms，可随输入实时重算） */
+  const pre = useMemo(() => preprocessProject(files, deferredDefines), [files, deferredDefines])
+  const project = useMemo(
+    () => Object.keys(files).length > 0 ? buildProject(files, { defines: deferredDefines }) : null,
+    [files, deferredDefines],
+  )
+  /**
+   * 覆盖率（P1 只读，2026-10-21）：优先自动读 `<工程根>/.rtlcockpit/coverage/lcov.info`，
+   * 也可以由用户在面板里手动载入。**没有数据就是没有**（不显示 0%）。
+   */
+  const [cov, setCov] = useState<{ report: CoverageReport | null; source: string; error: string; loading: boolean }>(
+    { report: null, source: '', error: '', loading: false },
+  )
+  const loadCoverageFrom = useCallback((path: string) => {
+    setCov(prev => ({ ...prev, loading: true, error: '' }))
+    // 只有"约定路径"（<root>/.rtlcockpit/coverage/lcov.info）才先问状态端点；
+    // 用户填的任意绝对路径直接读（状态端点只服务约定位置）。
+    const isCanonical = /\/\.rtlcockpit\/coverage\/lcov\.info$/.test(path)
+    if (!isCanonical) {
+      void fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(path)}`)
+        .then(async (r) => {
+          const j = await r.json() as { ok?: boolean; content?: string; error?: string }
+          if (!r.ok || j.ok !== true || typeof j.content !== 'string') {
+            setCov({ report: null, source: path, error: j.error ?? `HTTP ${r.status}`, loading: false })
+            return
+          }
+          setCov({ report: parseLcov(j.content), source: path, error: '', loading: false })
+        })
+        .catch((e: unknown) => setCov({ report: null, source: path, error: String(e), loading: false }))
+      return
+    }
+    // 先问只读状态端点（**文件不存在也是 200**）：避免直接读不存在的文件让控制台刷 4xx
+    const apiRoot = path.replace(/\/\.rtlcockpit\/coverage\/lcov\.info$/, '')
+    void fetch(`${API_BASE}/coverage/status?root=${encodeURIComponent(apiRoot)}`)
+      .then(async (sr) => {
+        const sj = await sr.json() as { ok?: boolean; exists?: boolean; path?: string; error?: string }
+        if (sr.status === 404) {
+          // 旧宿主还没有 coverage/status（plugin-host 改动需重启 dsh web）→ 兜底直接读文件
+          return fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(path)}`)
+        }
+        if (sj.ok !== true || sj.exists !== true) {
+          setCov({ report: null, source: sj.path ?? path, error: sj.error ?? '', loading: false })
+          return null
+        }
+        return fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(path)}`)
+      })
+      .then(async (r) => {
+        if (r === null) return
+        return r.json().then((j: { ok?: boolean; content?: string; error?: string }) => {
+          if (j.ok !== true || typeof j.content !== 'string') {
+            setCov({ report: null, source: path, error: j.error ?? '读取失败', loading: false })
+            return
+          }
+          setCov({ report: parseLcov(j.content), source: path, error: '', loading: false })
+        })
+      })
+      .catch((e: unknown) => setCov({ report: null, source: path, error: String(e), loading: false }))
+  }, [])
+  /** 覆盖率数据路径（面板打开时才去查 —— 不再随工程加载无条件请求） */
+  const coveragePath = useMemo(
+    () => (projectRoot ? `${projectRoot.replace(/\/$/, '')}/.rtlcockpit/coverage/lcov.info` : ''),
+    [projectRoot],
+  )
+  /** 覆盖率行标记：只在"工程内文件"能对上时给（对不上就不画，避免错行） */
+  const coverageMarks = useMemo(() => {
+    const rep = cov.report
+    if (!rep || !activeFile) return []
+    const keys = Object.keys(files)
+    const out: { line: number; hits: number }[] = []
+    for (const f of rep.files) {
+      if (resolveCoveragePath(f.sf, keys).key !== activeFile) continue
+      for (const l of f.lines) out.push({ line: l.line, hits: l.hits })
+    }
+    return out
+  }, [cov.report, activeFile, files])
+  /** 按模块汇总（用工程里已解析的模块行范围） */
+  const coverageModules = useMemo(() => {
+    if (!cov.report || !project) return []
+    return aggregateByModule(cov.report, project.allModules, Object.keys(files))
+  }, [cov.report, project, files])
+
   const domains = useMemo(() => project ? computeDomains(project) : new Map(), [project])
   const metrics = useMemo(() => project ? computeMetrics(project, files) : null, [project, files])
   // 模块内部分析 / 复杂度 / 描述（模块定义级，key = file::moduleName）
@@ -535,6 +636,39 @@ export default function App() {
    * SDC 目前不进工程模型（只加载 .v/.sv/.svh/.vh）→ 不传，规则 R5 会如实标"跳过"。
    */
   /** 工程里可用的 SDC 文件（`.sdc` 本来就在 files 里 —— /fs/tree 返回全部文件） */
+  /** 自动仿真（P2b）：宿主端生成 TB → verilator → 回写 lcov，然后重载覆盖率 */
+  const [simGen, setSimGen] = useState<{ running: boolean; message: string }>({ running: false, message: '' })
+  const runAutoSim = useCallback(() => {
+    const moduleName = current?.moduleName ?? ''
+    if (!moduleName) { setSimGen({ running: false, message: '没有选中模块：请把光标放到某个模块里，或先打开模块详情' }); return }
+    setSimGen({ running: true, message: `正在为 ${moduleName} 生成 TB 并编译运行（verilator，通常 5～20 秒）…` })
+    void fetch(`${API_BASE}/sim/gen-run`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ projectRoot, module: moduleName, defines, cycles: 32 }),
+    })
+      .then(async (r) => ({ status: r.status, body: await r.json() as Record<string, unknown> }))
+      .then(({ status, body }) => {
+        if (status === 404) {
+          setSimGen({ running: false, message: '宿主还没重启：/sim/gen-run 端点不存在（plugin-host 改动需重启 dsh web）' })
+          return
+        }
+        const ok = body.ok === true
+        const warn = Array.isArray(body.tbWarnings) && (body.tbWarnings as string[]).length > 0
+          ? `｜警告：${(body.tbWarnings as string[]).slice(0, 2).join('；')}` : ''
+        if (ok) {
+          setSimGen({
+            running: false,
+            message: `✅ 仿真完成（${body.durationMs} ms）｜TB: ${String(body.tbPath)}｜覆盖率: ${String(body.lcovPath)}`
+              + `｜时钟 ${(body.clocks as string[])?.join(',') || '无'}｜复位 ${(body.resets as { name: string }[])?.map(x => x.name).join(',') || '无'}${warn}`,
+          })
+          loadCoverageFrom(String(body.lcovPath ? `${projectRoot.replace(/\/$/, '')}/${String(body.lcovPath)}` : coveragePath))
+        } else {
+          const tail = String(body.compileTail ?? body.runTail ?? body.hint ?? '').slice(-600)
+          setSimGen({ running: false, message: `❌ ${String(body.error ?? '仿真失败')}${warn}\n${tail}` })
+        }
+      })
+      .catch((e: unknown) => setSimGen({ running: false, message: `❌ 请求失败：${String(e)}` }))
+  }, [current, projectRoot, defines, coveragePath, loadCoverageFrom])
   const sdcFiles = useMemo(
     () => Object.keys(files).filter(f => /\.sdc$/i.test(f)).sort(),
     [files],
@@ -886,6 +1020,8 @@ export default function App() {
                   onReveal={onReveal}
                   projectForLinks={project}
                   filesForLinks={files}
+              disabledRanges={pre.disabled[activeFile] ?? []}
+              coverageMarks={coverageMarks}
                 />
               )}
           </div>
@@ -946,49 +1082,68 @@ export default function App() {
             onToggleCollapsed={() => setUi(prev => ({ ...prev, tickerCollapsed: !prev.tickerCollapsed}))}
             onManual={() => { clockRef.current.activity(); pushCommentary('manual') }}
           />
-          {speclensOn && (
-            <div className="right-tabs">
-              <button className={rightTab === 'diagram' ? 'tab active' : 'tab'}
-                      onClick={() => setUi(prev => ({ ...prev, rightTab: 'diagram' }))}>框图</button>
-              <button className={rightTab === 'speclens' ? 'tab active' : 'tab'}
-                      onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
-              <span className="spacer" />
-              <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
-              <button className="mini-btn" data-testid="analyze-all"
-                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
-                      disabled={!project || funcProgress?.running}
-                      title={funcProgress?.error
-                        ? `上次分析失败：${funcProgress.error}`
-                        : '用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」'}>
-                {funcProgress?.running
-                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
-                  : '🧠 全局功能分析'}
-              </button>
-              {funcProgress?.running && (
-                <button className="mini-btn" data-testid="analyze-stop"
-                        onClick={() => { funcCancelRef.current = true }}>停止</button>
-              )}
-            </div>
-          )}
-          {!speclensOn && (
-            <div className="right-tabs">
-              {/* 闸门是**独立**增强模块：SpecLens 关闭时也要能看到它的页签（R36） */}
-              <span className="spacer" />
-              <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
-              <button className="mini-btn" data-testid="analyze-all"
-                      onClick={() => { if (project) void analyzeModules(project.allModules) }}
-                      disabled={!project || funcProgress?.running}
-                      title="用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」">
-                {funcProgress?.running
-                  ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
-                  : '🧠 全局功能分析'}
-              </button>
-              {funcProgress?.running && (
-                <button className="mini-btn" data-testid="analyze-stop"
-                        onClick={() => { funcCancelRef.current = true }}>停止</button>
-              )}
-            </div>
-          )}
+          <div className="right-tabs">
+            {speclensOn && (
+              <>
+                <button className={rightTab === 'diagram' ? 'tab active' : 'tab'}
+                        onClick={() => setUi(prev => ({ ...prev, rightTab: 'diagram' }))}>框图</button>
+                <button className={rightTab === 'speclens' ? 'tab active' : 'tab'}
+                        onClick={() => setUi(prev => ({ ...prev, rightTab: 'speclens' }))}>SpecLens</button>
+              </>
+            )}
+            <span className="spacer" />
+            {/* 条件编译宏设置（2026-10-16，R50）：与「找到我」同一行 —— 都是"这个面板显示什么"的工具。
+                合并前这一行在两个分支里各写了一遍（speclensOn 开/关），这里统一成一处。 */}
+            <DefineFilter
+              macros={pre.macros}
+              conditions={pre.conditions}
+              totals={pre.totals}
+              errors={pre.errors}
+              defines={defines}
+              onChange={setDefines}
+              counts={{
+                modules: project?.allModules.length ?? 0,
+                // 实例**出现次数**（与核心回归基线同一口径）；树节点数另列，两者含义不同
+                instances: project ? project.allModules.reduce((n, m) => n + m.instances.length, 0) : 0,
+                nodes: project?.nodeByPath.size ?? 0,
+              }}
+              recomputing={recomputingDefines}
+            />
+            <CoveragePanel
+              report={cov.report}
+              source={cov.source}
+              error={cov.error}
+              loading={cov.loading}
+              currentDefines={defines}
+              modules={coverageModules}
+              onReveal={(file, line) => {
+                const key = resolveCoveragePath(file, Object.keys(files)).key
+                if (key) setReveal({ file: key, line, nonce: Date.now() })
+              }}
+              onLoadText={(text, name) => setCov({ report: parseLcov(text), source: name, error: '', loading: false })}
+              onLoadPath={(p) => loadCoverageFrom(p)}
+              currentModule={current?.moduleName ?? ''}
+              onSimulate={runAutoSim}
+              simState={simGen}
+              defaultPath={coveragePath}
+              onReload={() => { if (coveragePath) loadCoverageFrom(coveragePath) }}
+            />
+            <button className="mini-btn" onClick={onFindMe} disabled={!current}>找到我</button>
+            <button className="mini-btn" data-testid="analyze-all"
+                    onClick={() => { if (project) void analyzeModules(project.allModules) }}
+                    disabled={!project || funcProgress?.running}
+                    title={funcProgress?.error
+                      ? `上次分析失败：${funcProgress.error}`
+                      : '用当前模型逐个分析工程内所有模块的功能，结果写进「模块详情 → 功能描述」'}>
+              {funcProgress?.running
+                ? `🧠 分析中 ${funcProgress.done}/${funcProgress.total}`
+                : '🧠 全局功能分析'}
+            </button>
+            {funcProgress?.running && (
+              <button className="mini-btn" data-testid="analyze-stop"
+                      onClick={() => { funcCancelRef.current = true }}>停止</button>
+            )}
+          </div>
           {rightTab === 'diagram' && project && (
             <DiagramPanel
               project={project}

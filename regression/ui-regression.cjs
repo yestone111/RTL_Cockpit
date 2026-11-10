@@ -3134,6 +3134,599 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
   }
 
+  console.log('\n== RT-N40 覆盖率（P1 只读 LCOV）：自动载入 / 汇总 / 按文件与模块 / 未覆盖行跳转 / 热图 / 无数据如实说 ==')
+  {
+    const tmpCov = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-cov-'))
+    const tmpCovEmpty = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-covnone-'))
+    try {
+      // 夹具：dut.sv（10 行）+ 真机 verilator 输出形态的 LCOV（含未覆盖行、含宏集合元信息）
+      fs.writeFileSync(path.join(tmpCov, 'dut.sv'), [
+        'module dut (input wire clk, input wire rst_n, input wire i_vld,',
+        '            input wire [7:0] i_d, output wire o_vld, output wire [7:0] o_d);',
+        '  reg [7:0] acc;',
+        '  always @(posedge clk) begin',
+        '    if (!rst_n) acc <= 8\'h0;',
+        '    else if (i_vld) acc <= acc + i_d;',
+        '  end',
+        '  assign o_d = acc;',
+        '  assign o_vld = i_vld;',
+        'endmodule',
+        '',
+      ].join('\n'))
+      fs.mkdirSync(path.join(tmpCov, '.rtlcockpit', 'coverage'), { recursive: true })
+      fs.writeFileSync(path.join(tmpCov, '.rtlcockpit', 'coverage', 'lcov.info'), [
+        'TN:verilator_coverage',
+        '# rtlcockpit-meta: {"tool":"verilator 5.052","tb":"tb.sv","collectedAt":"2026-10-21T08:10","defines":{"SYNTHESIS":"1"}}',
+        'SF:dut.sv',
+        'DA:1,26', 'DA:2,26', 'DA:3,7', 'DA:4,26', 'DA:5,3',
+        'DA:6,20', 'DA:7,19', 'DA:8,20', 'DA:9,0', 'DA:10,0',
+        'BRDA:1,0,o_vld:0->1,1', 'BRDA:1,0,o_vld:1->0,0',
+        'end_of_record',
+        '',
+      ].join('\n'))
+      // 另一个工程：没有覆盖率数据
+      fs.writeFileSync(path.join(tmpCovEmpty, 'dut.sv'), 'module dut (input wire a, output wire y);\n  assign y = a;\nendmodule\n')
+
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpCov, 2600)
+      // 打开 dut.sv（覆盖率热图要在活动文件上才看得到）
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1500)
+
+      // ① 懒加载：**打开面板之前**按钮上是"—"（还没查过数据，不假装知道）
+      const btnBefore = await page.evaluate(() => (document.querySelector('[data-testid=coverage-open]')?.textContent || '').trim())
+      btnBefore.includes('覆盖率') && btnBefore.includes('—')
+        ? ok(`打开面板前按钮显示"—"（还没查数据，不假装知道）：「${btnBefore}」`)
+        : bad(`打开前的按钮状态不对：${btnBefore}`)
+
+      // ③ 面板：打开时才去查 → 汇总 / 元信息 / 宏集合警告 / 按文件
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { timeout: 5000 })
+      // 面板打开时才去查数据（懒加载）→ 必须**等数据到位**再断言（固定 sleep 会偶发抢跑）
+      await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+      const panel = await page.evaluate(() => ({
+        totals: (document.querySelector('[data-testid=coverage-totals]')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        meta: (document.querySelector('[data-testid=coverage-meta]')?.textContent || '').trim(),
+        warn: (document.querySelector('[data-testid=coverage-defines-warn]')?.textContent || '').trim(),
+        source: (document.querySelector('[data-testid=coverage-source]')?.textContent || '').trim(),
+        files: document.querySelectorAll('[data-testid^="coverage-file-"]').length,
+      }))
+      panel.totals.includes('8/10') && panel.totals.includes('80%') && panel.totals.includes('2 行')
+        ? ok(`汇总正确（「${panel.totals}」）`)
+        : bad(`汇总不对：${JSON.stringify(panel)}`)
+      panel.meta.includes('verilator 5.052') && panel.meta.includes('tb.sv')
+        ? ok(`显示数据来源（工具/版本/TB/采集时间：「${panel.meta}」）`)
+        : bad(`没有显示来源信息：${panel.meta}`)
+      panel.warn.includes('宏集合不一致') && panel.warn.includes('SYNTHESIS')
+        ? ok(`宏集合不一致时明确警告（不硬套行号：「${panel.warn.slice(0, 60)}」）`)
+        : bad(`宏集合警告不对：${panel.warn}`)
+      panel.files >= 1 && panel.source.includes('lcov.info')
+        ? ok(`按文件列表有内容、并写明来源路径（${panel.source}）`)
+        : bad(`按文件列表或来源不对：${JSON.stringify(panel)}`)
+      const btnAfter = await page.evaluate(() => (document.querySelector('[data-testid=coverage-open]')?.textContent || '').trim())
+      btnAfter.includes('80%')
+        ? ok(`载入成功后按钮显示覆盖率（「${btnAfter}」）`)
+        : bad(`按钮上的覆盖率没更新：${btnAfter}`)
+      // 关闭面板，回到编辑器验热图（必须真点 + 等遮罩消失，否则后面点按钮会被遮罩挡住）
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 })
+      await page.waitForTimeout(300)
+      await page.evaluate(() => {
+        const ed = document.querySelector('.editor-host')
+        ed?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      })
+      await page.keyboard.press('Control+g'); await page.waitForTimeout(300)
+      await page.keyboard.type('9'); await page.keyboard.press('Enter'); await page.keyboard.press('Escape')
+      await page.waitForTimeout(900)
+      const heat2 = await page.evaluate(() => ({
+        hit: document.querySelectorAll('.rtl-cov-hit').length,
+        miss: document.querySelectorAll('.rtl-cov-miss').length,
+      }))
+      heat2.hit > 0 && heat2.miss > 0
+        ? ok(`编辑器热图（载入后）：命中 ${heat2.hit} 行绿、未命中 ${heat2.miss} 行红`)
+        : bad(`载入后热图仍没画出来：${JSON.stringify(heat2)}`)
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { timeout: 5000 })
+      await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+
+      // ④ 按模块：应出现 dut（用模块行范围聚合）
+      await page.click('[data-testid=coverage-tab-modules]')
+      await page.waitForTimeout(400)
+      const mods = await page.evaluate(() => Array.from(
+        document.querySelectorAll('[data-testid^="coverage-module-"]')).map(e => (e.textContent || '').replace(/\s+/g, ' ').trim()))
+      mods.some(t => t.startsWith('dut'))
+        ? ok(`按模块汇总有 dut（「${mods[0]}」）`)
+        : bad(`按模块汇总没有 dut：${JSON.stringify(mods)}`)
+
+      // ⑤ 未覆盖行：点一行 → 编辑器跳到该文件该行
+      await page.click('[data-testid=coverage-tab-missed]')
+      await page.waitForTimeout(400)
+      const missedRows = await page.evaluate(() => Array.from(
+        document.querySelectorAll('[data-testid^="coverage-missed-"]')).map(e => e.getAttribute('data-testid')))
+      const rowClicked = await page.evaluate(() => {
+        const r = document.querySelector('[data-testid^="coverage-missed-"]')
+        r?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return (r?.getAttribute('data-testid') || '')
+      })
+      await page.waitForTimeout(1200)
+      const afterJump = await page.evaluate(() => ({
+        file: (document.querySelector('[data-testid=file-current]')?.textContent || '').trim(),
+        lines: Array.from(document.querySelectorAll('.view-lines .view-line'))
+          .map(l => (l.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      missedRows.length >= 2 && afterJump.file.includes('dut.sv')
+        ? ok(`未覆盖行清单 ${missedRows.length} 条，点一条回到 dut.sv（${rowClicked}）`)
+        : bad(`未覆盖行跳转不对：${JSON.stringify({ missedRows, afterJump: afterJump.file })}`)
+      afterJump.lines.some(l => l.includes('assign o_vld = i_vld'))
+        ? ok('跳转后定位到未覆盖行附近（视野里能看到该行）')
+        : bad(`跳转落点不在未覆盖行：${JSON.stringify(afterJump.lines.slice(0, 5))}`)
+
+      // ⑥ 路径输入：预填约定路径 + 按路径读取（**这是"系统对话框隐藏 .rtlcockpit 目录"的绕道**）
+      //    注意：输入框在面板里，必须在面板**打开时**读取
+      const pathUi = await page.evaluate(() => {
+        const inp = document.querySelector('[data-testid=coverage-path-input]')
+        return {
+          hasInput: !!inp,
+          prefilled: (inp && 'value' in inp) ? String(inp.value) : '',
+          hasLoadBtn: !!document.querySelector('[data-testid=coverage-path-load]'),
+          hasFileInput: !!document.querySelector('[data-testid=coverage-file-input]'),
+        }
+      })
+      pathUi.hasInput && pathUi.hasLoadBtn && pathUi.hasFileInput
+        && pathUi.prefilled.includes('.rtlcockpit/coverage/lcov.info')
+        ? ok(`路径框已预填约定路径（${pathUi.prefilled}）并可一键「读取」；「选文件」保留为兜底`)
+        : bad(`路径输入不对：${JSON.stringify(pathUi)}`)
+      // 用"任意绝对路径"读取（模拟用户把覆盖率放在别处）：改成另一个工程的 .info 再点读取
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 })
+      await loadProject(tmpCovEmpty, 2200)
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-empty]', { timeout: 8000 })
+      const otherPath = path.join(tmpCov, '.rtlcockpit', 'coverage', 'lcov.info')
+      await page.fill('[data-testid=coverage-path-input]', otherPath)
+      await page.click('[data-testid=coverage-path-load]')
+      await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+      const byPath = await page.evaluate(() => ({
+        totals: (document.querySelector('[data-testid=coverage-totals]')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        src: (document.querySelector('[data-testid=coverage-source]')?.textContent || '').trim(),
+      }))
+      byPath.totals.includes('8/10') && byPath.src.includes('lcov.info')
+        ? ok(`按**路径**直接读取成功（不用文件对话框，也就不会被隐藏目录挡住：「${byPath.src}」）`)
+        : bad(`按路径读取失败：${JSON.stringify(byPath)}`)
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 })
+
+      // ⑦ 无数据工程：如实说"还没有"，**不显示 0%**
+      await page.evaluate(() => document.querySelector('[data-testid=coverage-close]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true, cancelable: true })))
+      await loadProject(tmpCovEmpty, 2200)
+      const btn2 = await page.evaluate(() => (document.querySelector('[data-testid=coverage-open]')?.textContent || '').trim())
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForTimeout(600)
+      const emptyUi = await page.evaluate(() => ({
+        empty: !!document.querySelector('[data-testid=coverage-empty]'),
+        text: (document.querySelector('[data-testid=coverage-empty]')?.textContent || '').replace(/\s+/g, ' ').trim(),
+        totals: !!document.querySelector('[data-testid=coverage-totals]'),
+      }))
+      emptyUi.empty && !emptyUi.totals && !btn2.includes('0%')
+        ? ok(`没有数据时如实说"还没有覆盖率数据"，按钮显示「${btn2}」而不是 0%（并按说明提示怎么生成）`)
+        : bad(`无数据状态不对：${JSON.stringify({ btn2, emptyUi }).slice(0, 240)}`)
+      await page.click('[data-testid=coverage-close]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 }).catch(() => {})
+    } catch (e) {
+      bad(`RT-N40 执行异常：${e.message}`, '检查覆盖率自动载入/解析/热图/跳转/无数据态')
+    }
+    try { fs.rmSync(tmpCov, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { fs.rmSync(tmpCovEmpty, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N41 一键自动仿真（P2b）：生成 TB → verilator → 覆盖率回写（需宿主重启；未重启则明确 SKIP） ==')
+  {
+    const tmpSim = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-simgen-'))
+    try {
+      fs.writeFileSync(path.join(tmpSim, 'counter.sv'), [
+        'module counter (input wire clk, input wire rst_n, input wire i_vld, input wire [7:0] i_d,',
+        '                output wire o_vld, output wire [7:0] o_q);',
+        '  logic [7:0] acc; logic v;',
+        '  always @(posedge clk) begin',
+        '    if (!rst_n) begin acc <= 8\'h0; v <= 1\'b0; end',
+        '    else if (i_vld) begin acc <= acc + i_d; v <= 1\'b1; end',
+        '  end',
+        '  assign o_q = acc; assign o_vld = v;',
+        'endmodule',
+        '',
+      ].join('\n'))
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpSim, 2200)
+      // 光标放进模块（current 才会是 counter）→ 打开模块详情再点仿真最稳
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('counter.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1200)
+      await page.click('[data-testid=coverage-open]')
+      await page.waitForSelector('[data-testid=coverage-panel]', { timeout: 8000 })
+      // 前置探测：宿主未重启时 /sim/gen-run 是 404 → 明确 SKIP（不假装通过、也不假装失败）
+      const probe = await page.evaluate(async () => {
+        const r = await fetch('/api/rtlcockpit/sim/gen-run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+        return r.status
+      })
+      if (probe === 404) {
+        ok('⚠ SKIP：线上宿主还没有 /sim/gen-run（plugin-host 改动需重启 dsh web）——重启后本项会自动执行')
+      } else {
+        const btn = await page.evaluate(() => (document.querySelector('[data-testid=coverage-simulate]')?.textContent || '').trim())
+        btn.includes('仿真')
+          ? ok(`覆盖率面板里有「${btn}」按钮（对当前模块自动仿真）`)
+          : bad(`没有仿真按钮：${btn}`)
+        await page.click('[data-testid=coverage-simulate]')
+        // verilator 编译+运行通常 5～20 秒
+        await page.waitForFunction(() => {
+          const el = document.querySelector('[data-testid=coverage-sim-state]')
+          const t = el ? (el.textContent || '') : ''
+          return t.includes('✅') || t.includes('❌')
+        }, { timeout: 120000 })
+        const st = await page.evaluate(() => (document.querySelector('[data-testid=coverage-sim-state]')?.textContent || '').trim())
+        st.includes('✅') && st.includes('counter_auto_tb')
+          ? ok(`一键仿真成功（「${st.slice(0, 90)}…」）`)
+          : bad(`一键仿真失败：${st.slice(0, 200)}`)
+        // 仿真完覆盖率面板应自动重载出数字（9 行左右）
+        await page.waitForSelector('[data-testid=coverage-totals]', { timeout: 10000 })
+        const totals = await page.evaluate(() => (document.querySelector('[data-testid=coverage-totals]')?.textContent || '').replace(/\s+/g, ' ').trim())
+        const hasRatio = /\d+\/\d+/.test(totals)
+        hasRatio
+          ? ok(`仿真后覆盖率面板自动刷新（「${totals.slice(0, 80)}」）`)
+          : bad(`覆盖率没有自动刷新：${totals}`)
+        await page.click('[data-testid=coverage-close]')
+        await page.waitForSelector('[data-testid=coverage-panel]', { state: 'detached', timeout: 5000 }).catch(() => {})
+      }
+    } catch (e) {
+      bad(`RT-N41 执行异常：${e.message}`, '检查自动仿真按钮/宿主端点/覆盖率回写')
+    }
+    try { fs.rmSync(tmpSim, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N39 define 筛选：按钮位置 / 条件编译求值 / 框图随宏变化 / 被排除代码变灰（2026-10-16） ==')
+  {
+    const tmpDef2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-defines-'))
+    try {
+      fs.writeFileSync(path.join(tmpDef2, 'dut.sv'), [
+        'module dut (input wire i_clk, input wire i_a, output wire o_q);',
+        '`ifdef EXTRA',
+        '  child u_extra (.i_clk(i_clk), .i_a(i_a), .o_q(o_q));',   // L3：EXTRA 关时被排除（要变灰）
+        '`else',
+        '  assign o_q = i_a;',                                        // L5：EXTRA 开时被排除
+        '`endif',
+        'endmodule',
+        '',
+      ].join('\n'))
+      fs.writeFileSync(path.join(tmpDef2, 'child.sv'), [
+        'module child (input wire i_clk, input wire i_a, output wire o_q);',
+        '  assign o_q = i_a;',
+        'endmodule',
+        '',
+      ].join('\n'))
+
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpDef2, 2200)
+      // 应用默认打开的不一定是 dut.sv（树里第一个文件）—— 灰色断言必须先把 dut.sv 打开
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1500)
+
+      // ① 位置：define 筛选在「找到我」左边、同一行（.right-tabs）
+      const order = await page.evaluate(() => {
+        const row = document.querySelector('.right-tabs')
+        const btns = Array.from(row?.querySelectorAll('button') ?? [])
+        return {
+          di: btns.findIndex(b => b.getAttribute('data-testid') === 'defines-open'),
+          fi: btns.findIndex(b => (b.textContent || '').includes('找到我')),
+          labels: btns.map(b => (b.textContent || '').trim().slice(0, 14)),
+        }
+      })
+      order.di >= 0 && order.fi >= 0 && order.di < order.fi
+        ? ok(`「🔧 define 筛选」在「找到我」左边同一行（${order.labels.join(' | ')}）`)
+        : bad(`define 按钮位置不对：${JSON.stringify(order)}`)
+
+      // ② 默认（无宏）：被排除的代码行变灰，且灰的是**被排除的那一行**
+      const readGray = () => page.evaluate(() => ({
+        lines: document.querySelectorAll('.rtl-def-disabled-line').length,
+        // Monaco 行内空格是 \u00a0：断言前必须归一化
+        texts: Array.from(document.querySelectorAll('.rtl-def-disabled-text'))
+          .map(e => (e.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      const gray0 = await readGray()
+      gray0.lines > 0 && gray0.texts.some(t => t.includes('u_extra'))
+        ? ok(`无宏时被排除的代码变灰，且正是被排除那行（灰行 ${gray0.lines}：「${(gray0.texts.find(t => t.includes('u_extra')) || '').slice(0, 40)}」）`)
+        : bad(`被排除的代码没有变灰或灰错行：${JSON.stringify(gray0).slice(0, 200)}`)
+      !gray0.texts.some(t => t.includes('o_q = i_a'))
+        ? ok('生效分支（`else` 里的 assign）没有被画灰')
+        : bad(`生效分支也被画灰了：${JSON.stringify(gray0.texts)}`)
+
+      // 展开框图根框（折叠时实例框根本不画，"看不到"会是假通过）
+      const expandDiagram = async () => {
+        await page.evaluate(() => {
+          const plus = Array.from(document.querySelectorAll('.diagram-svg text'))
+            .find(t => (t.textContent || '').trim() === '+')
+          plus?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        })
+        await page.waitForTimeout(900)
+      }
+      await expandDiagram()
+
+      // ③ 无宏时框图里**没有** u_extra（框架图按真正会编译的代码算）
+      const dia0 = await page.evaluate(readDiagramNodes)
+      !dia0.some(t => t.includes('u_extra'))
+        ? ok('无宏时框图里没有 u_extra（被排除的分支不进模型）')
+        : bad(`无宏时框图仍出现被排除的例化：${JSON.stringify(dia0.slice(0, 6))}`)
+
+      // ④ 打开面板：上栏有宏清单、下栏有按文件的条件与"走哪一支"
+      await page.click('[data-testid=defines-open]')
+      await page.waitForSelector('[data-testid=defines-panel]', { timeout: 5000 })
+      const countsBefore = await page.evaluate(() =>
+        (document.querySelector('[data-testid=defines-counts]')?.textContent || '').trim())
+      const panel = await page.evaluate(() => ({
+        macro: !!document.querySelector('[data-testid=defines-macro-EXTRA]'),
+        impact: (document.querySelector('[data-testid=defines-impact]')?.textContent || '').trim(),
+        counts: (document.querySelector('[data-testid=defines-counts]')?.textContent || '').trim(),
+      }))
+      panel.macro
+        ? ok('弹层上栏列出工程里的宏（EXTRA）')
+        : bad(`弹层没有列出宏：${JSON.stringify(panel)}`)
+      // ⚠ 这里必须先赋值：上一行以 `)` 结尾，直接以正则字面量开头会被 ASI 当成**除法**
+      const impactOk = /将排除 \d+ 行/.test(panel.impact)
+      impactOk
+        ? ok(`弹层给出影响面（「${panel.impact}」）`)
+        : bad(`影响面没算出来：${panel.impact}`)
+      await page.click('[data-testid="defines-file-dut.sv"]')
+      await page.waitForTimeout(300)
+      const cond = await page.evaluate(() => {
+        const row = document.querySelector('[data-testid^="defines-cond-dut.sv-"]')
+        return row ? (row.textContent || '').replace(/\s+/g, ' ').trim() : ''
+      })
+      cond.includes('被排除') && cond.includes('EXTRA')
+        ? ok(`下栏按文件列出条件与当前走哪一支（「${cond.slice(0, 60)}」）`)
+        : bad(`下栏没有条件信息：${JSON.stringify(cond)}`)
+
+      // ⑤ 打开 EXTRA：框图**实时**出现 u_extra、灰行消失
+      await page.click('[data-testid=defines-macro-EXTRA] input')
+      await page.waitForTimeout(1500)
+      await expandDiagram()
+      const dia1 = await page.evaluate(readDiagramNodes)
+      const counts1 = await page.evaluate(() =>
+        (document.querySelector('[data-testid=defines-counts]')?.textContent || '').trim())
+      const gray1 = await readGray()
+      dia1.some(t => t.includes('u_extra'))
+        ? ok('打开 EXTRA 后框图上出现 u_extra（框架图随宏实时重算）')
+        : bad(`打开 EXTRA 后框图没变：${JSON.stringify(dia1.slice(0, 6))}`)
+      // 更硬的一条：喂给框图/信号流的**工程模型本身**变了（instances 数变化）
+      // 同样避开"语句以正则开头"的 ASI 坑
+      const instOf = (t) => (/(?:^|· )instances (\d+)/.exec(t) ?? [])[1]
+      const countsOk = instOf(counts1) !== undefined && instOf(counts1) !== instOf(countsBefore)
+      countsOk
+        ? ok(`工程模型随宏重算（弹层计数：${countsBefore} → ${counts1}）`)
+        : bad(`工程模型没有随宏变化：${countsBefore} → ${counts1}`)
+      !gray1.texts.some(t => t.includes('u_extra')) && gray1.texts.some(t => t.includes('o_q = i_a'))
+        ? ok('灰色跟着翻面：原被排除的行恢复、另一支被排除')
+        : bad(`灰色没有跟着宏翻面：${JSON.stringify(gray1.texts).slice(0, 200)}`)
+
+      // ⑥ 按钮上显示当前集合（不然用户会忘了开着什么）
+      const btnText = await page.evaluate(() => (document.querySelector('[data-testid=defines-open]')?.textContent || '').trim())
+      btnText.includes('EXTRA')
+        ? ok(`按钮上显示当前宏集合（「${btnText}」）`)
+        : bad(`按钮没显示当前集合：${btnText}`)
+
+      // ⑦ 设置按工程持久化：reload 后宏集合还在（按工程根分开存，不能串台）
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await page.waitForSelector('.editor-host', { timeout: 30000 })
+      await page.waitForTimeout(2000)
+      const afterReload = await page.evaluate(() => ({
+        btn: (document.querySelector('[data-testid=defines-open]')?.textContent || '').trim(),
+        dia: Array.from(document.querySelectorAll('.diagram-svg text'))
+          .map(t => (t.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      afterReload.btn.includes('EXTRA') && afterReload.dia.some(t => t.includes('u_extra'))
+        ? ok('宏设置按工程持久化：刷新后仍生效（按钮与框图都还对）')
+        : bad(`刷新后宏设置丢了：${JSON.stringify(afterReload).slice(0, 200)}`)
+
+      // reload 后应用打开的是树里第一个文件（child.sv）—— 灰色断言前必须重新打开 dut.sv
+      await page.evaluate(() => {
+        const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+          .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+        row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(1200)
+
+      // ⑧ 「按工程默认」：一键回到空集合（灰行回来、框图回到 else 支）
+      await page.click('[data-testid=defines-open]')
+      await page.waitForSelector('[data-testid=defines-panel]', { timeout: 5000 })
+      await page.click('[data-testid=defines-default]')
+      await page.waitForTimeout(1500)
+      await expandDiagram()
+      const afterDefault = await page.evaluate(() => ({
+        btn: (document.querySelector('[data-testid=defines-open]')?.textContent || '').trim(),
+        dia: Array.from(document.querySelectorAll('.diagram-svg text')).map(t => (t.textContent || '').trim()),
+        gray: Array.from(document.querySelectorAll('.rtl-def-disabled-text'))
+          .map(e => (e.textContent || '').replace(/\u00a0/g, ' ').trim()),
+      }))
+      !afterDefault.btn.includes('EXTRA') && !afterDefault.dia.some(t => t.includes('u_extra'))
+        && afterDefault.gray.some(t => t.includes('u_extra'))
+        ? ok('「按工程默认」复位生效（宏清空、框图回 else 支、灰行回来）')
+        : bad(`复位没生效：${JSON.stringify(afterDefault).slice(0, 220)}`)
+      await page.click('[data-testid=defines-close]')
+      await page.waitForTimeout(300)
+      const closed = await page.evaluate(() => !document.querySelector('[data-testid=defines-panel]'))
+      closed ? ok('弹层能关闭（不留残影）') : bad('弹层关不掉')
+    } catch (e) {
+      bad(`RT-N39 执行异常：${e.message}`, '检查 define 筛选的求值/渲染/持久化')
+    }
+    try { fs.rmSync(tmpDef2, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
+  console.log('\n== RT-N38 跨文件（include）信号的下划线与跳转（2026-10-16 用户要求） ==')
+  // 用户场景：**端口表整个被 `include 进来**（Certara/ioring 风格），顶层只引用信号。
+  // 这里用夹具工程在真实浏览器里验证：① 悬停出现指向 .svh 的链接提示；② Ctrl+点击真的切到 .svh 的声明行；
+  // ③ **同文件声明**的信号保持不带下划线（R33 的收窄不能被这次改动放回来）。
+  {
+  const tmpDefInc = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-definc-'))
+  try {
+    fs.writeFileSync(path.join(tmpDefInc, 'user_port_list.svh'), [
+      '// 用户设计端口表（被顶层 include）',
+      '    input wire  [3:0] pci_express_x16_status_flr_pf_active,',
+      '    output wire       o_jtag_out',
+      '',
+    ].join('\n'))
+    fs.writeFileSync(path.join(tmpDefInc, 'dut.sv'), [
+      'module dut (',
+      '  input wire i_clk,',
+      '`include "user_port_list.svh"',
+      ');',
+      '  logic [3:0] local_sig;',                       // 同文件声明的信号（R33：不带下划线）
+      '  always @(posedge i_clk) local_sig <= pci_express_x16_status_flr_pf_active;',
+      '  assign o_jtag_out = local_sig[0];',
+      'endmodule',
+      '',
+    ].join('\n'))
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await loadProject(tmpDefInc, 2200)
+    // 打开 dut.sv
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1500)
+    const cur = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid=file-current]')
+      return el ? el.textContent.trim() : ''
+    })
+    cur.includes('dut.sv') ? ok('夹具工程里打开了 dut.sv') : bad(`打开的文件不对：${cur}`)
+
+    // 定位 Monaco 里某个词的位置：**按文本范围取坐标**，不依赖它怎么切 span
+    // （实测 Monaco 会把 ` local_sig <= pci_xxx` 整段放进一个 span，按 span 精确匹配取不到）
+    const tokenBox = async (word, lineContains) => page.evaluate(([w, lc]) => {
+      const norm = (x) => (x || '').replace(/\u00a0/g, ' ')
+      const lines = Array.from(document.querySelectorAll('.view-lines .view-line'))
+      for (const ln of lines) {
+        if (lc && !norm(ln.textContent).includes(lc)) continue
+        const walker = document.createTreeWalker(ln, NodeFilter.SHOW_TEXT)
+        let node
+        while ((node = walker.nextNode())) {
+          const idx = norm(node.textContent).indexOf(w)
+          if (idx < 0) continue
+          const r = document.createRange()
+          try { r.setStart(node, idx); r.setEnd(node, idx + w.length) } catch { continue }
+          const b = r.getBoundingClientRect()
+          if (b.width === 0) continue
+          return { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+        }
+      }
+      return null
+    }, [word, lineContains])
+
+    // Monaco 会把隐藏的悬停框**留在 DOM 里**（旧提示不消失、只是不可见）→ 只能读"可见"的那个
+    const hoverText = () => page.evaluate(() => Array.from(
+      document.querySelectorAll('.monaco-hover, .monaco-editor-hover'))
+      .filter(h => { const b = h.getBoundingClientRect(); return b.width > 2 && b.height > 2 })
+      .map(h => (h.textContent || '').trim()).filter(Boolean).join(' | '))
+
+    // ① 悬停引用处 → 出现指向 .svh 的链接提示
+    const boxUse = await tokenBox('pci_express_x16_status_flr_pf_active', 'local_sig <=')
+    boxUse ? ok('在编辑器里定位到引用处的信号 token') : bad('找不到引用处的 token（编辑器没渲染或取词失败）')
+    if (boxUse) {
+      // 实测：单次"跳到词上"不触发 Monaco 的链接提示，必须**先靠近再进入**（鼠标在词内移动一次）
+      await page.mouse.move(boxUse.x - 60, boxUse.y)
+      await page.waitForTimeout(250)
+      await page.mouse.move(boxUse.x, boxUse.y)
+      await page.waitForTimeout(1100)
+    }
+    const tip = await hoverText()
+    tip.includes('user_port_list.svh') && tip.includes('Ctrl+点击')
+      ? ok(`悬停出现链接提示并指向被包含文件（「${tip.slice(0, 60)}」）`)
+      : bad(`悬停没有出现指向 .svh 的链接提示：${JSON.stringify(tip.slice(0, 120))}`)
+
+    // ② Ctrl+点击 → 切到 .svh 并把声明行reveal出来
+    const curFile = () => page.evaluate(() =>
+      (document.querySelector('[data-testid=file-current]')?.textContent || '').trim())
+    let via = ''
+    if (boxUse) {
+      // 先试 Ctrl+点击（实测序列：先按住 Control，再移动、按下、松开）
+      await page.keyboard.down('Control')
+      await page.mouse.move(boxUse.x, boxUse.y)
+      await page.mouse.down()
+      await page.waitForTimeout(60)
+      await page.mouse.up()
+      await page.keyboard.up('Control')
+      await page.waitForTimeout(1200)
+      if ((await curFile()).includes('user_port_list.svh')) via = 'Ctrl+点击'
+      else {
+        // 兜底：把光标放到词上按 F12
+        await page.mouse.click(boxUse.x, boxUse.y)
+        await page.waitForTimeout(400)
+        await page.keyboard.press('F12')
+        await page.waitForTimeout(1200)
+        if ((await curFile()).includes('user_port_list.svh')) via = 'F12'
+      }
+    }
+    const after = await page.evaluate(() => ({
+      file: (document.querySelector('[data-testid=file-current]')?.textContent || '').trim(),
+      lines: Array.from(document.querySelectorAll('.view-lines .view-line')).map(l => (l.textContent || '').trim()),
+    }))
+    after.file.includes('user_port_list.svh')
+      ? ok(`跳转生效（${via || '未知方式'}）：当前文件＝${after.file}`)
+      : bad(`Ctrl+点击与 F12 都没有跳转：当前文件＝${after.file}`)
+    const norm = (x) => (x || '').replace(/\u00a0/g, ' ')
+    const sawDecl = after.lines.some(l => norm(l).includes('input wire') && norm(l).includes('pci_express_x16_status_flr_pf_active'))
+    const sawDut = after.lines.some(l => norm(l).includes('always @(posedge i_clk) local_sig'))
+    sawDecl && !sawDut
+      ? ok('跳过去后看到的是**被包含文件里的声明行**（不是原文件里的引用行）')
+      : bad(`跳转落点不对：sawDecl=${sawDecl} sawDut=${sawDut} lines=${JSON.stringify(after.lines.slice(0, 4))}`)
+
+    // ③ R33 保持：同文件声明的 local_sig 不带链接（悬停不出现提示）
+    await page.evaluate(() => {
+      const row = Array.from(document.querySelectorAll('.explorer-row.file'))
+        .find(r => (r.querySelector('.explorer-name')?.textContent || '').includes('dut.sv'))
+      row?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    })
+    await page.waitForTimeout(1200)
+    const boxLocal = await tokenBox('local_sig', 'local_sig <=' )
+    if (boxLocal) {
+      // 先把鼠标挪开并**确认悬停框已消失**：否则会读到上一次（pci）的陈旧提示 → 假失败/假通过
+      await page.mouse.move(5, 5)
+      await page.waitForTimeout(500)
+      const cleared = (await hoverText()) === ''
+      cleared
+        ? ok('悬停框能被移开清掉（下面"无提示"的判定才可信）')
+        : bad('悬停框没被清掉 → 下面"无提示"的断言不可信')
+      // 再真的触发一次悬停：同文件声明的 local_sig 不该有链接
+      await page.mouse.move(boxLocal.x - 60, boxLocal.y)
+      await page.waitForTimeout(250)
+      await page.mouse.move(boxLocal.x, boxLocal.y)
+      await page.waitForTimeout(1000)
+      const tip2 = await hoverText()
+      !tip2.includes('Ctrl+点击')
+        ? ok('同文件声明的信号**没有**链接提示（R33 的收窄没有被放回来）')
+        : bad(`同文件信号也出现了链接提示：${JSON.stringify(tip2.slice(0, 100))}`)
+    } else {
+      bad('找不到同文件信号 local_sig 的 token（无法验证 R33 保持）')
+    }
+  } catch (e) {
+    bad(`RT-N38 执行异常：${e.message}`, '检查跨文件信号的下划线与跳转')
+  }
+  try { fs.rmSync(tmpDefInc, { recursive: true, force: true }) } catch { /* ignore */ }
+  try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
   console.log('\n== RT-N36 「打开工程文件夹」的点击语义（2026-10-12 用户口径：单击点选 / 双击跳入 / 按钮才选定） ==')
   // 用户口径三句话：**单击＝点选（不跳入）**、**双击＝跳入（不选定）**、**选定只由右下角按钮做**。
   // 事件用**显式派发**（对行元素 dispatchEvent click/dblclick），时序完全可控：

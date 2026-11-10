@@ -10,7 +10,7 @@
 ```bash
 cd /home/yeshi/work/RTL_Cockpit_work/fpga_work_plant
 cat AGENTS.md                       # 强制流程：每次改动六件事
-RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh   # 交付前必跑（0 FAIL）
+RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regression/run-all.sh   # 交付前必跑（0 FAIL）
 ```
 
 - 应用源码：`rtlcockpit/`（`src/core/**` 纯逻辑、`src/ui/**` 界面、`plugin-host/**` 宿主端）
@@ -23,9 +23,9 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 | 项 | 值 |
 | --- | --- |
 | 最新提交 | `a50e0a0` docs(交接): 新增《RTLCockpit 开发进度与交接》 |
-| 最近门禁 | **8 PASS / 0 FAIL / 0 SKIP**，构建号 `2610121046`（接口时序：修复位极性判据，见 `测试记录.md` 第 63 条；产物 `regression/artifacts/20261012-184630`） |
-| 断言下限（`regression/baseline.json`）| `smokeMin 767` / `smokeStaticMin 751` / `uiAssertMin 492` / `coreAssertMin 13`（2026-10-12 夜间任务 + 目录选择器 + 接口时序改动后按纪律上调） |
-| 真实工程基线 | `modules 66 / instances 241 / nodes 1279 / signals 3290`，摘要 `05ddbe8c` / `cfab9479`（未变） |
+| 最近门禁 | **8 PASS / 0 FAIL / 0 SKIP**，构建号 `2610211140`（自动仿真 P2b + 修 affected.sh/IN-13：只读 LCOV + 热图 + 未覆盖行跳转，见 `测试记录.md` 第 67 条；产物 `regression/artifacts/20261021-172134`） |
+| 断言下限（`regression/baseline.json`）| `smokeMin 866` / `smokeStaticMin 848` / `uiAssertMin 569` / `coreAssertMin 13`（2026-10-21 自动仿真 P2b 后按纪律上调）· 红线新增 **IN-13**（shell 语法自检） |
+| 真实工程基线 | **2026-10-21 重立**：`modules 70 / instances 248 / nodes 1288 / signals 3649 / snippets 10358 / portSnippets 1213`，摘要 `d2b487de` / `54a5d651`（口径＝无命令行宏）。⚠ 工程仍在活跃开发，基线会随你改 RTL 漂移（见 测试记录 第 66/67 条与夜间 P0-5 议题） |
 | 工作区 | **有未提交改动**（夜间任务那一版；`git status` 确认后再接手）|
 | 夜间调度 | DSH 宿主级 `daily 23:00 Asia/Shanghai` 已建（`schedule-2a431174-…`）；执行器 `rtlcockpit/scripts/night-run.sh`；产物 `.rtlcockpit/night/<UTC日期>/`（gitignore） |
 
@@ -36,7 +36,7 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 | 结构闸门（2610.11030）| NOMOS | ✅ 15 条规则（`core/gate.ts` 从 Python `rtl-gate` 移植，双向验收对齐）+ 严格模式**真的拦住** AI 改动 + 全工程体检**浮层** + 规则阈值可调 + SDC 选用（R5 生效）|
 | 证据与验收（2609.30266 · 2609.20812）| 证据独立采集 / 验收不许自述 | ✅ `core/evidence.ts`：认"结论性自述"→ 对不上独立证据就标「自述，未验证」；AI 消息上 `data-testid=vibe-evidence` 徽标 |
 | SpecLens（2609.16729）| SpecLens | ⚠ 只有雏形；**待升级到论文方法**（采样 N 份 → 差分找分歧 → 派生规格约束）|
-| **接口时序**（视图，**不挂论文编号**） | — | ✅ 静态推导入口→出口级数（组合 / 寄存 N 拍 / 跨时钟域 / 常量 / 未知）+ **valid 拉高=数据有效 / 拉低=数据无效**（两个时刻都画）；详情页「📈 接口时序」弹**上下两窗**示意波形（共用时间轴、出口标 +N 列；valid 段式＝1 空→拉高→3 列→……→3 列→拉低→1 空；复位按极性画成"释放后一直保持"，极性由 边沿 > 带赋值的条件 > 名字 三层证据判定）；**默认开启、不进增强模块列表**（用户口径 2026-10-12）；**是推导不是仿真**（真波形待做：自动生成 wrapper TB → VCD） |
+| **接口时序**（视图，**不挂论文编号**） | — | ✅ 静态推导入口→出口级数（组合 / 寄存 N 拍 / 跨时钟域 / 常量 / 未知）+ **valid 拉高=数据有效 / 拉低=数据无效**（两个时刻都画）；右侧工具行有「📊 覆盖率」（P1 只读：读 `<工程根>/.rtlcockpit/coverage/lcov.info`，按文件/模块看行覆盖与未覆盖行，编辑器行级热图；**不在工具里跑仿真**；载入支持**路径输入**（预填 `<工程根>/.rtlcockpit/coverage/lcov.info`，不用翻隐藏目录）；面板里还有「🧪 对当前模块仿真」= 自动生成 wrapper TB → verilator 编译运行 → 回写覆盖率（P2b，`core/tbGen.ts` + `plugin-host/sim-gen-api.ts`；**宿主端点，改了要重启 dsh web**））。右侧工具行有「🔧 define 筛选」（`ifdef 宏设置：框图/信号流随宏重算、被排除代码在编辑器变灰，按工程持久化；纯逻辑在 `core/preprocess.ts`）。编辑器「F12/Ctrl+点击」现支持**三类**：例化 module、`` `include `` 文件、**声明在 include 文件里的信号**（2026-10-16，R49；同文件信号仍不带线）。详情页「📈 接口时序」弹**上下两窗**示意波形（共用时间轴、出口标 +N 列；valid 段式＝1 空→拉高→3 列→……→3 列→拉低→1 空；复位按极性画成"释放后一直保持"，极性由 边沿 > 带赋值的条件 > 名字 三层证据判定）；**默认开启、不进增强模块列表**（用户口径 2026-10-12）；**是推导不是仿真**（真波形待做：自动生成 wrapper TB → VCD） |
 | TokenStats | — | 既有 |
 
 **硬性约定：新增增强模块的开关标签必须带论文编号**（像「结构闸门（2610.11030）」）。
@@ -105,4 +105,4 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regr
 > 先读 `RTLCockpit_进度与交接.md`（新会话入口）与 `AGENTS.md`（§2 六件事强制），再 `git status` 确认工作区。
 > 先做 §5 的第 1 项（P1 会话回放 2609.20625），做完再按顺序推进 §5。
 > 硬性：每个增强模块开关标签带论文编号；断言只增不减；每项都要补断言 + 负向验证 + 跑
-> `RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/rtl_prj_1001/rtl_prj/rtl bash regression/run-all.sh`（0 FAIL）+ 登记 `Rx` + 写 `测试记录.md`。
+> `RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regression/run-all.sh`（0 FAIL）+ 登记 `Rx` + 写 `测试记录.md`。

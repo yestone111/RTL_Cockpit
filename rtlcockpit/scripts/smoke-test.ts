@@ -37,7 +37,18 @@ import {
   classifySignalRole, orderInstancesByMainline, splitEdgesByRole, splitSignalsByRole, type SignalRole,
 } from '../src/core/mainline'
 import { collapseChain, pruneChain, scopesWithInternal, traceSignalChain } from '../src/core/signalChain'
-import { DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt } from '../src/core/definition'
+import {
+  applyDefines, mergeRanges, isDisabled, preprocessProject, projectDefinedMacros,
+} from '../src/core/preprocess'
+import {
+  parseLcov, coveragePercent, hitsAt, resolveCoveragePath, aggregateByModule, defineSetMismatch,
+  metaComment,
+} from '../src/core/coverage'
+import { generateWrapperTb } from '../src/core/tbGen'
+import {
+  DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
+  includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
+} from '../src/core/definition'
 import { copyText } from '../src/core/clipboard'
 import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
 import { readFilesTolerant } from '../src/core/workspace'
@@ -2140,6 +2151,442 @@ function mainlineChecks() {
  *
  * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
  */
+function tbGenChecks() {
+  console.log('== 自动 wrapper 测试台生成（P2b，R52） ==')
+  const src = [
+    'module dut (input wire clk, input wire rst_n, input wire i_vld,',
+    '            input wire [7:0] i_d, input wire [W-1:0] i_param, output wire o_vld,',
+    '            output wire [7:0] o_d, inout wire io_bus);',
+    '  assign o_d = i_d; assign o_vld = i_vld;',
+    'endmodule',
+    '',
+  ].join('\n')
+  const mod = buildProject({ 'dut.sv': src }).allModules.find(m => m.moduleName === 'dut')!
+  const g = generateWrapperTb(mod, { source: src, cycles: 16, resetCycles: 3, clkPeriodNs: 8 })
+
+  check('TB 模块名带 _auto_tb 后缀', g.tbName === 'dut_auto_tb', g.tbName)
+  check('时钟端口被识别并驱动（always #4 翻转）',
+    g.clocks.includes('clk') && g.code.includes('always #(4) clk = ~clk;'), g.clocks.join(','))
+  check('时钟**真的有 always 驱动**（没有它仿真不会推进，hits 会全 0）',
+    /^\s*always\s+#\(/.test(g.code.split('\n').find(l => l.includes('always #')) ?? ''))
+  check('复位端口识别 + 极性来自代码（rst_n 低有效）',
+    g.resets.length === 1 && g.resets[0].name === 'rst_n' && g.resets[0].activeLow === true,
+    JSON.stringify(g.resets))
+  check('valid 类端口单独归类（i_vld）', g.validish.includes('i_vld'), g.validish.join(','))
+  check('数据类端口进确定性激励（i_d）', g.dataInputs.includes('i_d'), g.dataInputs.join(','))
+  check('输出**不被驱动**（声明成 wire + _obs 后缀并接到例化）',
+    g.code.includes('wire  [7:0] o_d_obs;') && g.code.includes('.o_d(o_d_obs)')
+    && !/\bo_d\s*=/.test(g.code))
+  check('inout **不驱动**并明确警告（不许把双向口钉死）',
+    g.unsupported.includes('io_bus') && g.warnings.some(w => w.includes('io_bus') && w.includes('不驱动')),
+    JSON.stringify(g.warnings))
+  // 只查警告不够：要钉住"TB 里真的给 inout 声明了线并接到例化上"（否则编译就会失败）
+  // 注意：不能只查"出现过 io_bus_io"——例化里本来就有；要查**声明行**（Verilog 隐式线网会让缺声明也能编译）
+  check('inout 在 TB 里有**声明行**并连到例化（io_bus_io）',
+    /^\s*wire\s+.*\bio_bus_io\s*;/m.test(g.code) && g.code.includes('.io_bus(io_bus_io)'),
+    g.code.split('\n').filter(l => l.includes('io_bus')).join(' / '))
+  check('参数位宽（[W-1:0]）→ 兜底 8 bit 并如实警告',
+    g.widths.i_param === '[7:0]' && g.warnings.some(w => w.includes('i_param') && w.includes('兜底')),
+    JSON.stringify({ w: g.widths.i_param, warns: g.warnings }))
+  check('激励是确定性的（计数器序列，不用 $random）',
+    g.code.includes('__cnt * 7 + 1') && !g.code.includes('$random'))
+  check('拍数/复位拍数进 TB（16 拍、3 拍复位）',
+    g.code.includes('__cnt < 16') && g.code.includes('repeat (3)'), '')
+  check('有 timescale 与 $finish（能跑完不挂死）',
+    g.code.includes('`timescale 1ns/1ps') && g.code.includes('$finish'))
+  const vcd = generateWrapperTb(mod, { source: src, dumpVcd: true })
+  check('可选 VCD：开启时写 $dumpvars', vcd.code.includes('$dumpfile') && vcd.code.includes('$dumpvars'))
+  const noClk = buildProject({ 'comb.sv': 'module comb (input wire [7:0] a, output wire [7:0] y);\n assign y = a;\nendmodule\n' })
+    .allModules[0]
+  const g2 = generateWrapperTb(noClk, {})
+  check('没有时钟的模块照样生成，但**明确警告**激励不会推进',
+    g2.clocks.length === 0 && g2.warnings.some(w => w.includes('没有识别到时钟')), JSON.stringify(g2.warnings))
+  check('生成的 TB 行数可控（冒烟级，不生成巨型文件）', g.code.split('\n').length < 120,
+    String(g.code.split('\n').length))
+}
+
+function coverageChecks() {
+  console.log('== 覆盖率（P1 只读）：LCOV 解析 / 路径归属 / 按模块汇总 / 宏集合比对 ==')
+  // 夹具取自 **verilator 5.052 真机输出**（/tmp/cov-demo：--coverage-line --coverage-toggle →
+  // verilator_coverage --write-info），不是手编的假数据
+  const lcov = [
+    'TN:verilator_coverage',
+    '# rtlcockpit-meta: {"tool":"verilator 5.052","tb":"tb.sv","collectedAt":"2026-10-21T08:10","defines":{"SYNTHESIS":"1"}}',
+    'SF:dut.sv',
+    'DA:1,26', 'DA:2,7', 'DA:3,26', 'DA:4,3', 'DA:5,3',
+    'DA:9,19', 'DA:10,20', 'DA:11,0',   // 第 11 行从未执行
+    'BRDA:1,0,o_vld:0->1,1', 'BRDA:1,0,o_vld:1->0,0', 'BRDA:1,0,o_d[0]:0->1,5',
+    'end_of_record',
+    'SF:tb.sv',
+    'DA:2,26', 'DA:3,10', 'DA:4,0',
+    'end_of_record',
+    '',
+  ].join('\n')
+  const rep = parseLcov(lcov)
+  check('解析出 2 个文件、总仪表化 11 行', rep.files.length === 2 && rep.totals.lf === 11,
+    JSON.stringify(rep.totals))
+  check('命中行数与未覆盖行数算对（9 命中 / 2 未覆盖）',
+    rep.totals.lh === 9 && rep.totals.missed === 2, JSON.stringify(rep.totals))
+  check('百分比按 3 位小数取整（81.8%）', rep.totals.percent === 81.8, String(rep.totals.percent))
+  check('未覆盖行清单按文件/行号排序（dut.sv:11 在 tb.sv:4 之前那就错了）',
+    JSON.stringify(rep.uncovered) === JSON.stringify([
+      { sf: 'dut.sv', line: 11 }, { sf: 'tb.sv', line: 4 },
+    ]), JSON.stringify(rep.uncovered))
+  check('元信息（工具/版本/TB/采集时间/宏集合）能读出来',
+    rep.meta?.tool === 'verilator 5.052' && rep.meta?.tb === 'tb.sv'
+    && rep.meta?.collectedAt === '2026-10-21T08:10' && rep.meta?.defines?.SYNTHESIS === '1',
+    JSON.stringify(rep.meta))
+  // 3 条 BRDA：taken=1 / taken=0 / taken=5 → 命中 2 条
+  check('BRDA 的翻转/分支统计算对（3 条、2 条命中）',
+    rep.totals.branchTotal === 3 && rep.totals.branchHit === 2,
+    `${rep.totals.branchHit}/${rep.totals.branchTotal}`)
+  check('LF/LH 缺失时按 DA 自己算（Verilator 就不写 LF/LH）', rep.files[0].lf === 8 && rep.files[0].lh === 7)
+  check('hitsAt 取到某行命中数（11 行 = 0，12 行 = null 未仪表化）',
+    hitsAt(rep, 'dut.sv', 11) === 0 && hitsAt(rep, 'dut.sv', 12) === null)
+
+  // 诚实边界：0 行仪表化 → percent 必须是 null（"没有数据"≠"0%"）
+  check('没有仪表化行时 percent = null（不显示 0%）', coveragePercent(0, 0) === null)
+  const empty = parseLcov('TN:x\n')
+  check('空报告不崩：files 为空、percent = null',
+    empty.files.length === 0 && empty.totals.percent === null)
+
+  // 坏数据：不认识的行进 warnings（不静默丢弃）
+  const bad = parseLcov('SF:a.sv\nDA:notanumber,3\nDA:2,1\nWHAT:1\nend_of_record\n')
+  check('坏行/不认识的行进 warnings（不静默吞掉）',
+    bad.warnings.length >= 2 && bad.files[0].lines.length === 1, JSON.stringify(bad.warnings))
+  const lfMismatch = parseLcov('SF:a.sv\nDA:1,1\nLF:99\nend_of_record\n')
+  check('LF 声明与 DA 条目不一致 → 警告并按 DA 计算',
+    lfMismatch.warnings.some(w => w.includes('LF')) && lfMismatch.files[0].lf === 1,
+    JSON.stringify(lfMismatch.warnings))
+
+  // 路径归属：精确 / 后缀 / 同名唯一 / 歧义不猜
+  const keys = ['ep/ep_fpga_top.sv', 'ebl/ebl_ep_link.sv', 'a/top.sv', 'b/top.sv']
+  check('路径精确匹配', resolveCoveragePath('ep/ep_fpga_top.sv', keys).key === 'ep/ep_fpga_top.sv')
+  check('路径后缀匹配（/home/x/rtl/ep/ep_fpga_top.sv → ep/ep_fpga_top.sv）',
+    resolveCoveragePath('/home/x/rtl/ep/ep_fpga_top.sv', keys).key === 'ep/ep_fpga_top.sv')
+  check('同名唯一时按 basename 匹配', resolveCoveragePath('ebl_ep_link.sv', keys).key === 'ebl/ebl_ep_link.sv')
+  check('同名多处 → 不猜，返回警告',
+    (() => { const r = resolveCoveragePath('top.sv', keys); return r.key === null && !!r.warning })())
+  check('工程里找不到 → 返回警告（不硬塞）',
+    (() => { const r = resolveCoveragePath('ghost.sv', keys); return r.key === null && !!r.warning })())
+
+  // 按模块汇总：只算模块行范围内、且被仪表化的行
+  const mods = [
+    { moduleName: 'dut', file: 'dut.sv', lineRange: [1, 8] as [number, number] },
+    { moduleName: 'leaf', file: 'tb.sv', lineRange: [1, 3] as [number, number] },
+    { moduleName: 'nomatch', file: 'zzz.sv', lineRange: [1, 9] as [number, number] },
+  ]
+  const per = aggregateByModule(rep, mods, ['dut.sv', 'tb.sv', 'zzz.sv'])
+  // dut 的行范围 [1,8] 内只有 DA 1..5（共 5 行，全命中）；第 11 行的未覆盖**不在模块范围内**
+  check('按模块汇总只算模块行范围内被仪表化的行（dut：5/5）',
+    per.length === 2 && per.find(m => m.moduleName === 'dut')?.lf === 5
+    && per.find(m => m.moduleName === 'dut')?.lh === 5, JSON.stringify(per))
+  check('按模块汇总：leaf（tb.sv 行 1-3）= 2 行全命中',
+    per.find(m => m.moduleName === 'leaf')?.lf === 2
+    && per.find(m => m.moduleName === 'leaf')?.lh === 2, JSON.stringify(per))
+  check('没有覆盖率数据的模块不出现在汇总里（nomatch 被跳过）',
+    !per.some(m => m.moduleName === 'nomatch'))
+  check('按模块汇总：覆盖率低的排前面（便于先看最差）',
+    (per[0]?.percent ?? 100) <= (per[per.length - 1]?.percent ?? 0), JSON.stringify(per))
+
+  // 宏集合比对（`ifdef 会改变行号/仪表化行 → 不一致必须警告）
+  check('宏集合一致 → ok', defineSetMismatch(rep, { SYNTHESIS: '1' }).ok === true)
+  const mm = defineSetMismatch(rep, {})
+  check('宏集合不一致 → 不 ok 且写明两边各是什么',
+    mm.ok === false && mm.message.includes('SYNTHESIS') && mm.message.includes('当前是 [空]'), mm.message)
+  const noMeta = parseLcov('SF:a.sv\nDA:1,1\nend_of_record\n')
+  check('没有元信息 → 说明"行号可能对不上"而不是假装一致',
+    defineSetMismatch(noMeta, {}).message.includes('行号可能对不上'))
+
+  // 元信息注释格式（P2 写回用，这里钉住格式）
+  const line = metaComment({ tool: 'verilator 5.052', defines: { A: '1' } })
+  check('metaComment 生成可被自己解析回来的注释行',
+    parseLcov(`TN:x\n${line}\nSF:a.sv\nDA:1,1\nend_of_record\n`).meta?.tool === 'verilator 5.052')
+  check('meta 不是合法 JSON → 警告但不崩',
+    parseLcov('TN:x\n# rtlcockpit-meta: {bad json\nSF:a.sv\nDA:1,1\nend_of_record\n')
+      .warnings.some(w => w.includes('meta')))
+}
+
+function preprocessChecks() {
+  console.log('== 条件编译预处理器（`ifdef 求值 + 禁用区间 + 宏表；R50） ==')
+  const src = [
+    '`define KEEP 1',                                   // L1
+    'module top;',                                       // L2
+    '`ifdef A',                                          // L3
+    '  // A 分支',                                        // L4
+    '  wire a;',                                          // L5
+    '`elsif B',                                           // L6
+    '  wire b;',                                          // L7
+    '`else',                                              // L8
+    '  wire c;',                                          // L9
+    '`endif',                                             // L10
+    '`ifndef C',                                           // L11
+    '  wire d;',                                           // L12
+    '`endif',                                             // L13
+    '`ifdef A',                                            // L14
+    '  `define INNER 1',                                   // L15
+    '`endif',                                              // L16
+    '`ifdef INNER',                                        // L17
+    '  wire inner_used;',                                  // L18
+    '`endif',                                              // L19
+    'endmodule',                                           // L20
+    '',
+  ].join('\n')
+
+  // ① 求值：ifdef / elsif / else / ifndef 四支都能走对
+  const withA = applyDefines(src, { A: '1' })
+  const withB = applyDefines(src, { B: '1' })
+  const withNone = applyDefines(src, {})
+  check('`ifdef 命中时走 if 支（a 保留、b/c 被排除）',
+    withA.text.includes('wire a;') && !withA.text.includes('wire b;') && !withA.text.includes('wire c;'))
+  check('`elsif 命中时走 elsif 支（b 保留）',
+    withB.text.includes('wire b;') && !withB.text.includes('wire a;') && !withB.text.includes('wire c;'))
+  check('都没有时走 `else 支（c 保留）',
+    withNone.text.includes('wire c;') && !withNone.text.includes('wire a;') && !withNone.text.includes('wire b;'))
+  check('`ifndef 在宏未定义时生效（d 保留）', withNone.text.includes('wire d;'))
+  check('`ifndef 在宏已定义时被排除（d 不保留）', !applyDefines(src, { C: '1' }).text.includes('wire d;'))
+
+  // ② 禁用行：置空但**行数不变**（行号/写回定位不受影响）
+  check('预处理后行数与原文件一致（行号不变）', withA.text.split('\n').length === src.split('\n').length)
+  // 口径：**只画"被排除的代码行"**；`ifdef/`elsif/`else/`endif 这些指令行本身不是代码，不画
+  check('被排除分支的代码行进禁用区间（A 命中 → 只排除 b/c 两行）',
+    JSON.stringify(withA.disabled) === JSON.stringify([[7, 7], [9, 9]]), JSON.stringify(withA.disabled))
+  check('一个宏都不定义时：A 支、elsif 支、INNER 支的代码行都被排除（含被排除 `define 那行）',
+    JSON.stringify(withNone.disabled) === JSON.stringify([[4, 5], [7, 7], [15, 15], [18, 18]]),
+    JSON.stringify(withNone.disabled))
+  check('isDisabled 判据正确（区间内 true / 区间外 false）',
+    isDisabled(withA.disabled, 7) && !isDisabled(withA.disabled, 5) && isDisabled(withA.disabled, 9))
+  check('mergeRanges 合并相邻与乱序输入',
+    JSON.stringify(mergeRanges([5, 4, 9, 7, 8])) === JSON.stringify([[4, 5], [7, 9]]))
+
+  // ③ 文件内 `define 向后生效；被排除分支里的 `define 不生效
+  check('生效分支里的 `define 影响后续 `ifdef',
+    withA.text.includes('wire inner_used;'))
+  check('被排除分支里的 `define 不生效（INNER 未定义 → 第 18 行被排除）',
+    !withNone.text.includes('wire inner_used;'))
+  check('`define 的最终态可查（defined 表）',
+    withA.defined.A === '1' && withA.defined.KEEP === '1' && withA.defined.INNER === '1')
+  check('宏值可带值（KEEP=1）', withA.defined.KEEP === '1')
+
+  // ④ 结构问题如实报（不猜）
+  const bad1 = applyDefines('`ifdef A\nwire x;\n', {})
+  check('缺 `endif → 报错并指出行号', bad1.errors.length === 1 && bad1.errors[0].includes('第 1 行'), JSON.stringify(bad1.errors))
+  const bad2 = applyDefines('wire x;\n`endif\n', {})
+  check('多余 `endif → 报错', bad2.errors.some(e => e.includes('多余')), JSON.stringify(bad2.errors))
+  const bad3 = applyDefines('`ifdef A\n`else\n`else\n`endif\n', {})
+  check('重复 `else → 报错', bad3.errors.some(e => e.includes('重复')), JSON.stringify(bad3.errors))
+  const bad4 = applyDefines('`ifdef A\n`else\n`elsif B\n`endif\n', {})
+  check('`else 之后的 `elsif → 报错', bad4.errors.some(e => e.includes('elsif')), JSON.stringify(bad4.errors))
+  check('结构正常时无错', withA.errors.length === 0, JSON.stringify(withA.errors))
+
+  // ⑤ 嵌套
+  const nest = ['`ifdef A', '`ifdef B', 'wire ab;', '`else', 'wire a_only;', '`endif', '`endif', ''].join('\n')
+  const nAB = applyDefines(nest, { A: '1', B: '1' })
+  const nA = applyDefines(nest, { A: '1' })
+  check('嵌套：A&B 都定义 → 走内层 if 支',
+    nAB.text.includes('wire ab;') && !nAB.text.includes('wire a_only;'))
+  check('嵌套：只定义 A → 走内层 else 支',
+    nA.text.includes('wire a_only;') && !nA.text.includes('wire ab;'))
+  const err5 = applyDefines('`ifdef A\n`ifdef B\nwire x;\n`endif\n', {})
+  check('嵌套缺 `endif → 报错条数 = 1（缺外层）', err5.errors.length === 1, JSON.stringify(err5.errors))
+
+  // ⑥ 引擎级效果：被排除的分支**不进模型**（框图/信号流随之变化）
+  const files: Record<string, string> = {
+    'top.sv': [
+      'module top (input wire i_clk, output wire o_q);',
+      '`ifdef EXTRA',
+      '  child u_extra (.i_clk(i_clk), .o_q(o_q));',
+      '`else',
+      '  assign o_q = i_clk;',
+      '`endif',
+      'endmodule',
+      '',
+    ].join('\n'),
+    'child.sv': 'module child (input wire i_clk, output wire o_q);\n  assign o_q = i_clk;\nendmodule\n',
+    // 只在某个分支里存在的模块：被排除时它不该出现在工程里
+    'extra_mod.sv': ['`ifdef EXTRA', 'module extra_mod; endmodule', '`endif', ''].join('\n'),
+  }
+  const pNo = buildProject(files, { defines: {} })
+  const pYes = buildProject(files, { defines: { EXTRA: '1' } })
+  check('define 改变真的会改变工程结构（EXTRA 关：实例少 1、模块少 1）',
+    pNo.allModules.length === pYes.allModules.length - 1
+    && pNo.nodeByPath.size === pYes.nodeByPath.size - 1,
+    `no=${pNo.allModules.length}/${pNo.nodeByPath.size} yes=${pYes.allModules.length}/${pYes.nodeByPath.size}`)
+  const hasExtra = (p: { nodeByPath: Map<string, unknown> }) => [...p.nodeByPath.keys()].some(k => k.includes('u_extra'))
+  check('被排除分支里的例化不进模型（u_extra 只在 EXTRA 打开时出现）',
+    !hasExtra(pNo) && hasExtra(pYes),
+    JSON.stringify([...pNo.nodeByPath.keys()]) + ' | ' + JSON.stringify([...pYes.nodeByPath.keys()]))
+  const topMod = pNo.allModules.find(m => m.moduleName === 'top')
+  check('预处理**不改变行号**（模块行范围与原文一致）',
+    topMod?.lineRange[0] === 1 && topMod?.lineRange[1] === 7, JSON.stringify(topMod?.lineRange))
+  check('不传 defines ＝ 传空集（空集合是"一个宏都不定义"，不是"两边都算"）',
+    buildProject(files).allModules.length === pNo.allModules.length
+    && buildProject(files).allModules.length === 2,
+    `${buildProject(files).allModules.length} / ${pNo.allModules.length}`)
+
+  // ⑦ 工程视图：宏清单 / 影响面 / 每文件条件
+  const pre = preprocessProject(files, {})
+  // 该夹具：top.sv 的 `ifdef EXTRA` 排除 1 行（例化那行）、extra_mod.sv 排除 1 行（整个 module）
+  check('preprocessProject 汇总：排除行数 / 影响文件数 / 条件块数',
+    pre.totals.disabledLines === 2 && pre.totals.affectedFiles === 2 && pre.totals.conditionBlocks === 2,
+    JSON.stringify(pre.totals))
+  check('宏清单带"被判断次数"与"工程里定义处"',
+    (() => {
+      const m = pre.macros.find(x => x.name === 'EXTRA')
+      return m?.tests === 2 && m.files.includes('top.sv') && m.definedAt === null
+    })(), JSON.stringify(pre.macros))
+  const preK = preprocessProject({ 'a.svh': '`define KEEP 8\n' }, {})
+  check('`define 的位置与值被如实列出（file:line、value）',
+    preK.macros[0]?.name === 'KEEP' && preK.macros[0]?.definedAt?.value === '8'
+    && preK.macros[0]?.definedAt?.line === 1, JSON.stringify(preK.macros))
+  check('projectDefinedMacros 列出工程内所有 `define',
+    projectDefinedMacros({ 'a.svh': '`define X 1\n`define Y\n' }).length === 2)
+  check('条件块能查到"走哪一支"（taken 标记）',
+    pre.conditions['top.sv']?.some(c => c.kind === 'ifdef' && c.taken === false)
+    && pre.conditions['top.sv']?.some(c => c.kind === 'else' && c.taken === true),
+    JSON.stringify(pre.conditions['top.sv']))
+
+  // ⑧ 性能护栏：曾经把 `src.split('\n')` 写进循环条件 → O(n²)，真机 70 文件要 2.9 秒
+  //    这里用"大文件单次调用"把它钉住（正常几毫秒；O(n²) 会到秒级）
+  const big = Array.from({ length: 20000 }, (_, i) =>
+    i % 200 === 0 ? '`ifdef BIG\nwire w;\n`endif' : `  wire w${i};`).join('\n')
+  const t0 = Date.now()
+  const bigRes = applyDefines(big, { BIG: '1' })
+  const preMs = Date.now() - t0
+  check(`大文件预处理不退化（2 万行 ${preMs}ms < 1500ms；防 O(n²) 回归）`,
+    preMs < 1500 && bigRes.text.split('\n').length === big.split('\n').length, `${preMs}ms`)
+
+  // ⑨ 真机口径的回归位：define 集合必须**可复现**（同一集合两次结果一致）
+  check('同一宏集合两次结果一致（可复现，不做顺序依赖）',
+    JSON.stringify(applyDefines(src, { A: '1' })) === JSON.stringify(applyDefines(src, { A: '1' })))
+}
+
+function definitionIncludeChecks() {
+  console.log('== 跳转到定义③：声明在 `include 文件里的信号（2026-10-16 用户要求） ==')
+  // 夹具照抄真机形态（Certara/ioring 风格）：**端口表整个被 include 进来**，
+  // 顶层只是引用 `pci_express_x16_status_flr_pf_active`，声明在 .svh 里。
+  const TOP = 'eth_board_link_vp_demo_top.sv'
+  const SVH = 'ioring/user_design_port_list.svh'
+  const NESTED = 'ioring/nested_defs.svh'
+  const files: Record<string, string> = {
+    'eth_board_link_vp_demo_top.sv': [
+      'module eth_board_link_vp_demo_top (',
+      '  input wire i_clk,',
+      '`include "../ioring/user_design_port_list.svh"',
+      ');',
+      '  logic [3:0] local_sig;',
+      '  always @(posedge i_clk) local_sig <= pci_express_x16_status_flr_pf_active;',   // L6 引用 A
+      '  assign o_jtag_out = pci_express_x16_status_flr_pf_active[0];',                // L7 引用 B
+      '  // 注释里的 pci_express_x16_status_flr_pf_active 不该画线',                    // L8 注释
+      "  assign w_from_nested = {4'h0, local_sig};",                                   // L9 用传递 include 的信号
+      'endmodule',
+      '',
+    ].join('\n'),
+    'ioring/user_design_port_list.svh': [
+      '// 用户设计端口表（被顶层 include）',                                    // L1
+      '    input wire  [3:0] pci_express_x16_status_flr_pf_active,',            // L2 声明
+      '    input wire         i_opt,',                                          // L3
+      '    input wire         i_opt2,',                                         // L4
+      '`include "nested_defs.svh"',                                            // L5 传递包含
+      '    output wire        o_jtag_out',                                      // L6（无逗号的最后一项）
+      '',
+    ].join('\n'),
+    'ioring/nested_defs.svh': 'logic [7:0] w_from_nested;\n',
+    // 这份**没有**被顶层 include（真机里也是这样）→ 不算目标
+    'ioring/user_design_signal_list.svh': 'logic [3:0] pci_express_x16_status_flr_pf_active;\nlogic [3:0] w_only_here;\n',
+  }
+  const proj = buildProject(files)
+
+  // ① include 闭包：按包含顺序、含传递包含、**不含没被包含的那份**
+  const closure = includeClosureOf(TOP, files)
+  check('include 闭包按顺序列出被包含文件（含传递包含）',
+    closure[0] === SVH && closure.includes(NESTED), JSON.stringify(closure))
+  check('没被 include 的文件不进闭包（signal_list 不算目标）',
+    !closure.includes('ioring/user_design_signal_list.svh'), JSON.stringify(closure))
+
+  // ② 声明扫描
+  const decls = scanDeclarations(files[SVH])
+  check('端口表声明行认出目标信号（行号对）',
+    decls.some(d => d.name === 'pci_express_x16_status_flr_pf_active' && d.line === 2),
+    JSON.stringify(decls.slice(0, 5)))
+  check('无逗号的最后一项也算声明（o_jtag_out 在第 6 行）',
+    decls.some(d => d.name === 'o_jtag_out' && d.line === 6), JSON.stringify(decls))
+  check('方向/网表关键字与位宽数字不会被当成信号名',
+    !decls.some(d => ['input', 'wire', 'logic', 'output'].includes(d.name)) && !decls.some(d => /^\d+$/.test(d.name)))
+  check('声明行种类判定：方向行=dir、逗号续行=cont、空行=null',
+    declKindOf('input wire [3:0] a,') === 'dir' && declKindOf('  b,') === 'cont' && declKindOf('') === null)
+  const contText = 'input wire a,\n  b,\n  c\n);'
+  check('逗号续行（端口表一长串）里的名字也算声明（含最后一项 c）',
+    scanDeclarations(contText).map(d => d.name).join(',') === 'a,b,c',
+    JSON.stringify(scanDeclarations(contText)))
+
+  // ③ 跳转：引用处 → 跳到 .svh 的声明行
+  const jump = resolveDefinitionAt({ project: proj, files, file: TOP, line: 6, token: 'pci_express_x16_status_flr_pf_active' })
+  check('F12 跳到被包含文件里的声明行（file + line 都对）',
+    jump.length === 1 && jump[0].file === SVH && jump[0].line === 2, JSON.stringify(jump))
+  check('跳转说明里写清"声明在 include 的哪个文件哪一行"',
+    (jump[0]?.label ?? '').includes(SVH) && (jump[0]?.label ?? '').includes(':2'), jump[0]?.label)
+
+  // ④ 下划线线索
+  const links = listDefinitionLinks({ project: proj, files, file: TOP })
+  const onUse = links.filter(l => l.startLine === 6)
+  check('引用行上有指向 .svh 的线索（下划线 + 提示）',
+    onUse.some(l => l.file === SVH && l.line === 2 && l.tooltip.includes(SVH)), JSON.stringify(links.slice(0, 4)))
+  check('同一信号的第二次引用（第 7 行）也有线索',
+    links.some(l => l.startLine === 7 && l.file === SVH), JSON.stringify(links.filter(l => l.startLine === 7)))
+  check('注释里的同名文字**不画线**（按空白注释后的文本取词）',
+    !links.some(l => l.startLine === 8), JSON.stringify(links.filter(l => l.startLine === 8)))
+  check('传递 include 进来的声明也能跳（w_from_nested → nested_defs.svh）',
+    links.some(l => l.file === NESTED)
+    && resolveDefinitionAt({ project: proj, files, file: TOP, line: 9, token: 'w_from_nested' })[0]?.file === NESTED)
+
+  // ⑤ R33 保持：**同文件声明**的信号不带下划线、不可跳
+  check('同文件声明的信号仍然不画线（R33 不收窄回来）',
+    !links.some(l => l.tooltip.includes('local_sig')))
+  check('同文件声明的信号：F12 不给目标',
+    resolveDefinitionAt({ project: proj, files, file: TOP, line: 6, token: 'local_sig' }).length === 0)
+  check('declaresLocally 判据正确（本文件声明 true / 闭包里声明 false）',
+    declaresLocally(TOP, files, 'local_sig') === true
+    && declaresLocally(TOP, files, 'pci_express_x16_status_flr_pf_active') === false)
+
+  // ⑥ 只在"没被 include 的那份"里声明的名字：不给线索
+  check('只在未包含文件里声明的名字：无线索、无跳转',
+    !links.some(l => l.tooltip.includes('w_only_here'))
+    && resolveDefinitionAt({ project: proj, files, file: TOP, line: 9, token: 'w_only_here' }).length === 0)
+
+  // ⑦ 多处声明：按 include 顺序取第一个（用户口径），其余进提示
+  const files2: Record<string, string> = {
+    ...files,
+    'ioring/second_defs.svh': 'input wire [3:0] pci_express_x16_status_flr_pf_active;\n',
+  }
+  files2[TOP] = files[TOP].replace('`include "../ioring/user_design_port_list.svh"',
+    '`include "../ioring/user_design_port_list.svh"\n`include "../ioring/second_defs.svh"')
+  const proj2 = buildProject(files2)
+  const jump2 = resolveDefinitionAt({ project: proj2, files: files2, file: TOP, line: 7, token: 'pci_express_x16_status_flr_pf_active' })
+  check('多处声明：第一个候选＝最早被 include 的那份（用户口径）',
+    jump2.length >= 2 && jump2[0].file === SVH, JSON.stringify(jump2))
+  const links2 = listDefinitionLinks({ project: proj2, files: files2, file: TOP })
+  check('多处声明：悬停提示里列出"另有 N 处"（不隐瞒其余候选）',
+    links2.some(l => l.tooltip.includes('另有')), JSON.stringify(links2.filter(l => l.tooltip.includes('pci')).slice(0, 2)))
+
+  // ⑧ 病态工程护栏
+  const cyc = {
+    'a.sv': '`include "b.svh"\nmodule a; endmodule\n',
+    'b.svh': '`include "c.svh"\nlogic x;\n',
+    'c.svh': '`include "b.svh"\nlogic y;\n',
+  }
+  const cycClosure = includeClosureOf('a.sv', cyc)
+  check('循环 include 不死循环（闭包有限且去重）',
+    cycClosure.length === 2 && new Set(cycClosure).size === cycClosure.length, JSON.stringify(cycClosure))
+  const deep: Record<string, string> = { 'f0.sv': '`include "f1.svh"\n' }
+  for (let i = 1; i <= 12; i++) deep[`f${i}.svh`] = '`include "f' + (i + 1) + '.svh"\nlogic s' + i + ';\n'
+  const deepClosure = includeClosureOf('f0.sv', deep)
+  check('深链有上限（不会把整棵包含树拉成几千个文件）',
+    deepClosure.length <= 8, `len=${deepClosure.length}`)
+  check('includeDeclarations 同时给出闭包与声明表（供 UI 一次算完）',
+    (() => { const r = includeDeclarations(TOP, files); return r.closure.length >= 2 && r.decls.has('pci_express_x16_status_flr_pf_active') })())
+}
+
 function definitionChecks() {
   console.log('== 跳转到定义：例化模块 / `include / 信号（R30） ==')
   const files: Record<string, string> = {
@@ -3985,6 +4432,10 @@ async function main() {
   generateInstanceChecks()
   moduleScopeChecks()
   definitionChecks()
+  definitionIncludeChecks()
+  preprocessChecks()
+  coverageChecks()
+  tbGenChecks()
   projectIndexChecks()
   flowViewChecks()
   mainlineChecks()
