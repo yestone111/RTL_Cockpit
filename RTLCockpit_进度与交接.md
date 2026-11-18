@@ -23,8 +23,8 @@ RTL_REG_PROJECT=/home/yeshi/work/FFN_ACHRONIX/qwen3_235b/rtl_prj/rtl bash regres
 | 项 | 值 |
 | --- | --- |
 | 最新提交 | `a50e0a0` docs(交接): 新增《RTLCockpit 开发进度与交接》 |
-| 最近门禁 | **8 PASS / 0 FAIL / 0 SKIP**，构建号 `2611180716`（状态机图几何修复 R56 + 去掉明细清单 R57 + 自动仿真 P2b：只读 LCOV + 热图 + 未覆盖行跳转，见 `测试记录.md` 第 67 条；产物 `regression/artifacts/20261021-172134`） |
-| 断言下限（`regression/baseline.json`）| `smokeMin 893` / `smokeStaticMin 875` / `uiAssertMin 595` / `coreAssertMin 13`（2026-11-18 状态机图收尾后按纪律上调）· 红线新增 **IN-13**（shell 语法自检） |
+| 最近门禁 | **8 PASS / 0 FAIL / 0 SKIP**，构建号 `2611180745`（状态机图 R58：条件画在图上 + 右侧专用列 + 自动仿真 P2b：只读 LCOV + 热图 + 未覆盖行跳转，见 `测试记录.md` 第 67 条；产物 `regression/artifacts/20261021-172134`） |
+| 断言下限（`regression/baseline.json`）| `smokeMin 896` / `smokeStaticMin 875` / `uiAssertMin 601` / `coreAssertMin 13`（2026-11-18 状态机图 R58 后按纪律上调）· 红线新增 **IN-13**（shell 语法自检） |
 | 真实工程基线 | **2026-10-21 重立**：`modules 70 / instances 248 / nodes 1288 / signals 3649 / snippets 10358 / portSnippets 1213`，摘要 `d2b487de` / `54a5d651`（口径＝无命令行宏）。⚠ 工程仍在活跃开发，基线会随你改 RTL 漂移（见 测试记录 第 66/67 条与夜间 P0-5 议题） |
 | 工作区 | **有未提交改动**（夜间任务那一版；`git status` 确认后再接手）|
 | 夜间调度 | DSH 宿主级 `daily 23:00 Asia/Shanghai` 已建（`schedule-2a431174-…`）；执行器 `rtlcockpit/scripts/night-run.sh`；产物 `.rtlcockpit/night/<UTC日期>/`（gitignore） |

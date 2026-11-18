@@ -27,11 +27,9 @@ const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n -
 export function FsmDiagram(props: FsmDiagramProps) {
   const { fsm, highlight, reason, onReveal } = props
   const hi = new Set(highlight)
-  // 几何全部来自纯函数（core/fsm.ts）：布局能否"不压字"由冒烟断言守住（R56）
   const geo = fsmDiagramGeometry(fsm)
-  const w = geo.width
-  const h = geo.height
   const pos = new Map(geo.boxes.map(b => [b.name, b]))
+  const clipCond = (t: string, n = 26): string => clip(t, n)
 
   return (
     <div className="fsm-section" data-testid="fsm-section">
@@ -47,37 +45,50 @@ export function FsmDiagram(props: FsmDiagramProps) {
         {fsm.resetState && <> ｜ 复位进入 <code>{fsm.resetState}</code></>}
       </div>
 
-      <svg className="fsm-svg" data-testid="fsm-diagram" width={w} height={h}
-           viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`${fsm.stateVar} 状态机`}>
-        {geo.edges.map(a => {
-          const edge = fsm.edges[a.index - 1]
-          const fromBox = pos.get(a.from)
-          const toBox = pos.get(a.to)
-          if (!fromBox || !toBox) return null
-          const ax = fromBox.x + fromBox.w / 2
-          const ay = fromBox.y + fromBox.h
-          const bx = toBox.x + toBox.w / 2
-          const by = toBox.y
-          const strong = hi.has(a.from) || hi.has(a.to)
-          return (
-            <g key={`${a.from}-${a.to}-${a.index}`} data-testid={`fsm-edge-${a.from}-${a.to}`}
-               className={`fsm-edge${strong ? ' strong' : ''}`}>
-              <title>{`#${a.index} ${a.from} → ${a.to}：${edge?.cond ?? ''}（第 ${edge?.line ?? '?'} 行）`}</title>
-              <path d={`M ${ax} ${ay} Q ${a.ctrlX} ${a.ctrlY} ${bx} ${by - 2}`} fill="none"
-                    strokeWidth={strong ? 1.8 : 1} opacity={strong ? 0.95 : 0.45}
-                    markerEnd="url(#fsm-arrow)" />
-              {/* 编号圆点：只放序号，条件文字在下方清单里（这里放文字必然和框/别的文字重叠） */}
-              <circle cx={a.labelX} cy={a.labelY} r="7.5" className="fsm-edge-badge" opacity={strong ? 0.95 : 0.6} />
-              <text x={a.labelX} y={a.labelY + 3.2} fontSize="9" textAnchor="middle"
-                    className="fsm-edge-badge-txt">{a.index}</text>
-            </g>
-          )
-        })}
+      <svg className="fsm-svg" data-testid="fsm-diagram" width={geo.width} height={geo.height}
+           viewBox={`0 0 ${geo.width} ${geo.height}`} role="img" aria-label={`${fsm.stateVar} 状态机`}>
         <defs>
           <marker id="fsm-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
             <path d="M 0 0 L 8 4 L 0 8 z" fill="#5a6b7a" />
           </marker>
         </defs>
+
+        {/* 边：正交折线（每条边独占一条 lane，箭头指向目标框沿外 2px） */}
+        {geo.edges.map(a => {
+          const strong = hi.has(a.from) || hi.has(a.to)
+          const d = a.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ')
+          return (
+            <path key={`p-${a.from}-${a.to}-${a.index}`} className={`fsm-path${strong ? ' strong' : ''}`}
+                  d={d} fill="none" strokeWidth={strong ? 1.9 : 1.2} opacity={strong ? 0.95 : 0.55}
+                  markerEnd="url(#fsm-arrow)" data-testid={`fsm-edge-${a.from}-${a.to}`} />
+          )
+        })}
+
+        {/* 引线：从 lane/gutter 连到右侧条件列（细虚线，不遮主线） */}
+        {geo.edges.map(a => {
+          if (!a.lead || a.lead.length < 2) return null
+          const d = a.lead.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ')
+          return <path key={`lead-${a.from}-${a.to}-${a.index}`} className="fsm-lead" d={d}
+                       fill="none" strokeWidth="0.8" strokeDasharray="2 2" opacity="0.6" />
+        })}
+
+        {/* 条件标签：统一放**右侧专用列**（与框/线都不相交，所以线/箭头永远不会被字盖住） */}
+        {geo.edges.map(a => {
+          const edge = fsm.edges[a.index - 1]
+          const strong = hi.has(a.from) || hi.has(a.to)
+          return (
+            <g key={`l-${a.from}-${a.to}-${a.index}`} className={`fsm-edge-label${strong ? ' strong' : ''}`}
+               data-testid={`fsm-edge-label-${a.from}-${a.to}`} style={{ cursor: onReveal ? 'pointer' : 'default' }}
+               onClick={() => { if (edge && onReveal) onReveal(edge.line) }}>
+              <title>{`${a.from} → ${a.to}：${edge?.cond ?? ''}（第 ${edge?.line ?? '?'} 行，点击跳源码）`}</title>
+              <rect x={a.labelX} y={a.labelY} width={a.labelW} height={a.labelH} rx="3" />
+              <text x={a.labelX + 4} y={a.labelY + 11} fontSize="9">
+                {clip(`${a.from}→${a.to} ${edge?.cond ?? ''}`, 26)}
+              </text>
+            </g>
+          )
+        })}
+
         {geo.boxes.map(b => {
           const isHi = hi.has(b.name)
           const isReset = fsm.resetState === b.name
@@ -87,39 +98,16 @@ export function FsmDiagram(props: FsmDiagramProps) {
                data-testid={`fsm-state-${b.name}`} onClick={() => onReveal?.(state?.line ?? 0)}
                style={{ cursor: onReveal ? 'pointer' : 'default' }}>
               <title>{`${b.name}${state?.value ? ` = ${state.value}` : ''}（第 ${state?.line ?? '?'} 行）`}</title>
-              {/* 复位标记放在框**外面上方**：放框内会和状态名压在一起 */}
-              {isReset && (
-                <text x={b.x + 2} y={b.y - 5} fontSize="8.5" className="fsm-reset-tag">复位</text>
-              )}
+              {isReset && <text x={b.x + 2} y={b.y - 5} fontSize="8.5" className="fsm-reset-tag">复位</text>}
               <rect x={b.x} y={b.y} width={b.w} height={b.h} rx="6" />
-              <text x={b.x + b.w / 2} y={b.y + b.h / 2 + 4} textAnchor="middle" fontSize="11">
-                {clip(b.name, 20)}
-              </text>
+              <text x={b.x + b.w / 2} y={b.y + b.h / 2 + 4} textAnchor="middle" fontSize="11">{clip(b.name, 20)}</text>
             </g>
           )
         })}
       </svg>
 
-      {fsm.edges.length > 0 && (
-        <div className="fsm-edges" data-testid="fsm-edge-list">
-          {fsm.edges.map((e, i) => (
-            <div className={`fsm-edge-row${hi.has(e.from) || hi.has(e.to) ? ' strong' : ''}`}
-                 key={`${e.from}-${e.to}-${i}`} data-testid={`fsm-edge-row-${e.from}-${e.to}`}>
-              <span className="fsm-edge-idx">#{i + 1}</span>
-              <code>{e.from}</code>
-              <span className="fsm-arrow-txt">→</span>
-              <code>{e.to}</code>
-              <span className="fsm-cond" title={e.cond}>{clip(e.cond, 60)}</span>
-              <button className="fsm-line" onClick={() => onReveal?.(e.line)} title="跳到源码">L{e.line}</button>
-            </div>
-          ))}
-        </div>
-      )}
-
       {fsm.warnings.length > 0 && (
-        <div className="fsm-warn" data-testid="fsm-warnings">
-          ⚠ {fsm.warnings.join('；')}
-        </div>
+        <div className="fsm-warn" data-testid="fsm-warnings">⚠ {fsm.warnings.join('；')}</div>
       )}
     </div>
   )

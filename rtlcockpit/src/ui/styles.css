@@ -1317,3 +1317,11 @@ pre.signal-snippet-code mark.sig-hit-token {
 .fsm-edge-badge-txt { fill: #33475b; font-family: ui-monospace, monospace; pointer-events: none; }
 .fsm-reset-tag { fill: #b06a00; }
 .fsm-edge-idx { color: #3d7fc4; font-family: ui-monospace, monospace; font-size: 10.5px; min-width: 20px; }
+/* 状态机图：迁移条件标签（白色底衬放在行间带里，2026-11-18，R58） */
+.fsm-edge-label rect { fill: #fff; stroke: #c8d3de; stroke-width: 0.8; opacity: 0.95; }
+.fsm-edge-label text { fill: #44586b; font-family: ui-monospace, monospace; }
+.fsm-edge-label.strong rect { fill: #eef7ff; stroke: #7fb0dd; }
+.fsm-edge-label.strong text { fill: #1f4e79; font-weight: 600; }
+.fsm-path.strong { stroke: #3d7fc4; }
+.fsm-path { stroke: #5a6b7a; }
+.fsm-lead { stroke: #9fb0c2; }

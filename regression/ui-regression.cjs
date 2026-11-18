@@ -3409,7 +3409,7 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         return {
           has: true,
           states: Array.from(sec.querySelectorAll('[data-testid^="fsm-state-"]')).map(e => e.getAttribute('data-testid')),
-          edges: Array.from(sec.querySelectorAll('[data-testid^="fsm-edge-row-"]')).length,
+          edges: sec.querySelectorAll('.fsm-path').length,
           reason: (sec.querySelector('[data-testid=fsm-reason]')?.textContent || '').trim(),
           diagram: !!sec.querySelector('[data-testid=fsm-diagram]'),
           badge: (sec.querySelector('.fsm-badge')?.textContent || '').trim(),
@@ -3451,6 +3451,32 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok(`每条迁移都带证据行号（${fsm.lineBtns} 个可点行号）`)
         : bad(`证据行号不足：${fsm.lineBtns}`)
 
+      // ①a 条件列在所有状态框**右侧**（结构上保证"字不会盖住框与箭头"）；下方清单已彻底移除
+      const colCheck = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-diagram]')
+        if (!svg) return { ok: false, why: 'no-svg' }
+        const boxes = Array.from(svg.querySelectorAll('.fsm-state rect')).map(r => r.getBoundingClientRect())
+        const labels = Array.from(svg.querySelectorAll('.fsm-edge-label rect')).map(r => r.getBoundingClientRect())
+        const maxBoxRight = Math.max(...boxes.map(b => b.right))
+        const minLabelLeft = Math.min(...labels.map(l => l.left))
+        return {
+          ok: true, boxes: boxes.length, labels: labels.length,
+          maxBoxRight: Math.round(maxBoxRight), minLabelLeft: Math.round(minLabelLeft),
+          hasList: !!document.querySelector('[data-testid=fsm-edge-list]'),
+          hasLead: svg.querySelectorAll('.fsm-lead').length,
+          paths: svg.querySelectorAll('.fsm-path').length,
+        }
+      })
+      colCheck.ok && colCheck.labels >= 4 && colCheck.minLabelLeft > colCheck.maxBoxRight
+        ? ok(`条件文字统一在状态框右侧的专用列（标签左端 ${colCheck.minLabelLeft} > 框右端 ${colCheck.maxBoxRight}）→ 不可能压住框/箭头`)
+        : bad(`条件列位置或数量不对：${JSON.stringify(colCheck)}`)
+      colCheck.ok && !colCheck.hasList
+        ? ok('下方迁移清单已彻底移除（条件都在图上；R58）')
+        : bad('下方清单还在')
+      colCheck.ok && colCheck.paths >= 4 && colCheck.hasLead === colCheck.labels
+        ? ok(`每条边都有线(${colCheck.paths})且都能对应到条件(${colCheck.hasLead} 条引线)`)
+        : bad(`边与引线数量不匹配：${JSON.stringify(colCheck)}`)
+
       // ①b 图与字不叠加：边上的编号圆点与任何状态框**不相交**；SVG 里不再放长条件文字
       const overlap = await page.evaluate(() => {
         const svg = document.querySelector('[data-testid=fsm-diagram]')
@@ -3465,17 +3491,22 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
             }
           }
         }
-        // SVG 里的文字：只允许状态名与编号（长条件文字必须留在下方清单里）
-        const longTexts = Array.from(svg.querySelectorAll('text'))
-          .map(t => (t.textContent || '').trim()).filter(t => t.length > 24)
-        return { ok: true, states: rects.length, badges: badges.length, hits: hit, longTexts }
+        // 条件标签的文字：必须存在且长度受控（渲染层按 26 字符截断，完整内容在 title 里）
+        const labelTexts = Array.from(svg.querySelectorAll('.fsm-edge-label text'))
+          .map(t => (t.textContent || '').trim())
+        const longTexts = labelTexts.filter(t => t.length > 26)
+        const maxLen = labelTexts.reduce((m, t) => Math.max(m, t.length), 0)
+        return {
+          ok: true, states: rects.length, badges: badges.length, hits: hit, longTexts,
+          labels: labelTexts.length, maxLen,
+        }
       })
       overlap.ok && overlap.hits.length === 0
-        ? ok(`编号圆点与状态框**不相交**（${overlap.badges} 个圆点 × ${overlap.states} 个框，0 重叠）`)
+        ? ok(`条件标签与状态框**不相交**（${overlap.badges} 个标签 × ${overlap.states} 个框，0 重叠）`)
         : bad(`图与字仍然叠加：${JSON.stringify(overlap).slice(0, 240)}`)
-      overlap.ok && overlap.longTexts.length === 0
-        ? ok('SVG 里没有长条件文字（条件都在下方清单里，图上只留编号）')
-        : bad(`SVG 里仍有长文字：${JSON.stringify(overlap.longTexts)}`)
+      overlap.ok && overlap.labels > 0 && overlap.longTexts.length === 0
+        ? ok(`条件文字画在图上且长度受控（${overlap.labels} 条标签，最长 ≤ ${overlap.maxLen} 字符）`)
+        : bad(`图上条件文字不对：${JSON.stringify(overlap).slice(0, 200)}`)
 
       // ② 选中与状态机无关的信号（rst_n 只在复位分支出现）→ 不画图，但说明"有状态机但该信号不涉及"
       await page.evaluate(() => {

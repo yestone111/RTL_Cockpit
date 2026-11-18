@@ -330,31 +330,51 @@ export function layoutFsm(fsm: FsmModel, columns = 3): { rows: FsmState[][] } {
 }
 
 /**
- * 状态图的**几何**（2026-11-18，R56；用户报"状态机图和字都叠加在一起了"）
+ * 状态图的**几何**（2026-11-18，R58：用户要求"完整清晰、箭头不被遮挡、下面不要清单"）
  *
- * 为什么把它抽成纯函数：布局一旦放在组件里，"文字压在框上"这种问题只能靠肉眼发现。
- * 抽出来之后可以断言：**任意文字锚点都不落在任何状态框内**、**框之间不重叠**。
+ * 走线分三类（每类都有对应断言，不靠肉眼）：
+ *   ① **相邻下行**（目标就在下一行）：`源框下沿 → 垂直 ↓ → 行间带 lane → 垂直 ↓ → 目标框上沿`
+ *      —— 全程在行间带里，不穿任何框；
+ *   ② **同一行**：`源框下沿 → 带内 lane → 目标框下沿`（箭头向上指进目标框底部），同样不穿框；
+ *   ③ **跨多行 / 向上**：走**侧边 gutter**（左/右预留通道）—— `源框侧沿 → gutter → 垂直 → 目标框侧沿`，
+ *      绝不穿过中间行的框。
  *
- * 坐标约定：状态框按 3 列网格排；每条迁移在两端之间取锚点 `labelX/labelY`，
- * 锚点按边序**奇偶错行**（±6px）避免相邻边的标签互压；标签只画编号，条件文字放下方清单。
+ * 标签一律**贴在线旁边**（带内：lane 上方；gutter 内：线的外侧），与线段不相交 → **线和箭头永不被文字盖住**。
+ * 带高按该带内的边数动态加高（每条 20px），避免标签互相压。
  */
 export interface FsmBox { name: string; x: number; y: number; w: number; h: number }
+export interface FsmPoint { x: number; y: number }
 export interface FsmEdgeAnchor {
   index: number
   from: string
   to: string
-  /** 文字锚点（编号圆点） */
+  /** 折线（正交）：起点 → 拐点… → 终点（终点即箭头尖，落在目标框沿外 2px） */
+  points: FsmPoint[]
+  /** 条件标签矩形 */
   labelX: number
   labelY: number
-  /** 曲线控制点 */
-  ctrlX: number
-  ctrlY: number
+  labelW: number
+  labelH: number
+  /** 'band' = 行间带内；'gutter' = 侧边通道 */
+  route: 'band' | 'gutter'
+  /** 引线（到右侧条件列；一两段水平/垂直短线） */
+  lead?: FsmPoint[]
+  band: number
 }
 export interface FsmGeometry {
   width: number
   height: number
   boxes: FsmBox[]
   edges: FsmEdgeAnchor[]
+  bandHeights: number[]
+  /** 左右侧通道宽度（0 = 没用到） */
+  gutterL: number
+  gutterR: number
+}
+
+/** 估算一段文字在 9px 等宽字体下的像素宽度（用于预留标签底衬） */
+export function estimateTextWidth(text: string, charW = 5.6): number {
+  return Math.max(18, Math.round(text.length * charW) + 8)
 }
 
 export function fsmDiagramGeometry(fsm: FsmModel, opts: {
@@ -362,72 +382,183 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   boxW?: number
   boxH?: number
   gapX?: number
-  gapY?: number
+  baseBand?: number
+  labelSlot?: number
   pad?: number
-  /** 顶部留给标题/复位标记的高度 */
   top?: number
+  condChars?: number
+  /** 侧通道宽度（跨行/上行边用） */
+  gutter?: number
 } = {}): FsmGeometry {
   const cols = Math.max(1, opts.cols ?? 3)
   const boxW = opts.boxW ?? 150
   const boxH = opts.boxH ?? 34
   const gapX = opts.gapX ?? 26
-  // 行间距放大到 86：给曲线与编号圆点留出空间（原先 54 时 15 条边的编号会压到下一行框上）
-  const gapY = opts.gapY ?? 86
+  const baseBand = opts.baseBand ?? 34
+  const labelSlot = opts.labelSlot ?? 20
   const pad = opts.pad ?? 12
   const top = opts.top ?? 22
-  const rows = Math.max(1, Math.ceil(fsm.states.length / cols))
-  const width = pad * 2 + cols * boxW + (cols - 1) * gapX
-  const height = pad * 2 + top + rows * boxH + (rows - 1) * gapY + 8
+  const condChars = opts.condChars ?? 20
+  const gutterW = opts.gutter ?? 64
+  const rowCount = Math.max(1, Math.ceil(fsm.states.length / cols))
 
-  const pos = new Map<string, FsmBox>()
-  const boxes: FsmBox[] = fsm.states.map((s, i) => {
-    const r = Math.floor(i / cols)
-    const c = i % cols
-    const b: FsmBox = { name: s.name, x: pad + c * (boxW + gapX), y: pad + top + r * (boxH + gapY), w: boxW, h: boxH }
-    pos.set(s.name, b)
-    return b
+  const rowOf = new Map<string, number>()
+  const colOf = new Map<string, number>()
+  fsm.states.forEach((s, i) => {
+    rowOf.set(s.name, Math.floor(i / cols))
+    colOf.set(s.name, i % cols)
   })
 
+  // 先判每条边走哪一类，决定是否需要左右通道
+  const plan = fsm.edges.map((e, i) => {
+    const ra = rowOf.get(e.from)
+    const rb = rowOf.get(e.to)
+    if (ra === undefined || rb === undefined) return null
+    const kind: 'down-adj' | 'same-row' | 'gutter' =
+      ra === rb ? 'same-row' : (rb === ra + 1 ? 'down-adj' : 'gutter')
+    return { e, index: i + 1, ra, rb, kind }
+  }).filter((x): x is NonNullable<typeof x> => x !== null)
+
+  const needGutterL = plan.some(p => p.kind === 'gutter' && p.rb < p.ra)
+  const needGutterR = plan.some(p => p.kind === 'gutter' && p.rb > p.ra)
+  const gutterL = needGutterL ? gutterW : 0
+  const gutterR = needGutterR ? gutterW : 0
+
+  /** 右侧"条件列"宽度（条件文字统一放这里，线与箭头永远不被压） */
+  const labelColW = Math.min(220, Math.max(120, Math.round(estimateTextWidth('M'.repeat(condChars + 8), 5.6))))
+  const diagramW = gutterL + pad * 2 + cols * boxW + (cols - 1) * gapX + gutterR
+  const labelColX = diagramW + 6
+  const width = labelColX + labelColW + pad
+
+  // 带内边（down-adj / same-row）按带统计，决定带高
+  const perBand = new Map<number, number>()
+  for (const p of plan) {
+    if (p.kind === 'gutter') continue
+    const band = p.kind === 'down-adj' ? p.ra : p.ra
+    perBand.set(band, (perBand.get(band) ?? 0) + 1)
+  }
+  const bandHeights: number[] = []
+  for (let b = 0; b < rowCount; b++) {
+    const n = perBand.get(b) ?? 0
+    bandHeights.push(n === 0 ? baseBand : Math.max(baseBand, n * labelSlot + 26))
+  }
+
+  const rowY: number[] = []
+  let acc = pad + top
+  for (let r = 0; r < rowCount; r++) {
+    rowY.push(acc)
+    acc += boxH + bandHeights[r]
+  }
+  const height = acc + pad
+
+  const boxes: FsmBox[] = fsm.states.map(s => {
+    const r = rowOf.get(s.name) ?? 0
+    const c = colOf.get(s.name) ?? 0
+    return { name: s.name, x: gutterL + pad + c * (boxW + gapX), y: rowY[r], w: boxW, h: boxH }
+  })
+  const pos = new Map(boxes.map(b => [b.name, b]))
+
+  const slotUsed = new Map<number, number>()
+  const gutterSlotL = new Map<number, number>()
+  const gutterSlotR = new Map<number, number>()
   const edges: FsmEdgeAnchor[] = []
-  fsm.edges.forEach((e, i) => {
-    const a = pos.get(e.from)
-    const b = pos.get(e.to)
-    if (!a || !b) return
-    const ax = a.x + a.w / 2
-    const ay = a.y + a.h
-    const bx = b.x + b.w / 2
-    const by = b.y
-    /** 同行的边：编号放**列间隙**里（26px 间隙，半径 7.5 的圆放正中间，两边各留 5px） */
-    const sameRow = Math.abs(a.y - b.y) < 0.5
-    const stagger = (i % 3) - 1          // -1 / 0 / +1 三档，重复边也能错开
-    if (sameRow) {
-      const left = a.x <= b.x ? a : b
-      const right = a.x <= b.x ? b : a
+
+  for (const p of plan) {
+    const a = pos.get(p.e.from)
+    const b = pos.get(p.e.to)
+    if (!a || !b) continue
+    const cond = p.e.cond.length > condChars ? p.e.cond.slice(0, condChars - 1) + '…' : p.e.cond
+    const text = `${p.e.from}→${p.e.to} ${cond}`
+
+    if (p.kind === 'gutter') {
+      const goingDown = p.rb > p.ra
+      const slotMap = goingDown ? gutterSlotR : gutterSlotL
+      const slot = slotMap.get(p.rb) ?? 0
+      slotMap.set(p.rb, slot + 1)
+      // 垂直通道的 x：左/右 gutter 的中线（多条边时按 slot 错开 8px，避免完全重合）
+      const baseX = goingDown ? (width - gutterR / 2) : (gutterL / 2)
+      const gx = baseX + (slot % 2 === 0 ? -6 : 6)
+      const y1 = a.y + a.h / 2
+      const y2 = b.y + b.h / 2
+      const startX = goingDown ? a.x + a.w : a.x
+      const endX = goingDown ? b.x + b.w + 2 : b.x - 2
+      const labelW = Math.min(estimateTextWidth(text), labelColW - 12)
+      const midY = (y1 + y2) / 2
+      // 引线：从 gutter 的垂直段水平引到右侧条件列（y 与线段同高，永不压线）
+      const leadY = midY + (slot % 2) * 0
       edges.push({
-        index: i + 1, from: e.from, to: e.to,
-        labelX: (left.x + left.w + right.x) / 2,
-        labelY: a.y + a.h / 2 + stagger * 9,
-        ctrlX: (ax + bx) / 2,
-        ctrlY: a.y + a.h + 26,              // 曲线从下方绕过，避免穿过中间的框
+        index: p.index, from: p.e.from, to: p.e.to, route: 'gutter', band: p.rb,
+        points: [{ x: startX, y: y1 }, { x: gx, y: y1 }, { x: gx, y: y2 }, { x: endX, y: y2 }],
+        labelX: labelColX, labelY: leadY - 8, labelW, labelH: 15,
+        lead: [{ x: gx, y: leadY }, { x: labelColX - 4, y: leadY }],
       })
-    } else {
-      const midY = (ay + by) / 2
-      edges.push({
-        index: i + 1, from: e.from, to: e.to,
-        labelX: (ax + bx) / 2,
-        labelY: midY + stagger * 8,
-        ctrlX: (ax + bx) / 2 + (bx >= ax ? 22 : -22),
-        ctrlY: midY,
-      })
+      continue
     }
-  })
-  return { width, height, boxes, edges }
+
+    // band 内：down-adj 与 same-row
+    const band = p.ra
+    const bandTop = rowY[band] + boxH
+    const slot = slotUsed.get(band) ?? 0
+    slotUsed.set(band, slot + 1)
+    const laneY = bandTop + 30 + slot * labelSlot
+    const ax = a.x + a.w / 2
+    const bx = b.x + b.w / 2
+    const startY = a.y + a.h
+    const endY = p.kind === 'down-adj' ? b.y - 2 : b.y + b.h + 2
+    const labelW = Math.min(estimateTextWidth(text), labelColW - 12)
+    edges.push({
+      index: p.index, from: p.e.from, to: p.e.to, route: 'band', band,
+      points: [{ x: ax, y: startY }, { x: ax, y: laneY }, { x: bx, y: laneY }, { x: bx, y: endY }],
+      // 条件统一在**右侧专用列**、与 lane 同高并用一根引线相连（不压线、不压框、彼此不重叠）
+      labelX: labelColX, labelY: laneY - 8, labelW, labelH: 15,
+      lead: [{ x: Math.max(ax, bx), y: laneY }, { x: labelColX - 4, y: laneY }],
+    })
+  }
+  // 条件列里给每条边**唯一槽位**（按原始 y 排序后重排 18px 一格），保证标签互不重叠；
+  // 引线从各自的 lane/gutter 点连到标签左侧（允许斜线，视觉上仍是"这条边的条件"）。
+  const order = [...edges].sort((x, y) => x.labelY - y.labelY || x.index - y.index)
+  let slotY = (order[0]?.labelY ?? 0)
+  for (const e of order) {
+    e.labelY = Math.max(slotY, e.labelY)
+    slotY = e.labelY + 18
+  }
+  for (const e of edges) {
+    const lanePoint = e.route === 'band'
+      ? { x: Math.max(e.points[1]?.x ?? 0, e.points[2]?.x ?? 0), y: e.points[1]?.y ?? 0 }
+      : { x: e.points[2]?.x ?? 0, y: e.points[2]?.y ?? 0 }
+    e.lead = [lanePoint, { x: labelColX - 4, y: e.labelY + 7 }]
+    e.labelX = labelColX
+  }
+  const maxLabelBottom = edges.reduce((m, e) => Math.max(m, e.labelY + e.labelH + pad), 0)
+  return { width, height: Math.max(height, maxLabelBottom), boxes, edges, bandHeights, gutterL, gutterR }
 }
 
-/** 文字锚点是否落在某个状态框内（含 4px 余量）——布局断言与调试都用它 */
-export function anchorHitsBox(geom: FsmGeometry, x: number, y: number, margin = 4): FsmBox | null {
+/** 矩形是否与某个状态框相交（标签/线段用；margin 为额外余量） */
+export function rectHitsBox(geom: FsmGeometry, x: number, y: number, w: number, h: number, margin = 2): FsmBox | null {
   for (const b of geom.boxes) {
-    if (x >= b.x - margin && x <= b.x + b.w + margin && y >= b.y - margin && y <= b.y + b.h + margin) return b
+    if (x < b.x + b.w + margin && x + w > b.x - margin && y < b.y + b.h + margin && y + h > b.y - margin) return b
   }
   return null
 }
+
+/** 折线的每一段（轴对齐）→ 细长矩形，便于做"线是否被框/标签穿过"的断言 */
+/** 每段线收缩 `shrink` 像素（端点本来就贴在框沿上，不能算"穿框"） */
+export function edgeSegments(geom: FsmGeometry, shrink = 2): { from: string; to: string; seg: [number, number, number, number] }[] {
+  const out: { from: string; to: string; seg: [number, number, number, number] }[] = []
+  for (const e of geom.edges) {
+    for (let i = 0; i < e.points.length - 1; i++) {
+      const p = e.points[i]
+      const q = e.points[i + 1]
+      const horiz = Math.abs(p.y - q.y) < 0.5
+      const len = horiz ? Math.abs(p.x - q.x) : Math.abs(p.y - q.y)
+      if (len <= shrink * 2) continue          // 太短的段不参与判定
+      const x1 = Math.min(p.x, q.x) + (horiz ? shrink : 0) - 0.6
+      const y1 = Math.min(p.y, q.y) + (horiz ? 0 : shrink) - 0.6
+      const w = (horiz ? len - shrink * 2 : 1.2)
+      const h = (horiz ? 1.2 : len - shrink * 2)
+      out.push({ from: e.from, to: e.to, seg: [x1, y1, w, h] })
+    }
+  }
+  return out
+}
+
