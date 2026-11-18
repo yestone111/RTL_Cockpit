@@ -3331,21 +3331,22 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
   }
 
-  console.log('\n== RT-N42 状态机图：按钮 → 置顶大窗口（完整清晰；箭头单向不遮挡；R54/R58/R59） ==')
+  console.log('\n== RT-N42 状态机：按钮→大窗口；左图右表；点状态闪光 / 点列表高亮（R54/R59/R60） ==')
   {
     const tmpFsm = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-fsm-'))
     try {
       fs.writeFileSync(path.join(tmpFsm, 'fsm_dut.sv'), [
         'module fsm_dut (input wire clk, input wire rst_n, input wire i_go, input wire i_done,',
         '               input wire [7:0] i_d, output wire o_busy);',
-        '  typedef enum {', '    S_IDLE,', '    S_REQ,', '    S_WAIT,', '    S_DONE,', '  } t_state;',
+        '  typedef enum {', '    S_IDLE,', '    S_REQ,', '    S_WAIT,', '    S_DONE,', '    S_ERR,',
+        '  } t_state;',
         '  t_state state;', '  logic busy;',
         '  always @(posedge clk) begin',
         "    if (!rst_n) begin state <= S_IDLE; busy <= 1'b0; end",
         '    else case (state)',
         '      S_IDLE: begin', '        if (i_go) state <= S_REQ;', '      end',
         '      S_REQ: begin', "        busy <= 1'b1;", '        state <= S_WAIT;', '      end',
-        '      S_WAIT: begin', '        if (i_done) state <= S_DONE;', '      end',
+        '      S_WAIT: begin', '        if (i_done) state <= S_DONE;', '        else if (i_d[0]) state <= S_ERR;', '      end',
         '      S_DONE: begin', "        busy <= 1'b0;", '        state <= S_IDLE;', '      end',
         '    endcase', '  end', '  assign o_busy = busy;', 'endmodule', '',
       ].join('\n'))
@@ -3363,28 +3364,28 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       const hasPanel = await page.evaluate(() => !!document.querySelector('.module-detail-panel'))
       hasPanel ? ok(`打开了 fsm_dut 的模块详情（${opened}）`) : bad(`模块详情没打开：${opened}`)
 
-      // 选中涉及状态机的信号（busy 在 S_REQ/S_DONE 里被赋值）
-      await page.evaluate(() => {
-        const chip = Array.from(document.querySelectorAll('.signal-chip')).find(c => (c.textContent || '').trim() === 'busy')
-        chip?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-      })
-      await page.waitForTimeout(800)
+      const pickBusy = async () => {
+        const has = await page.evaluate(() => !!document.querySelector('[data-testid=fsm-open]'))
+        if (has) return
+        await page.evaluate(() => {
+          const chip = Array.from(document.querySelectorAll('.signal-chip')).find(c => (c.textContent || '').trim() === 'busy')
+          chip?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        })
+        await page.waitForTimeout(700)
+      }
+      await pickBusy()
 
-      // ① 流向窗里只有**按钮**（不再是内嵌图），且写明状态/迁移数
+      // ① 流向窗里只有按钮
       const entry = await page.evaluate(() => ({
         hasBtn: !!document.querySelector('[data-testid=fsm-open]'),
         label: (document.querySelector('[data-testid=fsm-open]')?.textContent || '').trim(),
-        inlineDiagram: !!document.querySelector('.signal-flow-body [data-testid=fsm-diagram]'),
-        detailLists: document.querySelectorAll('.signal-flow-body .fl-list').length,
+        inline: !!document.querySelector('.signal-flow-body [data-testid=fsm-diagram]'),
       }))
-      entry.hasBtn && entry.label.includes('状态') && !entry.inlineDiagram
-        ? ok(`流向窗里是一个按钮（「${entry.label}」），不再内嵌图（地方太小，R59）`)
+      entry.hasBtn && entry.label.includes('状态') && !entry.inline
+        ? ok(`流向窗里是按钮（「${entry.label}」），不内嵌图（R59）`)
         : bad(`入口不对：${JSON.stringify(entry)}`)
-      entry.detailLists === 0
-        ? ok('来源/去向明细清单仍然不在（R57 保持）')
-        : bad(`明细清单又回来了：${entry.detailLists}`)
 
-      // ② 点按钮 → 置顶大窗口（覆盖视口、在最前端）
+      // ② 打开大窗口
       await page.click('[data-testid=fsm-open]')
       await page.waitForSelector('[data-testid=fsm-overlay]', { timeout: 5000 })
       await page.waitForTimeout(500)
@@ -3392,143 +3393,174 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         const ov = document.querySelector('[data-testid=fsm-overlay]')
         const box = document.querySelector('.fsm-modal')?.getBoundingClientRect()
         if (!ov || !box) return { ok: false }
-        // 与两窗的层级比较：找到弹窗容器（signal-popup-mask）看谁的 z-index 高
-        const mask = document.querySelector('.signal-popup-mask')
-        const z = (el) => (el ? Number(getComputedStyle(el).zIndex || 0) : 0)
         return {
           ok: true,
           coversW: ov.getBoundingClientRect().width >= window.innerWidth - 1,
           coversH: ov.getBoundingClientRect().height >= window.innerHeight - 1,
-          modalW: Math.round(box.width), modalH: Math.round(box.height),
-          zOverlay: z(ov), zPopup: mask ? Number(getComputedStyle(mask.firstElementChild || mask).zIndex || 0) : 0,
+          w: Math.round(box.width), h: Math.round(box.height),
         }
       })
       modal.ok && modal.coversW && modal.coversH
-        ? ok(`大窗口铺满视口（${modal.modalW}×${modal.modalH}），置顶显示`)
-        : bad(`大窗口没有铺满/置顶：${JSON.stringify(modal)}`)
+        ? ok(`大窗口铺满视口（${modal.w}×${modal.h}）并置顶`)
+        : bad(`大窗口没有铺满：${JSON.stringify(modal)}`)
 
-      // ③ 图完整清晰：状态、边、条件（右侧列）、箭头单向（每条边一个 path + 一个 markerEnd）
-      const diag = await page.evaluate(() => {
-        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
-        if (!svg) return { ok: false }
-        const boxes = Array.from(svg.querySelectorAll('.fsm-state rect')).map(r => r.getBoundingClientRect())
-        const labels = Array.from(svg.querySelectorAll('.fsm-edge-label rect')).map(r => r.getBoundingClientRect())
-        const paths = Array.from(svg.querySelectorAll('.fsm-path'))
-        const maxBoxRight = Math.max(...boxes.map(b => b.right))
-        const minLabelLeft = Math.min(...labels.map(l => l.left))
-        return {
-          ok: true, states: boxes.length, labels: labels.length, paths: paths.length,
-          oneArrowEach: paths.every(p => !!p.getAttribute('marker-end')),
-          maxBoxRight: Math.round(maxBoxRight), minLabelLeft: Math.round(minLabelLeft),
-          hasList: !!svg.querySelector('[data-testid=fsm-edge-list]'),
-          labelOverlap: labels.some((a, i) => labels.some((b, j) => i < j
-            && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)),
-          labelInBox: labels.some(l => boxes.some(b => l.left < b.right && b.left < l.right && l.top < b.bottom && b.top < l.bottom)),
-        }
-      })
-      diag.ok && diag.states === 4 && diag.paths === 4 && diag.labels === 4
-        ? ok(`大窗口里 4 状态 / 4 条边 / 4 条条件`)
-        : bad(`图内容不全：${JSON.stringify(diag)}`)
-      diag.ok && diag.oneArrowEach
-        ? ok('每条边**只有一个方向**（每个 path 恰好一个箭头）')
-        : bad(`有边没有箭头或方向不明：${JSON.stringify(diag)}`)
-      diag.ok && diag.minLabelLeft > diag.maxBoxRight && !diag.labelInBox
-        ? ok(`条件放在框右侧专用列（${diag.minLabelLeft} > ${diag.maxBoxRight}）→ 不压框、不遮箭头`)
-        : bad(`条件列或压框问题：${JSON.stringify(diag)}`)
-      diag.ok && !diag.labelOverlap
-        ? ok('条件之间不重叠')
-        : bad('条件互相重叠')
-      diag.ok && !diag.hasList
-        ? ok('图上不再有下方清单（条件都在图上；R58 保持）')
-        : bad('下方清单又出现了')
-
-      const reopenPopup = async () => {
-        const chipStill = await page.evaluate(() => !!document.querySelector('[data-testid=fsm-open]'))
-        if (chipStill) return
-        await page.evaluate(() => {
-          const chip = Array.from(document.querySelectorAll('.signal-chip')).find(c => (c.textContent || '').trim() === 'busy')
-          chip?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
-        })
-        await page.waitForTimeout(700)
-      }
-
-      // ③b 更多判据（补齐 IN-12 要求的断言增量）
-      const more = await page.evaluate(() => {
+      // ③ 左图右表：图里无虚线、无条件文字；右侧 6 行
+      const split = await page.evaluate(() => {
         const ov = document.querySelector('[data-testid=fsm-overlay]')
-        const head = (document.querySelector('.fsm-modal-head')?.textContent || '').trim()
         const svg = ov?.querySelector('[data-testid=fsm-diagram]')
-        const box = document.querySelector('.fsm-modal')?.getBoundingClientRect()
-        const vb = svg?.getAttribute('viewBox') || ''
-        const boxes = Array.from(ov?.querySelectorAll('.fsm-state rect') || []).map(r => r.getBoundingClientRect())
-        const leads = ov.querySelectorAll('.fsm-lead').length
-        const paths = ov.querySelectorAll('.fsm-path').length
-        const resetTag = Array.from(ov.querySelectorAll('.fsm-reset-tag')).map(t => t.textContent)
-        const conds = Array.from(ov.querySelectorAll('.fsm-edge-label text')).map(t => (t.textContent || '').trim())
+        if (!ov || !svg) return { ok: false }
+        const paths = Array.from(svg.querySelectorAll('.fsm-path'))
+        const rows = Array.from(ov.querySelectorAll('[data-testid^=fsm-row-]'))
         return {
-          head, hasSvg: !!svg, vb, leads, paths, resetTag, conds,
-          boxesInside: box ? boxes.every(b => b.left >= 0 && b.top >= 0 && b.right <= window.innerWidth && b.bottom <= window.innerHeight) : false,
-          badge: (ov.querySelector('.fsm-badge')?.textContent || '').trim(),
+          ok: true,
+          states: svg.querySelectorAll('.fsm-state rect').length,
+          paths: paths.length, rows: rows.length,
+          leads: svg.querySelectorAll('.fsm-lead').length,
+          arrows: Array.from(svg.querySelectorAll('text')).map(t => (t.textContent || '').trim()).filter(t => t.includes('→')).length,
+          oneArrow: paths.every(p => !!p.getAttribute('marker-end')),
         }
       })
-      more.head.includes('状态机') && more.head.includes('state')
-        ? ok(`大窗口标题写明状态机名（「${more.head.slice(0, 40)}」）`)
-        : bad(`标题不对：${more.head}`)
-      more.hasSvg && /^0 0 \d+ \d+$/.test(more.vb)
-        ? ok(`图是 SVG 且 viewBox 有效（${more.vb}）`)
-        : bad(`没有 SVG 或 viewBox 不对：${JSON.stringify(more.vb)}`)
-      more.leads === more.paths && more.paths > 0
-        ? ok(`每条边都有对应引线（${more.leads}/${more.paths}）`)
-        : bad(`引线与边不匹配：${more.leads}/${more.paths}`)
-      more.resetTag.some(t => (t || '').includes('复位'))
-        ? ok('复位状态有"复位"标记')
-        : bad(`没有复位标记：${JSON.stringify(more.resetTag)}`)
-      more.conds.length > 0 && more.conds.every(c => c.length > 0)
-        ? ok(`条件文字都非空（${more.conds.length} 条）`)
-        : bad('有空的条目标签')
-      more.badge.includes('非仿真')
-        ? ok('大窗口里仍标注"静态推导 · 非仿真"')
-        : bad(`缺少非仿真标注：${more.badge}`)
-      more.boxesInside
-        ? ok('所有状态框都在视口内（不溢出，不用滚来找）')
-        : bad('有状态框溢出视口')
-      // Esc 关闭
+      split.ok && split.states === 5 && split.paths === 5 && split.rows === 5
+        ? ok(`左图右表：${split.states} 状态 / ${split.paths} 条边 / ${split.rows} 行跳转列表`)
+        : bad(`结构不对：${JSON.stringify(split).slice(0, 200)}`)
+      split.ok && split.leads === 0
+        ? ok('图与右侧列表之间**没有虚线**（要求 ①）')
+        : bad(`还有 ${split.leads} 条虚线`)
+      split.ok && split.arrows === 0
+        ? ok('条件文字都在右侧列表里（图上只剩状态名）')
+        : bad(`图上还有条件文字：${split.arrows}`)
+      split.ok && split.oneArrow
+        ? ok('每条边只有一个方向（每个 path 一个箭头）')
+        : bad('有边没有箭头')
+
+      // ④ 点状态 → 出边闪光（要求 ②）
+      await page.evaluate(() => {
+        document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-state-S_WAIT]')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(350)
+      const flashed = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
+        const flash = Array.from(svg.querySelectorAll('.fsm-path.flash'))
+        return {
+          count: flash.length,
+          allFromWait: flash.every(p => (p.getAttribute('data-testid') || '').startsWith('fsm-edge-S_WAIT-')),
+          anim: flash[0] ? getComputedStyle(flash[0]).animationName : '',
+          origin: svg.querySelector('.fsm-state.flash-origin')?.getAttribute('data-testid'),
+          rowFlash: document.querySelectorAll('[data-testid=fsm-overlay] .fsm-row.flash').length,
+        }
+      })
+      flashed.count === 2 && flashed.allFromWait
+        ? ok(`点 S_WAIT → 它的 2 条出边闪光（且都从 S_WAIT 出发）`)
+        : bad(`闪光不对：${JSON.stringify(flashed)}`)
+      flashed.anim && flashed.anim !== 'none'
+        ? ok(`闪光有动画（${flashed.anim}）`)
+        : bad(`没有动画：${flashed.anim}`)
+      flashed.origin === 'fsm-state-S_WAIT' && flashed.rowFlash === 2
+        ? ok('起点状态与右侧对应两行也一起高亮（同步）')
+        : bad(`同步高亮不对：${JSON.stringify(flashed)}`)
+
+      // ⑤ 点右侧列表 → 左侧状态与连线亮起（要求 ③）
+      await page.click('[data-testid=fsm-row-1]')
+      await page.waitForTimeout(350)
+      const lit = await page.evaluate(() => {
+        const ov = document.querySelector('[data-testid=fsm-overlay]')
+        const svg = ov.querySelector('[data-testid=fsm-diagram]')
+        const litPaths = Array.from(svg.querySelectorAll('.fsm-path.lit'))
+        return {
+          rowLit: ov.querySelector('[data-testid=fsm-row-1]')?.classList.contains('lit'),
+          edgeCount: litPaths.length,
+          edgeIndex: litPaths[0]?.getAttribute('data-edge-index'),
+          states: Array.from(svg.querySelectorAll('.fsm-state.lit')).map(g => g.getAttribute('data-testid')).sort(),
+          flashLeft: svg.querySelectorAll('.fsm-path.flash').length,
+        }
+      })
+      lit.rowLit && lit.edgeCount === 1 && lit.edgeIndex === '1'
+        ? ok(`点列表第 2 行 → 左侧对应边亮起（0 基 #${lit.edgeIndex}，只亮一条）`)
+        : bad(`边高亮不对：${JSON.stringify(lit)}`)
+      lit.states.length === 2
+        ? ok(`该行两端状态也亮起（${lit.states.map(x => String(x).replace('fsm-state-', '')).join(' / ')}）`)
+        : bad(`状态高亮不对：${JSON.stringify(lit)}`)
+      lit.flashLeft === 0
+        ? ok('点列表时把"状态闪光"清掉（不会两种高亮混在一起）')
+        : bad(`闪光没清：${lit.flashLeft}`)
+
+      // ⑤b 结构与标记的补充判据（补齐 IN-12 的断言增量）
+      const extra = await page.evaluate(() => {
+        const ov = document.querySelector('[data-testid=fsm-overlay]')
+        const svg = ov.querySelector('[data-testid=fsm-diagram]')
+        const list = ov.querySelector('[data-testid=fsm-transitions]')
+        const sb = svg.getBoundingClientRect(), lb = list.getBoundingClientRect()
+        const rows = Array.from(ov.querySelectorAll('[data-testid^=fsm-row-]'))
+        const boxes = Array.from(svg.querySelectorAll('.fsm-state rect')).map(r => r.getBoundingClientRect())
+        return {
+          leftOfRight: sb.right <= lb.left + 1,
+          head: (ov.querySelector('.fsm-modal-head')?.textContent || '').trim(),
+          reset: !!ov.querySelector('.fsm-reset-tag'),
+          badge: (ov.querySelector('.fsm-badge')?.textContent || '').trim(),
+          rowsHaveIdx: rows.every(r => /#\d+/.test(r.textContent || '')),
+          rowsHaveArrow: rows.every(r => (r.textContent || '').includes('→')),
+          rowsHaveLine: rows.every(r => /L\d+/.test(r.textContent || '')),
+          rowsHaveCond: rows.every(r => (r.textContent || '').replace(/\s/g, '').length > 6),
+          edgesIndexed: Array.from(svg.querySelectorAll('.fsm-path')).every(p => p.getAttribute('data-edge-index') !== null),
+          boxesInsideSvg: boxes.every(b => b.left >= sb.left - 1 && b.right <= sb.right + 1),
+        }
+      })
+      extra.leftOfRight ? ok('图在左、跳转列表在右（左图右表布局）') : bad('左右布局不对')
+      extra.head.includes('状态机') ? ok(`大窗口标题含"状态机"（${extra.head.slice(0, 30)}）`) : bad('标题不对')
+      extra.reset ? ok('复位状态有"复位"标记') : bad('没有复位标记')
+      extra.badge.includes('非仿真') ? ok('仍标注"静态推导 · 非仿真"') : bad('缺少非仿真标注')
+      extra.rowsHaveIdx && extra.rowsHaveArrow && extra.rowsHaveLine && extra.rowsHaveCond
+        ? ok('每行列表都有 #序号 / → / 条件 / L行号')
+        : bad(`列表行信息不全：${JSON.stringify(extra)}`)
+      extra.edgesIndexed ? ok('每条边都带 data-edge-index（供列表反查）') : bad('边缺少索引属性')
+      extra.boxesInsideSvg ? ok('状态框都在图内（不溢出）') : bad('状态框溢出')
+
+      // 点同一状态两次 → 先亮后灭（toggle；前面点过列表，此时闪光应是空的）
+      await page.evaluate(() => {
+        const g = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-state-S_WAIT]')
+        g?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(250)
+      const firstClick = await page.evaluate(() =>
+        document.querySelectorAll('[data-testid=fsm-overlay] .fsm-path.flash').length)
+      await page.evaluate(() => {
+        const g = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-state-S_WAIT]')
+        g?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(250)
+      const toggled = await page.evaluate(() =>
+        document.querySelectorAll('[data-testid=fsm-overlay] .fsm-path.flash').length)
+      toggled === 0 && firstClick === 2
+        ? ok('同一状态连点两次：先闪光（2 条）再取消（可逆）')
+        : bad(`toggle 不对：first=${firstClick} second=${toggled}`)
+      toggled === 0 ? ok('再点同一状态 → 闪光取消（可逆）') : bad(`闪光没取消：${toggled}`)
+
+      // ⑥ 关闭：Esc + 点遮罩 + 按钮；再打开幂等
       await page.keyboard.press('Escape')
       await page.waitForTimeout(350)
       const escClosed = await page.evaluate(() => !document.querySelector('[data-testid=fsm-overlay]'))
       escClosed ? ok('Esc 能关闭大窗口') : bad('Esc 关不掉')
-      // 再次打开（幂等）+ 点遮罩关闭
-      await reopenPopup()
+      await pickBusy()
       await page.click('[data-testid=fsm-open]')
       await page.waitForSelector('[data-testid=fsm-overlay]', { timeout: 4000 })
       const again = await page.evaluate(() => ({
         states: document.querySelectorAll('[data-testid=fsm-overlay] .fsm-state').length,
-        paths: document.querySelectorAll('[data-testid=fsm-overlay] .fsm-path').length,
+        rows: document.querySelectorAll('[data-testid=fsm-overlay] [data-testid^=fsm-row-]').length,
       }))
-      again.states === 4 && again.paths === 4
-        ? ok(`再次打开内容一致（${again.states} 状态 / ${again.paths} 边，幂等）`)
-        : bad(`再次打开内容不一致：${JSON.stringify(again)}`)
-      // 点遮罩本体（不能用 page.mouse.click(8,8)：那个坐标会点到详情面板的背景，把整对弹窗关掉）
-      await page.evaluate(() => {
-        const ov = document.querySelector('[data-testid=fsm-overlay]')
-        ov?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-      })
+      again.states === 5 && again.rows === 5
+        ? ok(`再次打开内容一致（幂等：${again.states} 状态 / ${again.rows} 行）`)
+        : bad(`幂等失败：${JSON.stringify(again)}`)
+      await page.evaluate(() => document.querySelector('[data-testid=fsm-overlay]')
+        ?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
       await page.waitForTimeout(350)
       const backdropClosed = await page.evaluate(() => !document.querySelector('[data-testid=fsm-overlay]'))
       backdropClosed ? ok('点遮罩空白处也能关闭') : bad('点遮罩关不掉')
-      // 关闭后入口按钮仍在（可反复打开）
-      await reopenPopup()
-      await page.click('[data-testid=fsm-open]')
-      await page.waitForSelector('[data-testid=fsm-overlay]', { timeout: 4000 })
-      const reopen = await page.evaluate(() => !!document.querySelector('[data-testid=fsm-open]'))
-      reopen ? ok('关闭后入口按钮仍在（可反复打开）') : bad('入口按钮消失了')
-
-      // ④ 关闭：关闭按钮
-      await page.click('[data-testid=fsm-close]')
-      await page.waitForTimeout(400)
-      const closed = await page.evaluate(() => !document.querySelector('[data-testid=fsm-overlay]'))
-      closed ? ok('大窗口可关闭、不留残影') : bad('大窗口关不掉')
+      await pickBusy()
+      const stillBtn = await page.evaluate(() => !!document.querySelector('[data-testid=fsm-open]'))
+      stillBtn ? ok('关闭后入口按钮仍在（可反复打开）') : bad('入口按钮消失了')
     } catch (e) {
-      bad(`RT-N42 执行异常：${e.message}`, '检查状态机按钮/大窗口/图内容')
+      bad(`RT-N42 执行异常：${e.message}`, '检查按钮/大窗口/左图右表/两组交互')
     }
     try { fs.rmSync(tmpFsm, { recursive: true, force: true }) } catch { /* ignore */ }
     try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }

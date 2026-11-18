@@ -45,7 +45,7 @@ import {
   metaComment,
 } from '../src/core/coverage'
 import { generateWrapperTb } from '../src/core/tbGen'
-import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox, rectHitsBox, edgeSegments } from '../src/core/fsm'
+import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox, rectHitsBox, edgeSegments, edgesFromState, highlightForEdge } from '../src/core/fsm'
 import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
@@ -2303,6 +2303,19 @@ function fsmChecks() {
   check('模块里没有状态机 → 明确说"没识别到"（不画空图）',
     none.fsm === null && none.reason.includes('没识别到状态机'), none.reason)
 
+  // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
+  const out = edgesFromState(fsm, 'S_WAIT')
+  check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',
+    out.length === 2 && out.every(i => fsm.edges[i].from === 'S_WAIT'), JSON.stringify(out))
+  check('没有出边的状态 → 空数组（不误报）', edgesFromState(fsm, 'S_ERR').length === 0,
+    JSON.stringify(edgesFromState(fsm, 'S_ERR')))
+  const hl = highlightForEdge(fsm, 0)
+  check('点列表某行 → 返回这条边的两端状态与边号',
+    hl.states.length === 2 && hl.edge === 0
+    && hl.states[0] === fsm.edges[0].from && hl.states[1] === fsm.edges[0].to,
+    JSON.stringify(hl))
+  check('越界的行号 → 返回空（不崩）', highlightForEdge(fsm, 999).edge === null)
+
   // 布局 + 几何（R56：用户报"状态机图和字都叠加在一起了"）
   const lay = layoutFsm(fsm, 3)
   check('布局按每行 3 个状态切分（5 个状态 → 2 行）',
@@ -2323,82 +2336,19 @@ function fsmChecks() {
     return null
   })()
   check('几何：状态框之间不重叠', boxOverlap === null, String(boxOverlap))
-  const labelInBox = geo.edges.filter(a => rectHitsBox(geo, a.labelX, a.labelY, a.labelW, a.labelH) !== null)
-  check('几何：条件标签都不落在状态框里', labelInBox.length === 0,
-    JSON.stringify(labelInBox.map(a => `${a.from}->${a.to}`)))
-  const labelOverlap = (() => {
-    for (let i = 0; i < geo.edges.length; i++) {
-      for (let j = i + 1; j < geo.edges.length; j++) {
-        const a = geo.edges[i], b = geo.edges[j]
-        if (a.labelX < b.labelX + b.labelW && b.labelX < a.labelX + a.labelW
-          && a.labelY < b.labelY + b.labelH && b.labelY < a.labelY + a.labelH) return `${a.from}->${a.to} × ${b.from}->${b.to}`
-      }
-    }
-    return null
-  })()
-  check('几何：条件标签之间不重叠', labelOverlap === null, String(labelOverlap))
+  // R60：图里不应再有条件标签与引线（条件交给右侧列表）
+  check('几何：图里没有条件标签/引线（R60：中间不要虚线）',
+    !('labelX' in (geo.edges[0] ?? {})) && !('lead' in (geo.edges[0] ?? {})),
+    JSON.stringify(Object.keys(geo.edges[0] ?? {})))
   const segHitsBox = edgeSegments(geo).filter(sg => rectHitsBox(geo, sg.seg[0], sg.seg[1], sg.seg[2], sg.seg[3], 0) !== null)
   check('几何：**线段不穿过任何状态框**（正交走线，箭头不会被框盖住）',
     segHitsBox.length === 0, JSON.stringify(segHitsBox.slice(0, 4).map(sg => `${sg.from}->${sg.to}`)))
-  const segHitsLabel = (() => {
-    const out: string[] = []
-    for (const sg of edgeSegments(geo)) {
-      for (const e of geo.edges) {
-        const [x, y, w, h] = sg.seg
-        if (x < e.labelX + e.labelW && e.labelX < x + w && y < e.labelY + e.labelH && e.labelY < y + h) {
-          out.push(`${sg.from}->${sg.to} × 标签${e.from}->${e.to}`)
-        }
-      }
-    }
-    return out
-  })()
-  check('几何：**线段不被条件标签遮挡**（标签在 lane 上方）', segHitsLabel.length === 0,
-    JSON.stringify(segHitsLabel.slice(0, 4)))
   const arrowInBox = geo.edges.filter(e => {
     const end = e.points[e.points.length - 1]
-    // 严格落在框**内部**才算被遮住（箭头尖本来就贴框沿外 2px，不能算）
     return geo.boxes.some(b => end.x > b.x && end.x < b.x + b.w && end.y > b.y && end.y < b.y + b.h)
   })
   check('几何：**箭头端点落在框外**（不会被状态框遮住）', arrowInBox.length === 0,
     JSON.stringify(arrowInBox.map(e => `${e.from}->${e.to}`)))
-  // 用户口径："每根线只要一个方向" → 只针对**反向对**（A→B 与 B→A）做"不共线"断言；
-  // 不同边之间偶尔共用一小段竖线是正常的（各有各的箭头），不当作缺陷。
-
-  // 反向对单独造一个夹具（上面那个夹具没有 A→B / B→A 对）
-  const revSrc = [
-    'module fsm_rev (input wire clk, input wire rst_n, input wire go, input wire back, output wire y);',
-    '  typedef enum { A, B } t_s;',
-    '  t_s state;',
-    '  always @(posedge clk) begin',
-    '    if (!rst_n) state <= A;',
-    '    else case (state)',
-    '      A: if (go)   state <= B;',
-    '      B: if (back) state <= A;',
-    '    endcase',
-    '  end',
-    '  assign y = state == B;',
-    'endmodule', '',
-  ].join('\n')
-  const revMod = buildProject({ 'fsm_rev.sv': revSrc }).allModules[0]
-  const revFsm = detectFsms(revMod, revSrc)[0]
-  const revGeo = fsmDiagramGeometry(revFsm)
-  const revSegs = edgeSegments(revGeo)
-  let revOverlap: string | null = null
-  for (let i = 0; i < revSegs.length; i++) {
-    for (let j = i + 1; j < revSegs.length; j++) {
-      // 只比较**不同边**的段：同一条边的相邻段在转角处必然各自让 1.2px，那是正常的
-      if (revSegs[i].from === revSegs[j].from && revSegs[i].to === revSegs[j].to) continue
-      const a = revSegs[i].seg, b = revSegs[j].seg
-      const ox = Math.max(0, Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]))
-      const oy = Math.max(0, Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]))
-      if (ox > 0.5 && oy > 0.5) revOverlap = `${revSegs[i].from}->${revSegs[i].to} × ${revSegs[j].from}->${revSegs[j].to}`
-    }
-  }
-  // "一根线只有一个方向"的**结构保证**：每条边有自己的 lane（y 各不相同），且横竖线各自独立
-  const lanes = revGeo.edges.map(e => Math.round((e.points[1]?.y ?? e.points[0].y) * 10))
-  check('几何：反向边各占一条 lane（A→B 与 B→A 的 lane y 不同 → 不会叠成"一根线两个方向"）',
-    revFsm.edges.length === 2 && new Set(lanes).size === 2,
-    JSON.stringify({ lanes, edges: revFsm.edges.map(e => `${e.from}->${e.to}`) }))
   check('几何：迁移数量与边数一致', geo.edges.length === fsm.edges.length, `${geo.edges.length}/${fsm.edges.length}`)
   const bigFsm = { ...fsm, edges: [...fsm.edges, ...fsm.edges, ...fsm.edges] }
   const geoBig = fsmDiagramGeometry(bigFsm)

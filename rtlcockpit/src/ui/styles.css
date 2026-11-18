@@ -1336,3 +1336,31 @@ pre.signal-snippet-code mark.sig-hit-token {
 .fsm-modal-body { flex: 1 1 auto; overflow: auto; padding: 12px 14px 18px; }
 /* 大窗口里网格更疏（默认 4 列，大屏可读） */
 .fsm-modal-body .fsm-svg { max-width: 100%; }
+
+/* 左图右表（R60） */
+.fsm-split { display: flex; gap: 14px; align-items: flex-start; }
+.fsm-left { flex: 1 1 auto; min-width: 0; }
+.fsm-right { flex: 0 0 340px; max-height: 62vh; overflow: auto; border-left: 1px solid #e3e3e3; padding-left: 10px; }
+.fsm-right-head { font-weight: 600; font-size: 12.5px; margin-bottom: 6px; }
+.fsm-right-empty { color: #777; font-size: 12px; }
+.fsm-hint { color: #788; font-size: 11.5px; margin: 2px 0 6px; }
+.fsm-row { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: none;
+  border: 1px solid transparent; border-radius: 4px; padding: 3px 4px; font-size: 11.5px; cursor: pointer; }
+.fsm-row:hover { background: #f4f8fc; border-color: #d6e4f0; }
+.fsm-row.lit { background: #e7f2fc; border-color: #8dbde6; }
+.fsm-row.flash { background: #fff6e6; border-color: #f0b445; }
+.fsm-row-idx { color: #3d7fc4; font-family: ui-monospace, monospace; min-width: 22px; }
+.fsm-row-from, .fsm-row-to { background: #f2f4f7; padding: 0 3px; border-radius: 3px; }
+.fsm-row-arrow { color: #888; }
+.fsm-row-cond { color: #556; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fsm-row-line { color: #788; border: 1px solid #dde; border-radius: 3px; padding: 0 3px; font-size: 10.5px; }
+/* 状态/边的高亮与闪光 */
+.fsm-state.lit rect { fill: #e7f2fc; stroke: #1f6fb2; stroke-width: 2; }
+.fsm-state.flash-origin rect { fill: #fff6e6; stroke: #e8890c; stroke-width: 2; }
+.fsm-state { cursor: pointer; }
+.fsm-path.lit { stroke: #1f6fb2; }
+.fsm-path.flash { stroke: #e8890c; animation: fsm-flash 0.85s ease-in-out infinite; }
+@keyframes fsm-flash {
+  0%, 100% { opacity: 1; stroke-width: 2.4; }
+  50% { opacity: .25; stroke-width: 1.2; }
+}

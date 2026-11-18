@@ -350,15 +350,8 @@ export interface FsmEdgeAnchor {
   to: string
   /** 折线（正交）：起点 → 拐点… → 终点（终点即箭头尖，落在目标框沿外 2px） */
   points: FsmPoint[]
-  /** 条件标签矩形 */
-  labelX: number
-  labelY: number
-  labelW: number
-  labelH: number
   /** 'band' = 行间带内；'gutter' = 侧边通道 */
   route: 'band' | 'gutter'
-  /** 引线（到右侧条件列；一两段水平/垂直短线） */
-  lead?: FsmPoint[]
   band: number
 }
 export interface FsmGeometry {
@@ -424,11 +417,9 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   const gutterL = needGutterL ? gutterW : 0
   const gutterR = needGutterR ? gutterW : 0
 
-  /** 右侧"条件列"宽度（条件文字统一放这里，线与箭头永远不被压） */
-  const labelColW = Math.min(220, Math.max(120, Math.round(estimateTextWidth('M'.repeat(condChars + 8), 5.6))))
-  const diagramW = gutterL + pad * 2 + cols * boxW + (cols - 1) * gapX + gutterR
-  const labelColX = diagramW + 6
-  const width = labelColX + labelColW + pad
+  // 2026-11-18（R60，用户要求）：**不再有右侧条件列与虚线引线** —— 图是纯图，
+  // 条件/跳转交给右窗的"状态跳转列表"（点列表能反向高亮图上的状态与连线）。
+  const width = gutterL + pad * 2 + cols * boxW + (cols - 1) * gapX + gutterR
 
   // 带内边（down-adj / same-row）按带统计，决定带高
   const perBand = new Map<number, number>()
@@ -483,15 +474,9 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const y2 = b.y + b.h / 2
       const startX = goingDown ? a.x + a.w : a.x
       const endX = goingDown ? b.x + b.w + 2 : b.x - 2
-      const labelW = Math.min(estimateTextWidth(text), labelColW - 12)
-      const midY = (y1 + y2) / 2
-      // 引线：从 gutter 的垂直段水平引到右侧条件列（y 与线段同高，永不压线）
-      const leadY = midY + (slot % 2) * 0
       edges.push({
         index: p.index, from: p.e.from, to: p.e.to, route: 'gutter', band: p.rb,
         points: [{ x: startX, y: y1 }, { x: gx, y: y1 }, { x: gx, y: y2 }, { x: endX, y: y2 }],
-        labelX: labelColX, labelY: leadY - 8, labelW, labelH: 15,
-        lead: [{ x: gx, y: leadY }, { x: labelColX - 4, y: leadY }],
       })
       continue
     }
@@ -511,32 +496,12 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     const bx = b.x + b.w / 2 + shift
     const startY = a.y + a.h
     const endY = p.kind === 'down-adj' ? b.y - 2 : b.y + b.h + 2
-    const labelW = Math.min(estimateTextWidth(text), labelColW - 12)
     edges.push({
       index: p.index, from: p.e.from, to: p.e.to, route: 'band', band,
       points: [{ x: ax, y: startY }, { x: ax, y: laneY }, { x: bx, y: laneY }, { x: bx, y: endY }],
-      // 条件统一在**右侧专用列**、与 lane 同高并用一根引线相连（不压线、不压框、彼此不重叠）
-      labelX: labelColX, labelY: laneY - 8, labelW, labelH: 15,
-      lead: [{ x: Math.max(ax, bx), y: laneY }, { x: labelColX - 4, y: laneY }],
     })
   }
-  // 条件列里给每条边**唯一槽位**（按原始 y 排序后重排 18px 一格），保证标签互不重叠；
-  // 引线从各自的 lane/gutter 点连到标签左侧（允许斜线，视觉上仍是"这条边的条件"）。
-  const order = [...edges].sort((x, y) => x.labelY - y.labelY || x.index - y.index)
-  let slotY = (order[0]?.labelY ?? 0)
-  for (const e of order) {
-    e.labelY = Math.max(slotY, e.labelY)
-    slotY = e.labelY + 18
-  }
-  for (const e of edges) {
-    const lanePoint = e.route === 'band'
-      ? { x: Math.max(e.points[1]?.x ?? 0, e.points[2]?.x ?? 0), y: e.points[1]?.y ?? 0 }
-      : { x: e.points[2]?.x ?? 0, y: e.points[2]?.y ?? 0 }
-    e.lead = [lanePoint, { x: labelColX - 4, y: e.labelY + 7 }]
-    e.labelX = labelColX
-  }
-  const maxLabelBottom = edges.reduce((m, e) => Math.max(m, e.labelY + e.labelH + pad), 0)
-  return { width, height: Math.max(height, maxLabelBottom), boxes, edges, bandHeights, gutterL, gutterR }
+  return { width, height, boxes, edges, bandHeights, gutterL, gutterR }
 }
 
 /** 矩形是否与某个状态框相交（标签/线段用；margin 为额外余量） */
@@ -568,3 +533,15 @@ export function edgeSegments(geom: FsmGeometry, shrink = 2): { from: string; to:
   return out
 }
 
+
+/** 从某状态出发的所有迁移（用户要求：点状态后，指向下一个状态的箭头要闪光） */
+export function edgesFromState(fsm: FsmModel, stateName: string): number[] {
+  return fsm.edges.map((e, i) => (e.from === stateName ? i : -1)).filter(i => i >= 0)
+}
+
+/** 点右侧列表某一行 → 该行两端的状态 + 这条边（用户要求：点列表左侧状态和连线亮起来） */
+export function highlightForEdge(fsm: FsmModel, edgeIndex: number): { states: string[]; edge: number | null } {
+  const e = fsm.edges[edgeIndex]
+  if (!e) return { states: [], edge: null }
+  return { states: [e.from, e.to], edge: edgeIndex }
+}
