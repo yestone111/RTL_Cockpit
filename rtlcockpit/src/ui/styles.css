@@ -1311,3 +1311,9 @@ pre.signal-snippet-code mark.sig-hit-token {
 .fsm-line { background: none; border: 1px solid #ccd4dd; border-radius: 3px; font-size: 10.5px; cursor: pointer; padding: 0 3px; }
 .fsm-warn { margin-top: 6px; color: #8a6a12; font-size: 11.5px; }
 .fsm-none { margin-top: 10px; padding: 6px 10px; border-top: 1px dashed #d8dde3; color: #777; font-size: 12px; }
+/* 状态机图：边上的编号圆点 / 复位标记在框外（2026-11-18，R56：修"图和字叠加"） */
+.fsm-edge-badge { fill: #fff; stroke: #8fa3b7; stroke-width: 1; }
+.fsm-edge.strong .fsm-edge-badge { fill: #e8f4ff; stroke: #3d7fc4; }
+.fsm-edge-badge-txt { fill: #33475b; font-family: ui-monospace, monospace; pointer-events: none; }
+.fsm-reset-tag { fill: #b06a00; }
+.fsm-edge-idx { color: #3d7fc4; font-family: ui-monospace, monospace; font-size: 10.5px; min-width: 20px; }

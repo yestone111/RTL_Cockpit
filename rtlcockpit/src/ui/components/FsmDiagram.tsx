@@ -10,6 +10,7 @@
 // 布局：状态按声明顺序排成 3 列的网格（不追求教科书的美观，追求"谁迁到谁 + 条件"一眼看得清）。
 
 import type { FsmModel } from '../../core/fsm'
+import { fsmDiagramGeometry } from '../../core/fsm'
 
 export interface FsmDiagramProps {
   fsm: FsmModel
@@ -21,29 +22,16 @@ export interface FsmDiagramProps {
   onReveal?: (line: number) => void
 }
 
-const BOX_W = 150
-const BOX_H = 34
-const GAP_X = 26
-const GAP_Y = 54
-const COLS = 3
-const PAD = 12
-
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
 
 export function FsmDiagram(props: FsmDiagramProps) {
   const { fsm, highlight, reason, onReveal } = props
   const hi = new Set(highlight)
-  const rows = Math.max(1, Math.ceil(fsm.states.length / COLS))
-  const w = PAD * 2 + COLS * BOX_W + (COLS - 1) * GAP_X
-  const h = PAD * 2 + rows * BOX_H + (rows - 1) * GAP_Y + 18
-
-  /** 状态名 → 盒子左上角 */
-  const pos = new Map<string, { x: number; y: number }>()
-  fsm.states.forEach((s, i) => {
-    const r = Math.floor(i / COLS)
-    const c = i % COLS
-    pos.set(s.name, { x: PAD + c * (BOX_W + GAP_X), y: PAD + 18 + r * (BOX_H + GAP_Y) })
-  })
+  // 几何全部来自纯函数（core/fsm.ts）：布局能否"不压字"由冒烟断言守住（R56）
+  const geo = fsmDiagramGeometry(fsm)
+  const w = geo.width
+  const h = geo.height
+  const pos = new Map(geo.boxes.map(b => [b.name, b]))
 
   return (
     <div className="fsm-section" data-testid="fsm-section">
@@ -61,26 +49,27 @@ export function FsmDiagram(props: FsmDiagramProps) {
 
       <svg className="fsm-svg" data-testid="fsm-diagram" width={w} height={h}
            viewBox={`0 0 ${w} ${h}`} role="img" aria-label={`${fsm.stateVar} 状态机`}>
-        {fsm.edges.map((e, i) => {
-          const a = pos.get(e.from)
-          const b = pos.get(e.to)
-          if (!a || !b) return null
-          const ax = a.x + BOX_W / 2
-          const ay = a.y + BOX_H
-          const bx = b.x + BOX_W / 2
-          const by = b.y
-          const strong = hi.has(e.from) || hi.has(e.to)
-          const mx = (ax + bx) / 2 + (bx >= ax ? 18 : -18)
-          const my = (ay + by) / 2
+        {geo.edges.map(a => {
+          const edge = fsm.edges[a.index - 1]
+          const fromBox = pos.get(a.from)
+          const toBox = pos.get(a.to)
+          if (!fromBox || !toBox) return null
+          const ax = fromBox.x + fromBox.w / 2
+          const ay = fromBox.y + fromBox.h
+          const bx = toBox.x + toBox.w / 2
+          const by = toBox.y
+          const strong = hi.has(a.from) || hi.has(a.to)
           return (
-            <g key={`${e.from}-${e.to}-${i}`} data-testid={`fsm-edge-${e.from}-${e.to}`}
+            <g key={`${a.from}-${a.to}-${a.index}`} data-testid={`fsm-edge-${a.from}-${a.to}`}
                className={`fsm-edge${strong ? ' strong' : ''}`}>
-              <path d={`M ${ax} ${ay} Q ${mx} ${my} ${bx} ${by - 2}`} fill="none"
+              <title>{`#${a.index} ${a.from} → ${a.to}：${edge?.cond ?? ''}（第 ${edge?.line ?? '?'} 行）`}</title>
+              <path d={`M ${ax} ${ay} Q ${a.ctrlX} ${a.ctrlY} ${bx} ${by - 2}`} fill="none"
                     strokeWidth={strong ? 1.8 : 1} opacity={strong ? 0.95 : 0.45}
                     markerEnd="url(#fsm-arrow)" />
-              <text x={mx} y={my - 2} fontSize="8.5" textAnchor="middle" opacity={strong ? 0.95 : 0.55}>
-                {clip(e.cond, 18)}
-              </text>
+              {/* 编号圆点：只放序号，条件文字在下方清单里（这里放文字必然和框/别的文字重叠） */}
+              <circle cx={a.labelX} cy={a.labelY} r="7.5" className="fsm-edge-badge" opacity={strong ? 0.95 : 0.6} />
+              <text x={a.labelX} y={a.labelY + 3.2} fontSize="9" textAnchor="middle"
+                    className="fsm-edge-badge-txt">{a.index}</text>
             </g>
           )
         })}
@@ -89,20 +78,23 @@ export function FsmDiagram(props: FsmDiagramProps) {
             <path d="M 0 0 L 8 4 L 0 8 z" fill="#5a6b7a" />
           </marker>
         </defs>
-        {fsm.states.map(s => {
-          const p = pos.get(s.name)
-          if (!p) return null
-          const isHi = hi.has(s.name)
-          const isReset = fsm.resetState === s.name
+        {geo.boxes.map(b => {
+          const isHi = hi.has(b.name)
+          const isReset = fsm.resetState === b.name
+          const state = fsm.states.find(x => x.name === b.name)
           return (
-            <g key={s.name} className={`fsm-state${isHi ? ' hi' : ''}${isReset ? ' reset' : ''}`}
-               data-testid={`fsm-state-${s.name}`} onClick={() => onReveal?.(s.line)} style={{ cursor: onReveal ? 'pointer' : 'default' }}>
-              <title>{`${s.name}${s.value ? ` = ${s.value}` : ''}（第 ${s.line} 行）`}</title>
-              <rect x={p.x} y={p.y} width={BOX_W} height={BOX_H} rx="6" />
-              <text x={p.x + BOX_W / 2} y={p.y + BOX_H / 2 + 4} textAnchor="middle" fontSize="11">
-                {clip(s.name, 20)}
+            <g key={b.name} className={`fsm-state${isHi ? ' hi' : ''}${isReset ? ' reset' : ''}`}
+               data-testid={`fsm-state-${b.name}`} onClick={() => onReveal?.(state?.line ?? 0)}
+               style={{ cursor: onReveal ? 'pointer' : 'default' }}>
+              <title>{`${b.name}${state?.value ? ` = ${state.value}` : ''}（第 ${state?.line ?? '?'} 行）`}</title>
+              {/* 复位标记放在框**外面上方**：放框内会和状态名压在一起 */}
+              {isReset && (
+                <text x={b.x + 2} y={b.y - 5} fontSize="8.5" className="fsm-reset-tag">复位</text>
+              )}
+              <rect x={b.x} y={b.y} width={b.w} height={b.h} rx="6" />
+              <text x={b.x + b.w / 2} y={b.y + b.h / 2 + 4} textAnchor="middle" fontSize="11">
+                {clip(b.name, 20)}
               </text>
-              {isReset && <text x={p.x + 6} y={p.y + 11} fontSize="8" opacity="0.8">复位</text>}
             </g>
           )
         })}
@@ -113,6 +105,7 @@ export function FsmDiagram(props: FsmDiagramProps) {
           {fsm.edges.map((e, i) => (
             <div className={`fsm-edge-row${hi.has(e.from) || hi.has(e.to) ? ' strong' : ''}`}
                  key={`${e.from}-${e.to}-${i}`} data-testid={`fsm-edge-row-${e.from}-${e.to}`}>
+              <span className="fsm-edge-idx">#{i + 1}</span>
               <code>{e.from}</code>
               <span className="fsm-arrow-txt">→</span>
               <code>{e.to}</code>

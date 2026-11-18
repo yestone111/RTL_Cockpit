@@ -328,3 +328,106 @@ export function layoutFsm(fsm: FsmModel, columns = 3): { rows: FsmState[][] } {
   for (let i = 0; i < fsm.states.length; i += columns) rows.push(fsm.states.slice(i, i + columns))
   return { rows }
 }
+
+/**
+ * 状态图的**几何**（2026-11-18，R56；用户报"状态机图和字都叠加在一起了"）
+ *
+ * 为什么把它抽成纯函数：布局一旦放在组件里，"文字压在框上"这种问题只能靠肉眼发现。
+ * 抽出来之后可以断言：**任意文字锚点都不落在任何状态框内**、**框之间不重叠**。
+ *
+ * 坐标约定：状态框按 3 列网格排；每条迁移在两端之间取锚点 `labelX/labelY`，
+ * 锚点按边序**奇偶错行**（±6px）避免相邻边的标签互压；标签只画编号，条件文字放下方清单。
+ */
+export interface FsmBox { name: string; x: number; y: number; w: number; h: number }
+export interface FsmEdgeAnchor {
+  index: number
+  from: string
+  to: string
+  /** 文字锚点（编号圆点） */
+  labelX: number
+  labelY: number
+  /** 曲线控制点 */
+  ctrlX: number
+  ctrlY: number
+}
+export interface FsmGeometry {
+  width: number
+  height: number
+  boxes: FsmBox[]
+  edges: FsmEdgeAnchor[]
+}
+
+export function fsmDiagramGeometry(fsm: FsmModel, opts: {
+  cols?: number
+  boxW?: number
+  boxH?: number
+  gapX?: number
+  gapY?: number
+  pad?: number
+  /** 顶部留给标题/复位标记的高度 */
+  top?: number
+} = {}): FsmGeometry {
+  const cols = Math.max(1, opts.cols ?? 3)
+  const boxW = opts.boxW ?? 150
+  const boxH = opts.boxH ?? 34
+  const gapX = opts.gapX ?? 26
+  // 行间距放大到 86：给曲线与编号圆点留出空间（原先 54 时 15 条边的编号会压到下一行框上）
+  const gapY = opts.gapY ?? 86
+  const pad = opts.pad ?? 12
+  const top = opts.top ?? 22
+  const rows = Math.max(1, Math.ceil(fsm.states.length / cols))
+  const width = pad * 2 + cols * boxW + (cols - 1) * gapX
+  const height = pad * 2 + top + rows * boxH + (rows - 1) * gapY + 8
+
+  const pos = new Map<string, FsmBox>()
+  const boxes: FsmBox[] = fsm.states.map((s, i) => {
+    const r = Math.floor(i / cols)
+    const c = i % cols
+    const b: FsmBox = { name: s.name, x: pad + c * (boxW + gapX), y: pad + top + r * (boxH + gapY), w: boxW, h: boxH }
+    pos.set(s.name, b)
+    return b
+  })
+
+  const edges: FsmEdgeAnchor[] = []
+  fsm.edges.forEach((e, i) => {
+    const a = pos.get(e.from)
+    const b = pos.get(e.to)
+    if (!a || !b) return
+    const ax = a.x + a.w / 2
+    const ay = a.y + a.h
+    const bx = b.x + b.w / 2
+    const by = b.y
+    /** 同行的边：编号放**列间隙**里（26px 间隙，半径 7.5 的圆放正中间，两边各留 5px） */
+    const sameRow = Math.abs(a.y - b.y) < 0.5
+    const stagger = (i % 3) - 1          // -1 / 0 / +1 三档，重复边也能错开
+    if (sameRow) {
+      const left = a.x <= b.x ? a : b
+      const right = a.x <= b.x ? b : a
+      edges.push({
+        index: i + 1, from: e.from, to: e.to,
+        labelX: (left.x + left.w + right.x) / 2,
+        labelY: a.y + a.h / 2 + stagger * 9,
+        ctrlX: (ax + bx) / 2,
+        ctrlY: a.y + a.h + 26,              // 曲线从下方绕过，避免穿过中间的框
+      })
+    } else {
+      const midY = (ay + by) / 2
+      edges.push({
+        index: i + 1, from: e.from, to: e.to,
+        labelX: (ax + bx) / 2,
+        labelY: midY + stagger * 8,
+        ctrlX: (ax + bx) / 2 + (bx >= ax ? 22 : -22),
+        ctrlY: midY,
+      })
+    }
+  })
+  return { width, height, boxes, edges }
+}
+
+/** 文字锚点是否落在某个状态框内（含 4px 余量）——布局断言与调试都用它 */
+export function anchorHitsBox(geom: FsmGeometry, x: number, y: number, margin = 4): FsmBox | null {
+  for (const b of geom.boxes) {
+    if (x >= b.x - margin && x <= b.x + b.w + margin && y >= b.y - margin && y <= b.y + b.h + margin) return b
+  }
+  return null
+}

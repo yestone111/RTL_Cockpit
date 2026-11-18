@@ -217,6 +217,7 @@ const readFlowPopup = () => {
     snippetLines: Array.from(mask.querySelectorAll('.signal-snippet-head .detail-line-no')).map(e => e.textContent),
     pickNodes: Array.from(mask.querySelectorAll('.fl-node-pick')).map(labelOf),
     pickRows: Array.from(mask.querySelectorAll('.fl-list-row-pick .fl-list-label')).map(e => e.textContent),
+    detailLists: mask.querySelectorAll('.fl-list').length,   // R57：来源/去向明细清单（默认应=0）
     staticNodes: Array.from(mask.querySelectorAll('.fl-node:not(.fl-node-pick)')).map(labelOf),
     // 常驻箭头 + 非可点节点不得带 role=button（不能"看起来能点"）
     arrows: mask.querySelectorAll('.fl-node-pick .fl-pick-mark').length,
@@ -484,9 +485,14 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       before.staticWithRole === 0
         ? ok('不可点的节点（常量/实例端口）没有 role=button，不假装能点')
         : bad(`有 ${before.staticWithRole} 个不可点节点带了 role=button`)
-      before.pickRows.includes('sync1')
-        ? ok('明细清单里同一条也能点（与圆角矩形等价）')
-        : bad(`明细清单没有可点行（可点行=${JSON.stringify(before.pickRows)}）`)
+      // R57（2026-11-18，用户要求）：来源/去向明细清单已去掉（左侧语句窗已能看代码，
+      // 而且它占着状态机图要用的竖向空间）→ 这里改成守住"已移除"+"图上仍可点"
+      before.detailLists === 0
+        ? ok('来源/去向明细清单已移除（把空间让给状态机；R57）')
+        : bad(`明细清单还在（${before.detailLists} 块）——R57 要求去掉`)
+      (before.pickNodes ?? []).includes('sync1') && before.detailLists === 0
+        ? ok('去掉清单后，流向图上的可点节点仍在（切换信号能力没丢）')
+        : bad(`可点节点丢了（可点=${JSON.stringify(before.pickNodes)}）`)
 
       // 点流向图里的 sync1 节点 → 两窗应整体切到 sync1
       await page.evaluate(() => {
@@ -3413,6 +3419,16 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       fsm.has && fsm.diagram
         ? ok('选中状态寄存器后，右侧流向窗下方出现状态机图')
         : bad(`没有出现状态机图：${JSON.stringify(fsm)}`)
+      // R57：状态机图紧跟流向图（中间不再有明细清单）
+      const chain = await page.evaluate(() => {
+        const body = document.querySelector('.signal-flow-body')
+        if (!body) return { ok: false }
+        const kids = Array.from(body.children).map(c => c.className || c.tagName)
+        return { ok: true, kids, lists: body.querySelectorAll('.fl-list').length }
+      })
+      chain.ok && chain.lists === 0
+        ? ok(`状态机图与流向图之间没有明细清单（子块：${chain.kids.join(' → ')}）`)
+        : bad(`明细清单仍在流向窗里：${JSON.stringify(chain).slice(0, 200)}`)
       (fsm.states ?? []).length === 4 && fsm.edges === 4
         ? ok(`图上 4 个状态、4 条迁移（${(fsm.states ?? []).join(' ')}）`)
         : bad(`状态/迁移数量不对：${JSON.stringify({ states: fsm.states, edges: fsm.edges })}`)
@@ -3434,6 +3450,32 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
       (fsm.lineBtns ?? 0) >= 4
         ? ok(`每条迁移都带证据行号（${fsm.lineBtns} 个可点行号）`)
         : bad(`证据行号不足：${fsm.lineBtns}`)
+
+      // ①b 图与字不叠加：边上的编号圆点与任何状态框**不相交**；SVG 里不再放长条件文字
+      const overlap = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-diagram]')
+        if (!svg) return { ok: false, why: 'no-svg' }
+        const rects = Array.from(svg.querySelectorAll('.fsm-state rect')).map(r => r.getBoundingClientRect())
+        const badges = Array.from(svg.querySelectorAll('.fsm-edge-badge')).map(c => c.getBoundingClientRect())
+        const hit = []
+        for (const b of badges) {
+          for (const r of rects) {
+            if (b.left < r.right && r.left < b.right && b.top < r.bottom && r.top < b.bottom) {
+              hit.push({ bx: Math.round(b.x), by: Math.round(b.y), rx: Math.round(r.x), ry: Math.round(r.y) })
+            }
+          }
+        }
+        // SVG 里的文字：只允许状态名与编号（长条件文字必须留在下方清单里）
+        const longTexts = Array.from(svg.querySelectorAll('text'))
+          .map(t => (t.textContent || '').trim()).filter(t => t.length > 24)
+        return { ok: true, states: rects.length, badges: badges.length, hits: hit, longTexts }
+      })
+      overlap.ok && overlap.hits.length === 0
+        ? ok(`编号圆点与状态框**不相交**（${overlap.badges} 个圆点 × ${overlap.states} 个框，0 重叠）`)
+        : bad(`图与字仍然叠加：${JSON.stringify(overlap).slice(0, 240)}`)
+      overlap.ok && overlap.longTexts.length === 0
+        ? ok('SVG 里没有长条件文字（条件都在下方清单里，图上只留编号）')
+        : bad(`SVG 里仍有长文字：${JSON.stringify(overlap.longTexts)}`)
 
       // ② 选中与状态机无关的信号（rst_n 只在复位分支出现）→ 不画图，但说明"有状态机但该信号不涉及"
       await page.evaluate(() => {

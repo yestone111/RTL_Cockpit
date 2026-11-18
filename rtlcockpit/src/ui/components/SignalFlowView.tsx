@@ -201,7 +201,7 @@ function NodeList(props: { title: string; nodes: FlowNode[]; side: 'src' | 'snk'
   )
 }
 
-export default function SignalFlowView(props: { flow: SignalFlow } & FlowPickProps) {
+export default function SignalFlowView(props: { flow: SignalFlow; /** 是否显示来源/去向明细清单（默认**不显示**，R57） */ showDetailLists?: boolean } & FlowPickProps) {
   const f = props.flow
   return (
     <div className="fl-body">
@@ -222,8 +222,18 @@ export default function SignalFlowView(props: { flow: SignalFlow } & FlowPickPro
         <span className="fl-pick-hint">↗ 可点：切到该信号</span>
       </div>
 
-      <NodeList title="来源明细" nodes={f.sources} side="src" canPick={props.canPick} onPick={props.onPick} />
-      <NodeList title="去向明细" nodes={f.sinks} side="snk" canPick={props.canPick} onPick={props.onPick} />
+      {/*
+        2026-11-18（R57，用户要求）：**去掉来源/去向明细清单** ——
+        左侧语句窗已经能看代码，这两份清单是把流向图又抄了一遍，还占掉了状态机图要用的竖向空间。
+        流向图本身（圆角矩形可点）完全保留，切换信号的能力不变。
+        需要临时看清单时把 showDetailLists 打开即可（给调试/将来留口子）。
+      */}
+      {props.showDetailLists === true && (
+        <>
+          <NodeList title="来源明细" nodes={f.sources} side="src" canPick={props.canPick} onPick={props.onPick} />
+          <NodeList title="去向明细" nodes={f.sinks} side="snk" canPick={props.canPick} onPick={props.onPick} />
+        </>
+      )}
 
       {f.viaInstances.length > 0 && (
         <div className="fl-list">

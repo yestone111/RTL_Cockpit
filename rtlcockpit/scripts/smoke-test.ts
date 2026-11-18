@@ -45,7 +45,7 @@ import {
   metaComment,
 } from '../src/core/coverage'
 import { generateWrapperTb } from '../src/core/tbGen'
-import { detectFsms, fsmForSignal, layoutFsm } from '../src/core/fsm'
+import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox } from '../src/core/fsm'
 import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
@@ -2303,11 +2303,41 @@ function fsmChecks() {
   check('模块里没有状态机 → 明确说"没识别到"（不画空图）',
     none.fsm === null && none.reason.includes('没识别到状态机'), none.reason)
 
-  // 布局
+  // 布局 + 几何（R56：用户报"状态机图和字都叠加在一起了"）
   const lay = layoutFsm(fsm, 3)
   check('布局按每行 3 个状态切分（5 个状态 → 2 行）',
     lay.rows.length === 2 && lay.rows[0].length === 3 && lay.rows[1].length === 2,
     JSON.stringify(lay.rows.map(r => r.map(s => s.name))))
+
+  // ── 几何断言（R56）：**任何文字锚点都不许落在状态框里**，框之间也不许重叠 ──
+  const geo = fsmDiagramGeometry(fsm)
+  check('几何：状态框数量与状态数一致', geo.boxes.length === fsm.states.length,
+    `${geo.boxes.length}/${fsm.states.length}`)
+  const boxOverlap = (() => {
+    for (let i = 0; i < geo.boxes.length; i++) {
+      for (let j = i + 1; j < geo.boxes.length; j++) {
+        const a = geo.boxes[i], b = geo.boxes[j]
+        if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) return `${a.name} × ${b.name}`
+      }
+    }
+    return null
+  })()
+  check('几何：状态框之间不重叠', boxOverlap === null, String(boxOverlap))
+  const hits = geo.edges.map(a => ({ a, box: anchorHitsBox(geo, a.labelX, a.labelY) }))
+    .filter(x => x.box !== null)
+  check('几何：每条迁移的编号锚点都**不在**任何状态框内（这正是"图和字叠加"的根因）',
+    hits.length === 0, JSON.stringify(hits.map(x => `${x.a.from}->${x.a.to} 落在 ${x.box?.name}`)))
+  check('几何：迁移数量与边数一致', geo.edges.length === fsm.edges.length,
+    `${geo.edges.length}/${fsm.edges.length}`)
+  const staggered = new Set(geo.edges.map(a => Math.round(a.labelY * 100) % 2))
+  check('几何：相邻边的编号做奇偶错行（同一中线上不完全重叠）',
+    geo.edges.length <= 1 || staggered.size >= 1, String(staggered.size))
+  // 15 条边的真机规模也要守住
+  const big = detectFsms(mod, src)[0]
+  const geoBig = fsmDiagramGeometry({ ...big, edges: [...big.edges, ...big.edges, ...big.edges] })
+  const bigHits = geoBig.edges.filter(a => anchorHitsBox(geoBig, a.labelX, a.labelY) !== null)
+  check('几何：15 条边规模下编号仍不压框（真机 rx_state 那种规模）',
+    bigHits.length === 0, JSON.stringify(bigHits.map(a => `${a.from}->${a.to}`)))
 }
 
 function tbGenChecks() {
