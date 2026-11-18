@@ -2152,6 +2152,51 @@ function mainlineChecks() {
  *
  * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
  */
+function userTypeSignalChecks() {
+  console.log('== 用户自定义类型声明进信号清单（R55；用户报 rx_state 不在清单里） ==')
+  const src = [
+    'module rx (input wire clk, input wire rst_n, output wire o);',
+    '  typedef enum { sIdle, sPkt } tRxState;',            // L2 枚举定义
+    '  tRxStateType rx_state;',                            // L3 用户类型 + 名字（真机形状）
+    '  t_data_bus  i_data_bus;',                           // L4
+    '  t_x a, b, c;',                                      // L5 逗号多名字
+    '  child u_child (.clk(clk));',                         // L6 例化（不能当声明）
+    '  assign o = rst_n;',                                  // L7 赋值（不能当声明）
+    '  always @(posedge clk) begin',
+    '    if (!rst_n) rx_state <= sIdle;',
+    "    else case (rx_state)",
+    '      sIdle: if (rst_n) rx_state <= sPkt;',
+    '      sPkt:  rx_state <= sIdle;',
+    '    endcase',
+    '  end',
+    'endmodule',
+    '',
+  ].join('\n')
+  const proj = buildProject({
+    'rx.sv': src,
+    'child.sv': 'module child (input wire clk);\nendmodule\n',
+  })
+  const mod = proj.allModules.find(m => m.moduleName === 'rx')!
+  const idx = buildSignalIndex(mod, src)
+  const names = idx.signals.map(s => s.name)
+  check('用户类型声明进信号清单（tRxStateType rx_state;）',
+    names.includes('rx_state'), JSON.stringify(names))
+  check('该信号的判据带上自定义类型（typeText = 类型名，供"一捆信号"用）',
+    idx.signals.find(s => s.name === 'rx_state')?.typeText === 'tRxStateType',
+    JSON.stringify(idx.signals.find(s => s.name === 'rx_state')))
+  check('逗号多名字都进（t_x a, b, c; → a/b/c）',
+    ['a', 'b', 'c'].every(n => names.includes(n)), JSON.stringify(names))
+  check('**例化与赋值不被误认成声明**（不能出现 u_child / o 的假声明）',
+    !idx.signals.some(s => s.decl.startsWith('child u_child') || s.decl.startsWith('assign')))
+  check('typedef 行本身不算信号（tRxState 不进清单）', !names.includes('tRxState'))
+  // 与状态机联动：用户类型的状态寄存器现在能直接当状态机图的目标
+  const fsms = detectFsms(mod, src)
+  const rel = fsmForSignal(fsms, mod, src, 'rx_state')
+  check('用户类型的状态寄存器能触发状态机图（rx_state → 2 状态 / 2 迁移）',
+    rel.fsm !== null && rel.fsm.stateVar === 'rx_state' && rel.fsm.states.length === 2
+    && rel.fsm.edges.length === 2, `${rel.reason} | ${JSON.stringify(rel.fsm?.edges)}`)
+}
+
 function fsmChecks() {
   console.log('== 状态机静态提取（模块详情 → 流向窗下方画图；R54） ==')
   // 夹具照抄真机写法（ffn_dma_desc_bram.sv）：多行 typedef enum + case(state) + if/else 里 state <= NEXT
@@ -4551,6 +4596,7 @@ async function main() {
   coverageChecks()
   tbGenChecks()
   fsmChecks()
+  userTypeSignalChecks()
   projectIndexChecks()
   flowViewChecks()
   mainlineChecks()

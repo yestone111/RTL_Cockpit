@@ -167,6 +167,50 @@ function extractVerilogSignals(clean: string, mod: ModuleInfo): SignalDef[] {
       })
     }
   }
+
+  /**
+   * 第二趟：**用户自定义类型声明**（2026-11-18，R55）
+   *
+   * 背景（用户报）：`eth_board_link_channel_rx` 里的 `tRxStateType rx_state;` **不在信号清单里** ——
+   * 第一趟只认内建类型（wire/reg/logic/…），`<用户类型> <名字>;` 整行被跳过。
+   * 后果不只是"少一个信号"：它是**状态寄存器**，导致状态机图没法以它为基准、信号流向也缺它。
+   *
+   * 形状：`<TypeIdent> [位宽] <name> [数组], <name2>;`（不含 `(` / `=` / `.` / `:`）
+   * —— 有 `(` 的是例化、有 `=` 的是赋值/带初值、有 `.` 的是端口连接，都不算声明。
+   */
+  const KEYWORDS = new Set([
+    'module', 'endmodule', 'assign', 'always', 'always_ff', 'always_comb', 'always_latch', 'initial',
+    'function', 'endfunction', 'task', 'endtask', 'typedef', 'struct', 'enum', 'union', 'package',
+    'if', 'else', 'case', 'casez', 'casex', 'endcase', 'begin', 'end', 'for', 'while', 'repeat',
+    'parameter', 'localparam', 'generate', 'endgenerate', 'genvar', 'input', 'output', 'inout',
+    'wire', 'reg', 'logic', 'bit', 'byte', 'integer', 'longint', 'shortint', 'time', 'real',
+    'return', 'default', 'import', 'export', 'interface', 'endinterface', 'modport', 'class',
+  ])
+  const userDeclRe = /(?:^|[;{}\n])[ \t]*([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*(?:[ \t]*\[[^\]]*\])?(?:[ \t]*,[ \t]*[A-Za-z_]\w*(?:[ \t]*\[[^\]]*\])?)*)[ \t]*;/g
+  let um: RegExpExecArray | null
+  while ((um = userDeclRe.exec(body))) {
+    const typeWord = um[1]
+    if (KEYWORDS.has(typeWord)) continue
+    const listText = um[2]
+    const names: string[] = []
+    for (const part of listText.split(',')) {
+      const nm = /[ \t]*([A-Za-z_]\w*)/.exec(part)
+      if (nm) names.push(nm[1])
+    }
+    const stmtStart = bodyStart + um.index
+    for (const name of names) {
+      if (seen.has(name)) continue
+      seen.add(name)
+      signals.push({
+        name,
+        origin: 'internal',
+        line: lineOfOffset(stmtStart, clean),
+        decl: oneLine(um[0].replace(/^[;{}\n]/, '')),
+        // 自定义类型就是"一捆信号"的判据（与端口那条口径一致，R42）
+        typeText: typeWord,
+      })
+    }
+  }
   return signals
 }
 
