@@ -1209,6 +1209,7 @@ export default function App() {
                 funcRunning={!!funcProgress?.running}
                 onAnalyzeModule={() => void analyzeModules([insight.mod])}
                 onShowPortTiming={() => setShowPortTiming(true)}
+              onRevealLine={(line) => { if (detailTarget) setReveal({ file: detailTarget.file, line, nonce: Date.now() }) }}
               />
             )
           })()}

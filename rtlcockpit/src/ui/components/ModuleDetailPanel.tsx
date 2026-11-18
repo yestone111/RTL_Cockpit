@@ -21,6 +21,8 @@ import {
 import { analyzeSignalFlow, emptySignalFlow, type SignalFlow } from '../../core/signalFlow'
 import type { GenerateFrame, ModuleInfo } from '../../core/types'
 import SignalFlowView from './SignalFlowView'
+import { FsmDiagram } from './FsmDiagram'
+import { detectFsms, fsmForSignal, type FsmModel } from '../../core/fsm'
 
 interface TargetRef { moduleName: string; file: string; pathId?: string }
 
@@ -48,6 +50,8 @@ interface Props {
   onAnalyzeModule?: () => void
   /** 打开「接口时序」浮层（静态推导的示意波形；常驻入口，不需要开关） */
   onShowPortTiming?: () => void
+  /** 跳到源码某一行（状态机图的"证据行号"用；App 复用 reveal 通路） */
+  onRevealLine?: (line: number) => void
   /** 保存整份文件新内容（由 App 写回磁盘/状态） */
   onSaveSource: (newSource: string) => Promise<void>
   onClose: () => void
@@ -111,6 +115,12 @@ function SignalPopup(props: {
   canPick: (label: string) => boolean
   /** 点流向图节点 / 明细行 → 以该信号为基准重开两窗 */
   onPick: (name: string) => void
+  /** 该模块里的状态机（外层已算好；空数组 = 没认出） */
+  moduleFsms: FsmModel[]
+  /** 当前信号与状态机的关系 */
+  fsmInfo: { fsm: FsmModel | null; reason: string; statesTouched: string[] }
+  /** 跳到源码某行（状态机图的证据行号） */
+  onRevealLine?: (line: number) => void
 }) {
   const { signal, snippets, flow, mod, source, editable } = props
 
@@ -319,6 +329,17 @@ function SignalPopup(props: {
           </div>
           <div className="signal-popup-body signal-flow-body">
             <SignalFlowView flow={flow} canPick={props.canPick} onPick={props.onPick} />
+            {/* 2026-11-18（R54）：信号涉及状态机时，在流向窗**下方**画状态机图（静态推导，带证据行号） */}
+            {props.fsmInfo.fsm !== null
+              ? (
+                <FsmDiagram fsm={props.fsmInfo.fsm} highlight={props.fsmInfo.statesTouched} reason={props.fsmInfo.reason}
+                            onReveal={(line) => props.onRevealLine?.(line)} />
+              )
+              : (props.moduleFsms.length > 0 && (
+                <div className="fsm-none" data-testid="fsm-none">
+                  该模块有状态机（{props.moduleFsms.map(f => f.stateVar).join('、')}），但{props.fsmInfo.reason}
+                </div>
+              ))}
           </div>
         </div>
 
@@ -331,6 +352,15 @@ function SignalPopup(props: {
 export default function ModuleDetailPanel(p: Props) {
   const f = p.complexity.factors
   const [activeSignal, setActiveSignal] = useState<SignalDef | null>(null)
+  /** 该模块里的状态机（静态提取；空数组 = 没认出状态机） */
+  const moduleFsms = useMemo(() => detectFsms(p.mod, p.source), [p.mod, p.source])
+  /** 当前信号与状态机的关系（是不是状态寄存器 / 在分支里被引用 / 不相关） */
+  const fsmInfo = useMemo(
+    () => (activeSignal === null
+      ? { fsm: null, reason: '还没选中信号', statesTouched: [] as string[] }
+      : fsmForSignal(moduleFsms, p.mod, p.source, activeSignal.name)),
+    [moduleFsms, activeSignal, p.mod, p.source],
+  )
   const [signalFilter, setSignalFilter] = useState('')
 
   const filteredSignals = p.signalIndex.signals.filter(s =>
@@ -542,6 +572,9 @@ export default function ModuleDetailPanel(p: Props) {
           onClose={() => setActiveSignal(null)}
           // 只有「本模块信号清单里的另一个信号」才可切：实例端口连的就是当前这条线，
           // 常量/表达式占位不是信号——让它们不可点，比点了没反应诚实。
+          moduleFsms={moduleFsms}
+          fsmInfo={fsmInfo}
+          onRevealLine={p.onRevealLine}
           canPick={(label) => label !== activeSignal.name && signalByName.has(label)}
           onPick={pickSignal}
         />

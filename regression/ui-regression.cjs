@@ -3325,6 +3325,145 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
     try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
   }
 
+  console.log('\n== RT-N42 状态机图：模块详情选中信号 → 流向窗**下方**画状态机（静态推导；2026-11-18） ==')
+  {
+    const tmpFsm = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-fsm-'))
+    try {
+      fs.writeFileSync(path.join(tmpFsm, 'fsm_dut.sv'), [
+        'module fsm_dut (input wire clk, input wire rst_n, input wire i_go, input wire i_done,',
+        '               input wire [7:0] i_d, output wire o_busy);',
+        '  typedef enum {',
+        '    S_IDLE,',
+        '    S_REQ,',
+        '    S_WAIT,',
+        '    S_DONE,',
+        '  } t_state;',
+        '  t_state state;',
+        '  logic busy;',
+        '  always @(posedge clk) begin',
+        "    if (!rst_n) begin state <= S_IDLE; busy <= 1'b0; end",
+        '    else case (state)',
+        '      S_IDLE: begin',
+        '        if (i_go) state <= S_REQ;',
+        '      end',
+        '      S_REQ: begin',
+        "        busy <= 1'b1;",
+        '        state <= S_WAIT;',
+        '      end',
+        '      S_WAIT: begin',
+        '        if (i_done) state <= S_DONE;',
+        '      end',
+        '      S_DONE: begin',
+        "        busy <= 1'b0;",
+        '        state <= S_IDLE;',
+        '      end',
+        '    endcase',
+        '  end',
+        '  assign o_busy = busy;',
+        'endmodule',
+        '',
+      ].join('\n'))
+      fs.writeFileSync(path.join(tmpFsm, 'comb.sv'), [
+        'module comb (input wire a, input wire b, output wire y);',
+        '  assign y = a & b;',
+        'endmodule',
+        '',
+      ].join('\n'))
+      // 顶层例化：框图里才会出现子实例框（ⓘ 按钮走 RT-N10 同一条路）
+      fs.writeFileSync(path.join(tmpFsm, 'top.sv'), [
+        'module top (input wire clk, input wire rst_n, input wire i_go, input wire i_done,',
+        '            input wire [7:0] i_d, output wire o_busy, output wire y);',
+        '  fsm_dut u_fsm (.clk(clk), .rst_n(rst_n), .i_go(i_go), .i_done(i_done),',
+        '                 .i_d(i_d), .o_busy(o_busy));',
+        '  comb u_comb (.a(clk), .b(rst_n), .y(y));',
+        'endmodule',
+        '',
+      ].join('\n'))
+
+      await page.setViewportSize({ width: 1400, height: 900 })
+      await loadProject(tmpFsm, 2200)
+      // 打开 fsm_dut 的模块详情：走"子实例 ⓘ"（RT-N10 同一条路）
+      let opened = await page.evaluate(openInstanceDetail, 'u_fsm')
+      if (opened === 'expanded') { await page.waitForTimeout(700); opened = await page.evaluate(openInstanceDetail, 'u_fsm') }
+      await page.waitForTimeout(900)
+      const hasPanel = await page.evaluate(() => !!document.querySelector('.module-detail-panel'))
+      hasPanel ? ok(`打开了 fsm_dut 的模块详情（${opened}）`) : bad(`模块详情没打开：${opened}`)
+
+      // ① 选中 busy（在 S_REQ / S_DONE 分支里被赋值 → 涉及状态机）→ 流向窗下方出现状态机图
+      //    注：状态寄存器 `state` 是"用户自定义类型"声明，目前不在信号清单里（既有解析差异，另行跟进）
+      await page.evaluate(() => {
+        const chip = Array.from(document.querySelectorAll('.signal-chip'))
+          .find(c => (c.textContent || '').trim() === 'busy')
+        chip?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(900)
+      const fsm = await page.evaluate(() => {
+        const sec = document.querySelector('[data-testid=fsm-section]')
+        if (!sec) return { has: false }
+        return {
+          has: true,
+          states: Array.from(sec.querySelectorAll('[data-testid^="fsm-state-"]')).map(e => e.getAttribute('data-testid')),
+          edges: Array.from(sec.querySelectorAll('[data-testid^="fsm-edge-row-"]')).length,
+          reason: (sec.querySelector('[data-testid=fsm-reason]')?.textContent || '').trim(),
+          diagram: !!sec.querySelector('[data-testid=fsm-diagram]'),
+          badge: (sec.querySelector('.fsm-badge')?.textContent || '').trim(),
+          lineBtns: Array.from(sec.querySelectorAll('.fsm-line')).length,
+        }
+      })
+      fsm.has && fsm.diagram
+        ? ok('选中状态寄存器后，右侧流向窗下方出现状态机图')
+        : bad(`没有出现状态机图：${JSON.stringify(fsm)}`)
+      (fsm.states ?? []).length === 4 && fsm.edges === 4
+        ? ok(`图上 4 个状态、4 条迁移（${(fsm.states ?? []).join(' ')}）`)
+        : bad(`状态/迁移数量不对：${JSON.stringify({ states: fsm.states, edges: fsm.edges })}`)
+      ;(fsm.states ?? []).length === 4 && fsm.edges === 4
+        ? ok(`图上 4 个状态、4 条迁移（${(fsm.states ?? []).map(x => String(x).replace('fsm-state-', '')).join(' ')}）`)
+        : bad(`状态/迁移数量不对：${JSON.stringify({ states: fsm.states, edges: fsm.edges })}`)
+      (fsm.reason ?? '').includes('状态') && (fsm.reason ?? '').includes('busy')
+        ? ok(`说明写清"为什么画这张图"（「${fsm.reason}」）`)
+        : bad(`没有说明：${fsm.reason}`)
+      // busy 在 S_REQ / S_DONE 里被赋值 → 这两个状态要被高亮
+      const hi = await page.evaluate(() => Array.from(document.querySelectorAll('[data-testid=fsm-section] .fsm-state.hi'))
+        .map(e => e.getAttribute('data-testid')))
+      hi.some(t => t === 'fsm-state-S_REQ') && hi.some(t => t === 'fsm-state-S_DONE')
+        ? ok(`信号触及的状态被高亮（${hi.join(' ')}）`)
+        : bad(`高亮状态不对：${JSON.stringify(hi)}`)
+      (fsm.badge ?? '').includes('非仿真')
+        ? ok('明确标注"静态推导 · 非仿真"（不假装是仿真结果）')
+        : bad(`缺少非仿真标注：${fsm.badge}`)
+      (fsm.lineBtns ?? 0) >= 4
+        ? ok(`每条迁移都带证据行号（${fsm.lineBtns} 个可点行号）`)
+        : bad(`证据行号不足：${fsm.lineBtns}`)
+
+      // ② 选中与状态机无关的信号（rst_n 只在复位分支出现）→ 不画图，但说明"有状态机但该信号不涉及"
+      await page.evaluate(() => {
+        // ⚠ 只在**弹窗内部**找 ✕：详情面板头部也有 ✕，点错会把整个面板关掉（实测踩到）
+        const popup = document.querySelector('.signal-popup')
+        const btn = popup && Array.from(popup.querySelectorAll('button')).find(b => (b.textContent || '').trim() === '✕')
+        btn?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+        return btn ? 'closed-popup' : 'no-popup-close'
+      })
+      await page.waitForTimeout(600)
+      await page.evaluate(() => {
+        const chip = Array.from(document.querySelectorAll('.signal-chip'))
+          .find(c => (c.textContent || '').trim() === 'rst_n')
+        chip?.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      })
+      await page.waitForTimeout(800)
+      const none = await page.evaluate(() => ({
+        hasSec: !!document.querySelector('[data-testid=fsm-section]'),
+        note: (document.querySelector('[data-testid=fsm-none]')?.textContent || '').trim(),
+      }))
+      !none.hasSec && none.note.includes('不涉及状态机')
+        ? ok(`与状态机无关的信号：不画图，但明确说明（「${none.note.slice(0, 50)}」）`)
+        : bad(`无关信号的处理不对：${JSON.stringify(none)}`)
+    } catch (e) {
+      bad(`RT-N42 执行异常：${e.message}`, '检查状态机提取/挂载位置/选中信号流程')
+    }
+    try { fs.rmSync(tmpFsm, { recursive: true, force: true }) } catch { /* ignore */ }
+    try { await loadProject(PROJECT, 2000) } catch { /* ignore */ }
+  }
+
   console.log('\n== RT-N41 一键自动仿真（P2b）：生成 TB → verilator → 覆盖率回写（需宿主重启；未重启则明确 SKIP） ==')
   {
     const tmpSim = fs.mkdtempSync(path.join(os.tmpdir(), 'rtl-simgen-'))

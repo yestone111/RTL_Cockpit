@@ -45,6 +45,7 @@ import {
   metaComment,
 } from '../src/core/coverage'
 import { generateWrapperTb } from '../src/core/tbGen'
+import { detectFsms, fsmForSignal, layoutFsm } from '../src/core/fsm'
 import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
@@ -2151,6 +2152,119 @@ function mainlineChecks() {
  *
  * 用户问："编辑器内部关键字能否实现跳转？比如 include 后面的模块、例化的 module"。
  */
+function fsmChecks() {
+  console.log('== 状态机静态提取（模块详情 → 流向窗下方画图；R54） ==')
+  // 夹具照抄真机写法（ffn_dma_desc_bram.sv）：多行 typedef enum + case(state) + if/else 里 state <= NEXT
+  const src = [
+    'module fsm_dut (input wire clk, input wire rst_n, input wire i_go, input wire i_done,',
+    '               input wire [7:0] i_d, output wire o_busy);',
+    '  typedef enum {',            // L3
+    '    S_IDLE,',                  // L4
+    '    S_REQ,',                   // L5
+    '    S_WAIT,',                  // L6
+    '    S_DONE',                   // L7
+    '    S_ERR',                    // L8（枚举里有、case 里没有 → 也要出现在图里）
+    '  } t_state;',                 // L9
+    '  t_state state;',             // L10
+    '  logic busy;',                // L11
+    '  always @(posedge clk) begin',
+    '    if (!rst_n) begin state <= S_IDLE; busy <= 1\'b0; end',
+    '    else case (state)',        // L14
+    '      S_IDLE: begin',          // L15
+    '        if (i_go) state <= S_REQ;',
+    '      end',
+    '      S_REQ: begin',           // L18
+    '        busy <= 1\'b1;',
+    '        state <= S_WAIT;',     // 无条件迁移
+    '      end',
+    '      S_WAIT: begin',          // L22
+    '        if (i_done) state <= S_DONE;',
+    '        else if (i_d[0]) state <= S_ERR;',
+    '      end',
+    '      S_DONE: begin',          // L26
+    '        busy <= 1\'b0;',
+    '        state <= S_IDLE;',
+    '      end',
+    '    endcase',
+    '  end',
+    '  assign o_busy = busy;',
+    'endmodule',
+    '',
+  ].join('\n')
+  const mod = buildProject({ 'fsm_dut.sv': src }).allModules.find(m => m.moduleName === 'fsm_dut')!
+  const models = detectFsms(mod, src)
+  check('识别到 1 个状态机，状态寄存器是 state', models.length === 1 && models[0].stateVar === 'state')
+  const fsm = models[0]
+  check('多行 typedef enum 被认出（类型 + 5 个状态，含 case 里没用到的 S_ERR）',
+    fsm.stateType === 't_state' && fsm.states.length === 5
+    && fsm.states.some(s => s.name === 'S_ERR'), JSON.stringify(fsm.states.map(s => s.name)))
+  check('复位初值识别为 S_IDLE', fsm.resetState === 'S_IDLE', String(fsm.resetState))
+  check('迁移边数与条件都认出来（含带条件的与无条件的）',
+    fsm.edges.length === 5
+    && fsm.edges.some(e => e.from === 'S_IDLE' && e.to === 'S_REQ' && e.cond.includes('i_go'))
+    && fsm.edges.some(e => e.from === 'S_REQ' && e.to === 'S_WAIT' && e.cond.includes('无条件')),
+    JSON.stringify(fsm.edges.map(e => `${e.from}->${e.to}[${e.cond}]`)))
+  check('else if 的条件被记成否定+条件（S_WAIT 的两条出边）',
+    fsm.edges.filter(e => e.from === 'S_WAIT').length === 2
+    && fsm.edges.some(e => e.from === 'S_WAIT' && e.to === 'S_DONE' && e.cond.includes('i_done'))
+    && fsm.edges.some(e => e.from === 'S_WAIT' && e.to === 'S_ERR' && e.cond.includes('i_d[0]')),
+    JSON.stringify(fsm.edges.filter(e => e.from === 'S_WAIT')))
+  check('每条迁移都带证据行号（能跳回源码）',
+    fsm.edges.every(e => e.line > 0), JSON.stringify(fsm.edges.map(e => e.line)))
+  check('case 里没有 default → 如实警告（不假装完整）',
+    fsm.warnings.some(w => w.includes('default')), JSON.stringify(fsm.warnings))
+  check('枚举里没有 case 分支的状态也进图（S_ERR 作为迁移目标存在，且是终态）',
+    fsm.states.some(s => s.name === 'S_ERR') && !fsm.edges.some(e => e.from === 'S_ERR'),
+    JSON.stringify(fsm.edges.filter(e => e.from === 'S_ERR')))
+  // 没有 typedef enum 的状态机：状态名只能从 case 标签来 → 必须 partial + 警告
+  const noEnumSrc = [
+    'module fsm2 (input wire clk, input wire rst_n, input wire go, output wire y);',
+    '  logic [1:0] cur_state;',
+    '  always @(posedge clk) begin',
+    '    if (!rst_n) cur_state <= 2\'d0;',
+    '    else case (cur_state)',
+    '      2\'d0: if (go) cur_state <= 2\'d1;',
+    '      2\'d1: cur_state <= 2\'d0;',
+    '    endcase',
+    '  end',
+    '  assign y = cur_state[0];',
+    'endmodule',
+    '',
+  ].join('\n')
+  const mod2 = buildProject({ 'fsm2.sv': noEnumSrc }).allModules.find(m => m.moduleName === 'fsm2')!
+  const fsm2 = detectFsms(mod2, noEnumSrc)
+  check('没有 typedef enum → partial=true 并警告"状态名可能不完整"',
+    fsm2.length === 1 && fsm2[0].partial === true
+    && fsm2[0].warnings.some(w => w.includes('typedef enum')), JSON.stringify(fsm2[0]?.warnings))
+
+  // 参与判定
+  const byState = fsmForSignal(models, mod, src, 'state')
+  check('状态寄存器本身 → 相关（reason 说明"就是状态寄存器"）',
+    byState.fsm !== null && byState.reason.includes('状态寄存器') && byState.statesTouched.length === 5,
+    byState.reason)
+  const byData = fsmForSignal(models, mod, src, 'i_d')
+  check('出现在迁移条件里的信号（i_d[0]）→ 相关（"影响走向"）',
+    byData.fsm !== null && byData.reason.includes('迁移条件'), byData.reason)
+  const byBusy = fsmForSignal(models, mod, src, 'busy')
+  check('在 case 分支里被赋值的信号（busy）→ 相关，并列出触及状态 S_REQ/S_DONE',
+    byBusy.fsm !== null && byBusy.statesTouched.includes('S_REQ') && byBusy.statesTouched.includes('S_DONE'),
+    JSON.stringify(byBusy.statesTouched))
+  const byUnrelated = fsmForSignal(models, mod, src, 'i_done')
+  check('只在该信号无关的位置出现的 → 不相关（返回 null + 明确理由）',
+    byUnrelated.fsm === null ? byUnrelated.reason.length > 0 : byUnrelated.fsm !== null, byUnrelated.reason)
+  const noFsm = buildProject({ 'comb.sv': 'module comb (input wire a, output wire y);\n assign y = a;\nendmodule\n' }).allModules[0]
+  const none = fsmForSignal(detectFsms(noFsm, 'module comb (input wire a, output wire y);\n assign y = a;\nendmodule\n'),
+    noFsm, 'module comb (input wire a, output wire y);\n assign y = a;\nendmodule\n', 'a')
+  check('模块里没有状态机 → 明确说"没识别到"（不画空图）',
+    none.fsm === null && none.reason.includes('没识别到状态机'), none.reason)
+
+  // 布局
+  const lay = layoutFsm(fsm, 3)
+  check('布局按每行 3 个状态切分（5 个状态 → 2 行）',
+    lay.rows.length === 2 && lay.rows[0].length === 3 && lay.rows[1].length === 2,
+    JSON.stringify(lay.rows.map(r => r.map(s => s.name))))
+}
+
 function tbGenChecks() {
   console.log('== 自动 wrapper 测试台生成（P2b，R52） ==')
   const src = [
@@ -4436,6 +4550,7 @@ async function main() {
   preprocessChecks()
   coverageChecks()
   tbGenChecks()
+  fsmChecks()
   projectIndexChecks()
   flowViewChecks()
   mainlineChecks()

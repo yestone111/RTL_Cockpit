@@ -1285,3 +1285,29 @@ pre.signal-snippet-code mark.sig-hit-token {
 .coverage-path { flex: 0 1 380px; min-width: 180px; padding: 3px 6px; border: 1px solid #ccc; border-radius: 4px; font: inherit; }
 .coverage-sim { padding: 6px 12px; background: #eef6ff; border-bottom: 1px solid #d6e4f5; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 11.5px; }
 .coverage-sim.running { background: #fff8e6; border-bottom-color: #f0e0b8; }
+
+/* ── 状态机图（模块详情 → 流向窗下方；2026-11-18，R54） ─────────────── */
+.fsm-section { margin-top: 10px; padding: 8px 10px; border-top: 1px dashed #d8dde3; }
+.fsm-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.fsm-head .spacer { flex: 1 1 auto; }
+.fsm-type { color: #666; font-family: ui-monospace, monospace; }
+.fsm-count { color: #666; }
+.fsm-badge { background: #fff3d6; color: #7a5a12; border-radius: 3px; padding: 0 5px; font-size: 11px; }
+.fsm-reason { color: #445; margin: 4px 0 6px; font-size: 12px; }
+.fsm-reason code { background: #f2f4f7; padding: 0 4px; border-radius: 3px; }
+.fsm-svg { display: block; }
+.fsm-state rect { fill: #f7f9fc; stroke: #9fb0c2; stroke-width: 1.2; }
+.fsm-state text { fill: #26323d; font-family: ui-monospace, monospace; }
+.fsm-state.hi rect { fill: #e8f4ff; stroke: #3d7fc4; stroke-width: 1.8; }
+.fsm-state.reset rect { stroke-dasharray: 4 3; }
+.fsm-edge text { fill: #5a6b7a; font-family: ui-monospace, monospace; }
+.fsm-edge.strong text { fill: #1f4e79; font-weight: 600; }
+.fsm-edges { margin-top: 6px; max-height: 160px; overflow: auto; }
+.fsm-edge-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; padding: 1px 0; opacity: .75; }
+.fsm-edge-row.strong { opacity: 1; }
+.fsm-edge-row code { background: #f2f4f7; padding: 0 4px; border-radius: 3px; }
+.fsm-arrow-txt { color: #888; }
+.fsm-cond { color: #555; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 320px; }
+.fsm-line { background: none; border: 1px solid #ccd4dd; border-radius: 3px; font-size: 10.5px; cursor: pointer; padding: 0 3px; }
+.fsm-warn { margin-top: 6px; color: #8a6a12; font-size: 11.5px; }
+.fsm-none { margin-top: 10px; padding: 6px 10px; border-top: 1px dashed #d8dde3; color: #777; font-size: 12px; }
