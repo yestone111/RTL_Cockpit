@@ -19,6 +19,8 @@ import { API_BASE } from '../core/apiBase'
 import { preprocessProject, type DefineSet } from '../core/preprocess'
 import { DefineFilter } from './components/DefineFilter'
 import { CoveragePanel } from './components/CoveragePanel'
+import { FsmDiagram } from './components/FsmDiagram'
+import type { FsmModel } from '../core/fsm'
 import { parseLcov, aggregateByModule, resolveCoveragePath, type CoverageReport } from '../core/coverage'
 import { computeDomains } from '../core/clock'
 import { moduleForFile } from '../core/cursorMap'
@@ -638,6 +640,15 @@ export default function App() {
   /** 工程里可用的 SDC 文件（`.sdc` 本来就在 files 里 —— /fs/tree 返回全部文件） */
   /** 自动仿真（P2b）：宿主端生成 TB → verilator → 回写 lcov，然后重载覆盖率 */
   const [simGen, setSimGen] = useState<{ running: boolean; message: string }>({ running: false, message: '' })
+  /** 状态机大窗口（R59）：{fsm, highlight, reason}，null=关闭 */
+  const [fsmPopup, setFsmPopup] = useState<{ fsm: FsmModel; highlight: string[]; reason: string } | null>(null)
+  // Esc 关闭状态机大窗口
+  useEffect(() => {
+    if (!fsmPopup) return
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setFsmPopup(null) }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [fsmPopup])
   const runAutoSim = useCallback(() => {
     const moduleName = current?.moduleName ?? ''
     if (!moduleName) { setSimGen({ running: false, message: '没有选中模块：请把光标放到某个模块里，或先打开模块详情' }); return }
@@ -1210,6 +1221,7 @@ export default function App() {
                 onAnalyzeModule={() => void analyzeModules([insight.mod])}
                 onShowPortTiming={() => setShowPortTiming(true)}
               onRevealLine={(line) => { if (detailTarget) setReveal({ file: detailTarget.file, line, nonce: Date.now() }) }}
+              onOpenFsm={(fsm, highlight, reason) => setFsmPopup({ fsm, highlight, reason })}
               />
             )
           })()}
@@ -1283,6 +1295,29 @@ export default function App() {
           else alert(`时序报告导入失败：${r.error}`)
         }}
       />
+
+      {/* 状态机大窗口（R59）：置顶覆盖、接近全屏，宽度按需自动换列 */}
+      {fsmPopup && (
+        <div className="fsm-overlay" data-testid="fsm-overlay" onClick={(e) => {
+          if (e.target === e.currentTarget) setFsmPopup(null)
+        }}>
+          <div className="fsm-modal">
+            <div className="fsm-modal-head">
+              <b>🧩 状态机：{fsmPopup.fsm.stateVar}</b>
+              {fsmPopup.fsm.stateType && <span className="fsm-type">{fsmPopup.fsm.stateType}</span>}
+              <span className="spacer" />
+              <button className="mini-btn" data-testid="fsm-close" onClick={() => setFsmPopup(null)}>关闭（Esc）</button>
+            </div>
+            <div className="fsm-modal-body">
+              <FsmDiagram fsm={fsmPopup.fsm} highlight={fsmPopup.highlight} reason={fsmPopup.reason}
+                          onReveal={(line) => {
+                            if (!detailTarget) return
+                            setReveal({ file: detailTarget.file, line, nonce: Date.now() })
+                          }} />
+            </div>
+          </div>
+        </div>
+      )}
 
       <SchedulePanel
         result={schedule}

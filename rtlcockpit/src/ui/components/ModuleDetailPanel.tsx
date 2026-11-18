@@ -52,6 +52,8 @@ interface Props {
   onShowPortTiming?: () => void
   /** 跳到源码某一行（状态机图的"证据行号"用；App 复用 reveal 通路） */
   onRevealLine?: (line: number) => void
+  /** 打开状态机大窗口（R59） */
+  onOpenFsm?: (fsm: FsmModel, highlight: string[], reason: string) => void
   /** 保存整份文件新内容（由 App 写回磁盘/状态） */
   onSaveSource: (newSource: string) => Promise<void>
   onClose: () => void
@@ -121,6 +123,8 @@ function SignalPopup(props: {
   fsmInfo: { fsm: FsmModel | null; reason: string; statesTouched: string[] }
   /** 跳到源码某行（状态机图的证据行号） */
   onRevealLine?: (line: number) => void
+  /** 打开**状态机大窗口**（R59：流向窗地方太小 → 独立置顶大窗） */
+  onOpenFsm?: (fsm: FsmModel, highlight: string[], reason: string) => void
 }) {
   const { signal, snippets, flow, mod, source, editable } = props
 
@@ -329,11 +333,16 @@ function SignalPopup(props: {
           </div>
           <div className="signal-popup-body signal-flow-body">
             <SignalFlowView flow={flow} canPick={props.canPick} onPick={props.onPick} />
-            {/* 2026-11-18（R54）：信号涉及状态机时，在流向窗**下方**画状态机图（静态推导，带证据行号） */}
+            {/* 2026-11-18（R59，用户）：流 向窗里地方太小 → 改成**一个按钮**，点开在**独立大窗口**里看状态机 */}
             {props.fsmInfo.fsm !== null
               ? (
-                <FsmDiagram fsm={props.fsmInfo.fsm} highlight={props.fsmInfo.statesTouched} reason={props.fsmInfo.reason}
-                            onReveal={(line) => props.onRevealLine?.(line)} />
+                <div className="fsm-entry" data-testid="fsm-entry">
+                  <button className="mini-btn fsm-open" data-testid="fsm-open"
+                          onClick={() => props.onOpenFsm?.(props.fsmInfo.fsm!, props.fsmInfo.statesTouched, props.fsmInfo.reason)}>
+                    🧩 打开状态机图（{props.fsmInfo.fsm.states.length} 状态 / {props.fsmInfo.fsm.edges.length} 迁移）
+                  </button>
+                  <span className="fsm-entry-hint">{props.fsmInfo.reason}</span>
+                </div>
               )
               : (props.moduleFsms.length > 0 && (
                 <div className="fsm-none" data-testid="fsm-none">
@@ -575,6 +584,7 @@ export default function ModuleDetailPanel(p: Props) {
           moduleFsms={moduleFsms}
           fsmInfo={fsmInfo}
           onRevealLine={p.onRevealLine}
+          onOpenFsm={p.onOpenFsm}
           canPick={(label) => label !== activeSignal.name && signalByName.has(label)}
           onPick={pickSignal}
         />

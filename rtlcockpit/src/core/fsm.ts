@@ -477,7 +477,8 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       slotMap.set(p.rb, slot + 1)
       // 垂直通道的 x：左/右 gutter 的中线（多条边时按 slot 错开 8px，避免完全重合）
       const baseX = goingDown ? (width - gutterR / 2) : (gutterL / 2)
-      const gx = baseX + (slot % 2 === 0 ? -6 : 6)
+      const reverseG = plan.some(x => x !== p && x.e.from === p.e.to && x.e.to === p.e.from)
+      const gx = baseX + (slot % 2 === 0 ? -6 : 6) + (reverseG ? 6 : 0)
       const y1 = a.y + a.h / 2
       const y2 = b.y + b.h / 2
       const startX = goingDown ? a.x + a.w : a.x
@@ -500,9 +501,14 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     const bandTop = rowY[band] + boxH
     const slot = slotUsed.get(band) ?? 0
     slotUsed.set(band, slot + 1)
+    // 反向边（A→B 与 B→A）必须**各自一条 lane**，否则会叠成"一根线两个方向"
+    const reverse = edges.some(x => x.from === p.e.to && x.to === p.e.from)
     const laneY = bandTop + 30 + slot * labelSlot
-    const ax = a.x + a.w / 2
-    const bx = b.x + b.w / 2
+    // 竖线按槽位奇偶左右错开 ±6px：否则同一状态框进出两条边会共用同一条竖线，
+    // 看起来就是"一根线上两个方向"（用户报的就是这个）。错开后两条线各走各的。
+    const shift = slot % 2 === 0 ? -6 : 6
+    const ax = a.x + a.w / 2 + shift
+    const bx = b.x + b.w / 2 + shift
     const startY = a.y + a.h
     const endY = p.kind === 'down-adj' ? b.y - 2 : b.y + b.h + 2
     const labelW = Math.min(estimateTextWidth(text), labelColW - 12)

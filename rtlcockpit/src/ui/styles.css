@@ -1325,3 +1325,14 @@ pre.signal-snippet-code mark.sig-hit-token {
 .fsm-path.strong { stroke: #3d7fc4; }
 .fsm-path { stroke: #5a6b7a; }
 .fsm-lead { stroke: #9fb0c2; }
+
+/* 状态机大窗口（R59）：置顶覆盖、接近全屏，宽度大了以后状态框自动换列 */
+.fsm-entry { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px dashed #d8dde3; }
+.fsm-entry-hint { color: #667; font-size: 11.5px; }
+.fsm-overlay { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 80; display: flex; align-items: center; justify-content: center; }
+.fsm-modal { width: min(1400px, 94vw); height: min(900px, 90vh); display: flex; flex-direction: column; background: #fff; border-radius: 10px; box-shadow: 0 12px 48px rgba(0,0,0,.4); overflow: hidden; }
+.fsm-modal-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid #e3e3e3; font-size: 13px; }
+.fsm-modal-head .spacer { flex: 1 1 auto; }
+.fsm-modal-body { flex: 1 1 auto; overflow: auto; padding: 12px 14px 18px; }
+/* 大窗口里网格更疏（默认 4 列，大屏可读） */
+.fsm-modal-body .fsm-svg { max-width: 100%; }

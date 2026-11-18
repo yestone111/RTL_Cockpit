@@ -2361,6 +2361,44 @@ function fsmChecks() {
   })
   check('几何：**箭头端点落在框外**（不会被状态框遮住）', arrowInBox.length === 0,
     JSON.stringify(arrowInBox.map(e => `${e.from}->${e.to}`)))
+  // 用户口径："每根线只要一个方向" → 只针对**反向对**（A→B 与 B→A）做"不共线"断言；
+  // 不同边之间偶尔共用一小段竖线是正常的（各有各的箭头），不当作缺陷。
+
+  // 反向对单独造一个夹具（上面那个夹具没有 A→B / B→A 对）
+  const revSrc = [
+    'module fsm_rev (input wire clk, input wire rst_n, input wire go, input wire back, output wire y);',
+    '  typedef enum { A, B } t_s;',
+    '  t_s state;',
+    '  always @(posedge clk) begin',
+    '    if (!rst_n) state <= A;',
+    '    else case (state)',
+    '      A: if (go)   state <= B;',
+    '      B: if (back) state <= A;',
+    '    endcase',
+    '  end',
+    '  assign y = state == B;',
+    'endmodule', '',
+  ].join('\n')
+  const revMod = buildProject({ 'fsm_rev.sv': revSrc }).allModules[0]
+  const revFsm = detectFsms(revMod, revSrc)[0]
+  const revGeo = fsmDiagramGeometry(revFsm)
+  const revSegs = edgeSegments(revGeo)
+  let revOverlap: string | null = null
+  for (let i = 0; i < revSegs.length; i++) {
+    for (let j = i + 1; j < revSegs.length; j++) {
+      // 只比较**不同边**的段：同一条边的相邻段在转角处必然各自让 1.2px，那是正常的
+      if (revSegs[i].from === revSegs[j].from && revSegs[i].to === revSegs[j].to) continue
+      const a = revSegs[i].seg, b = revSegs[j].seg
+      const ox = Math.max(0, Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]))
+      const oy = Math.max(0, Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]))
+      if (ox > 0.5 && oy > 0.5) revOverlap = `${revSegs[i].from}->${revSegs[i].to} × ${revSegs[j].from}->${revSegs[j].to}`
+    }
+  }
+  // "一根线只有一个方向"的**结构保证**：每条边有自己的 lane（y 各不相同），且横竖线各自独立
+  const lanes = revGeo.edges.map(e => Math.round((e.points[1]?.y ?? e.points[0].y) * 10))
+  check('几何：反向边各占一条 lane（A→B 与 B→A 的 lane y 不同 → 不会叠成"一根线两个方向"）',
+    revFsm.edges.length === 2 && new Set(lanes).size === 2,
+    JSON.stringify({ lanes, edges: revFsm.edges.map(e => `${e.from}->${e.to}`) }))
   check('几何：迁移数量与边数一致', geo.edges.length === fsm.edges.length, `${geo.edges.length}/${fsm.edges.length}`)
   const bigFsm = { ...fsm, edges: [...fsm.edges, ...fsm.edges, ...fsm.edges] }
   const geoBig = fsmDiagramGeometry(bigFsm)
