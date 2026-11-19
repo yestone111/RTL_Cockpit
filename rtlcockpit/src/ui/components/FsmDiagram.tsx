@@ -66,13 +66,13 @@ export function FsmDiagram(props: FsmDiagramProps) {
         <svg className="fsm-svg" data-testid="fsm-diagram" width={geo.width} height={geo.height}
              viewBox={`0 0 ${geo.width} ${geo.height}`} role="img" aria-label={`${fsm.stateVar} 状态机`}>
           <defs>
-            <marker id="fsm-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+            <marker id="fsm-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth={FSM_LAYERED_OPTS.markerSize} markerHeight={FSM_LAYERED_OPTS.markerSize} markerUnits="userSpaceOnUse" orient="auto">
               <path d="M 0 0 L 8 4 L 0 8 z" fill="#5a6b7a" />
             </marker>
-            <marker id="fsm-arrow-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+            <marker id="fsm-arrow-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth={FSM_LAYERED_OPTS.markerSize} markerHeight={FSM_LAYERED_OPTS.markerSize} markerUnits="userSpaceOnUse" orient="auto">
               <path d="M 0 0 L 8 4 L 0 8 z" fill="#e8890c" />
             </marker>
-            <marker id="fsm-arrow-lit" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto">
+            <marker id="fsm-arrow-lit" viewBox="0 0 8 8" refX="7" refY="4" markerWidth={FSM_LAYERED_OPTS.markerSize} markerHeight={FSM_LAYERED_OPTS.markerSize} markerUnits="userSpaceOnUse" orient="auto">
               <path d="M 0 0 L 8 4 L 0 8 z" fill="#1f6fb2" />
             </marker>
           </defs>

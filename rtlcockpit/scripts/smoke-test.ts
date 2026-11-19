@@ -2431,6 +2431,19 @@ function fsmChecks() {
     !!loop && Math.hypot(loop.points[0].x - loop.points[loop.points.length - 1].x,
       loop.points[0].y - loop.points[loop.points.length - 1].y) > 20, '')
 
+  // R66（用户）：箭头比线宽 → 拉高模块、加大线间距，并保证**相邻平行线的箭头不重叠**
+  check('分层参数：模块高度 ≥60 且槽距 ≥28（给箭头留净空）',
+    FSM_LAYERED_OPTS.boxH >= 60 && FSM_LAYERED_OPTS.labelSlot >= 28,
+    JSON.stringify({ boxH: FSM_LAYERED_OPTS.boxH, labelSlot: FSM_LAYERED_OPTS.labelSlot }))
+  // 同一行间带内，相邻横线（lane）的垂直间距必须 > 箭头标记尺寸（8px）
+  const layeredBig = fsmDiagramGeometry(detectFsms(mod, src)[0], FSM_LAYERED_OPTS)
+  const laneYs = [...new Set(layeredBig.edges.map(e => Math.round(e.points[1].y)))].sort((a, b) => a - b)
+  let minGap = Infinity
+  for (let i = 1; i < laneYs.length; i++) minGap = Math.min(minGap, laneYs[i] - laneYs[i - 1])
+  check('相邻 lane 的垂直间距 > 箭头尺寸（8px）→ 箭头之间不会互相压',
+    laneYs.length < 2 || minGap > FSM_LAYERED_OPTS.markerSize,
+    JSON.stringify({ lanes: laneYs.length, minGap }))
+
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
   check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',

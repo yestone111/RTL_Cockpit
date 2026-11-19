@@ -373,14 +373,17 @@ export function estimateTextWidth(text: string, charW = 5.6): number {
 /** 分层布局（用户要求："不要横向排列模块，分层摆放"）：每个状态独占一行，横向段不再跨列重叠 */
 export const FSM_LAYERED_OPTS = {
   cols: 1,
-  boxW: 200,
-  boxH: 46,
-  baseBand: 46,
-  labelSlot: 24,
+  boxW: 220,
+  // 2026-11-19（R66，用户）：箭头本身比线宽，间距太近会互相碰到 → **拉高模块、加大线间距**
+  boxH: 64,
+  baseBand: 64,
+  labelSlot: 30,
   gapX: 0,
   pad: 14,
   top: 26,
   gutter: 72,
+  /** 箭头标记半径（userSpaceOnUse 下的固定尺寸，渲染层与断言共用） */
+  markerSize: 8,
 } as const
 
 export function fsmDiagramGeometry(fsm: FsmModel, opts: {
