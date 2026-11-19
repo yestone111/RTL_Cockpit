@@ -2498,6 +2498,28 @@ function fsmChecks() {
     { name: '自环', src: selfSrc },
     { name: '自环 + 跨行下行（同侧通道）', src: mixSrc },
   ]
+  // R70：把已知限制**锁成断言**（修好那天必须同时改这两条 —— 防止"限制被悄悄忘记"）
+  const numSrc = ['module fsm_num (input wire c, input wire r, input wire g, output wire y);',
+    '  typedef enum { N0, N1 } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= N0;', '    else case (state)',
+    "      2'd0: if (g) state <= N0;",   // 数值标签 + 自环
+    "      2'd1: state <= N0;",
+    '    endcase', '  end', '  assign y = state == N1;', 'endmodule', ''].join('\n')
+  const numFsm = detectFsms(buildProject({ 'n.sv': numSrc }).allModules[0], numSrc)[0]
+  check('已知限制 R70②：数值标签（2\'d0）与枚举名不同名 → 自环**当前识别不出**（修好后须改此断言）',
+    numFsm.edges.some(e => e.from !== e.to) && !numFsm.edges.some(e => e.from === e.to),
+    JSON.stringify(numFsm.edges.map(e => `${e.from}->${e.to}`)))
+  const oneLineSrc = ['module fsm_ol (input wire c, input wire r, input wire g, input wire h, output wire y);',
+    '  typedef enum { P0, P1, P2 } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= P0;', '    else case (state)',
+    '      P0: if (g) state <= P0; if (h) state <= P2;',   // 一行两条语句
+    '      P1: state <= P2;', '      P2: state <= P0;',
+    '    endcase', '  end', '  assign y = state == P1;', 'endmodule', ''].join('\n')
+  const olFsm = detectFsms(buildProject({ 'o.sv': oneLineSrc }).allModules[0], oneLineSrc)[0]
+  check('已知限制 R70③：一行两条语句**当前只抓第一条**（P0→P2 丢失；修好后须改此断言）',
+    !olFsm.edges.some(e => e.from === 'P0' && e.to === 'P2'),
+    JSON.stringify(olFsm.edges.map(e => `${e.from}->${e.to}`)))
+
   // R69 本质断言：**同一个状态机里**，自环的侧通道 x 与跨行边的侧通道 x 必须不同
   // 构造：枚举先声明（行号更早 → 行序 S0..S4），S0 既自环又跨 4 行到 S4 → 两条都走**右侧 k=0**
   const skipSrc = ['module fsm_skip (input wire c, input wire r, input wire g, input wire h, output wire y);',

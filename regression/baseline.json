@@ -13,7 +13,7 @@
   "signalDigest": "973771cc",
   "updatedAt": "2026-11-18T04:11:11.926Z",
   "portSnippets": 1288,
-  "smokeMin": 919,
+  "smokeMin": 923,
   "smokeStaticMin": 901,
   "uiAssertMin": 629,
   "coreAssertMin": 13,
