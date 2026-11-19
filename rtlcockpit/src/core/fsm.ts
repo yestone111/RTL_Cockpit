@@ -373,14 +373,14 @@ export function estimateTextWidth(text: string, charW = 5.6): number {
 /** 分层布局（用户要求："不要横向排列模块，分层摆放"）：每个状态独占一行，横向段不再跨列重叠 */
 export const FSM_LAYERED_OPTS = {
   cols: 1,
-  boxW: 220,
-  // 2026-11-19（R66，用户）：箭头本身比线宽，间距太近会互相碰到 → **拉高模块、加大线间距**
-  boxH: 64,
-  baseBand: 64,
-  labelSlot: 30,
+  boxW: 240,
+  // 2026-11-19（R66/R67）：箭头比线宽 → 拉高模块；再按"美观"把**纵向与横向间距都放宽**
+  boxH: 72,
+  baseBand: 88,
+  labelSlot: 42,
   gapX: 0,
-  pad: 14,
-  top: 26,
+  pad: 20,
+  top: 32,
   gutter: 72,
   /** 箭头标记半径（userSpaceOnUse 下的固定尺寸，渲染层与断言共用） */
   markerSize: 8,
@@ -438,9 +438,12 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   // 侧通道**紧贴框列**（用户反馈：向上的箭头起点/竖线离框太远）
   // 宽度 = 8px 间隙 + 每条边 8px + 8px 收尾
   const selfCount = plan.filter(p => p.kind === 'self').length
-  const gutterL = Math.max(gutterCountL > 0 ? 8 + gutterCountL * 8 + 8 : 0, 0)
-  const gutterR = Math.max(gutterCountR > 0 ? 8 + gutterCountR * 8 + 8 : 0,
-    selfCount > 0 ? 12 + selfCount * 8 + 8 : 0)
+  // 横向间距（R67）：侧通道起点 14px、每条再让 14px
+  const CH_START = 14
+  const CH_STEP = 14
+  const gutterL = gutterCountL > 0 ? CH_START + gutterCountL * CH_STEP + CH_START : 0
+  const gutterR = Math.max(gutterCountR > 0 ? CH_START + gutterCountR * CH_STEP + CH_START : 0,
+    selfCount > 0 ? CH_START + selfCount * CH_STEP + CH_START : 0)
 
   // 2026-11-18（R60，用户要求）：**不再有右侧条件列与虚线引线** —— 图是纯图，
   // 条件/跳转交给右窗的"状态跳转列表"（点列表能反向高亮图上的状态与连线）。
@@ -508,8 +511,8 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const right = k % 2 === 0                     // 偶数走右、奇数走左
       const boxR = a.x + a.w
       const boxL = a.x
-      const sideX = right ? boxR + 12 + k * 6 : boxL - 12 - k * 6
-      const yLane = a.y + a.h + 16 + k * 8
+      const sideX = right ? boxR + CH_START + k * CH_STEP : boxL - CH_START - k * CH_STEP
+      const yLane = a.y + a.h + 20 + k * 12
       const cx = a.x + a.w / 2 + (k % 3 - 1) * 8
       const cy = a.y + a.h / 2
       edges.push({
@@ -535,7 +538,7 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const boxRight = gutterL + pad + cols * boxW + (cols - 1) * gapX
       const boxLeft = gutterL + pad
       const k = gutterUsed.get(goingDown ? 'R' : 'L') ?? 0
-      const gx = goingDown ? boxRight + 8 + k * 8 : boxLeft - 8 - k * 8
+      const gx = goingDown ? boxRight + CH_START + k * CH_STEP : boxLeft - CH_START - k * CH_STEP
       // 横向短段必须**全局唯一**：用该方向的全局序号（不只按目标行计数），
       // 否则不同源/不同目标的跨行边会在同一个 y 上撞成一条（用户反馈"右侧横向线还有重叠"）
       const gIdx = k
@@ -569,9 +572,9 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     // 竖线用**该带内的唯一序号**做偏移（居中对称，步长 5px）：
     // 同一状态框进出的多条边不会再共用同一条竖线 → "重合分不清哪根"的问题消失。
     const ord = bandOrdinal.get(p.index) ?? { k: slot, n: 1 }
-    const spread = Math.min(5, Math.max(3, Math.floor(boxW / Math.max(6, ord.n * 3))))
-    // 钳制在 ±10px：竖向段仍贴着状态框（用户反馈"起始位置离框远"）
-    const shift = Math.max(-10, Math.min(10, Math.round((ord.k - (ord.n - 1) / 2) * spread)))
+    // 横向间距（R67）：步长 8–14px，钳制 ±18px（仍在框内，保持"贴着框"）
+    const spread = Math.max(8, Math.min(14, Math.floor(boxW / Math.max(4, ord.n * 2))))
+    const shift = Math.max(-18, Math.min(18, Math.round((ord.k - (ord.n - 1) / 2) * spread)))
     const ax = a.x + a.w / 2 + shift
     const bx = b.x + b.w / 2 + shift
     const startY = a.y + a.h

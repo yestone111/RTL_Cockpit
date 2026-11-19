@@ -2399,7 +2399,7 @@ function fsmChecks() {
     const distRight = vx - colRight
     const distLeft = colLeft - vx
     const d = Math.max(distRight, distLeft)
-    return !(d >= -1 && d <= 8 + layered.edges.length * 8 + 6)
+    return !(d >= -1 && d <= 14 + layered.edges.length * 14 + 6)
   })
   check('向上的箭头：竖线紧贴框列（通道在框外 ≤8+n*8 px，不再远在天边）',
     upEdges.length > 0 && farUp.length === 0,
@@ -2443,6 +2443,16 @@ function fsmChecks() {
   check('相邻 lane 的垂直间距 > 箭头尺寸（8px）→ 箭头之间不会互相压',
     laneYs.length < 2 || minGap > FSM_LAYERED_OPTS.markerSize,
     JSON.stringify({ lanes: laneYs.length, minGap }))
+
+  // R67（用户"美观"）：纵向槽距与横向步长都放宽
+  check('间距美观：纵向槽距 ≥40 且行间距 ≥84', FSM_LAYERED_OPTS.labelSlot >= 40 && FSM_LAYERED_OPTS.baseBand >= 84,
+    JSON.stringify({ labelSlot: FSM_LAYERED_OPTS.labelSlot, baseBand: FSM_LAYERED_OPTS.baseBand }))
+  const gapGeo = fsmDiagramGeometry(detectFsms(mod, src)[0], FSM_LAYERED_OPTS)
+  const xs = [...new Set(gapGeo.edges.map(e => Math.round(e.points[1].x)))].sort((a, b) => a - b)
+  let minXGap = Infinity
+  for (let i = 1; i < xs.length; i++) minXGap = Math.min(minXGap, xs[i] - xs[i - 1])
+  check('间距美观：并行竖线的横向步长 ≥8px', xs.length < 2 || minXGap >= 8,
+    JSON.stringify({ xs: xs.length, minXGap }))
 
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
