@@ -2405,6 +2405,32 @@ function fsmChecks() {
     upEdges.length > 0 && farUp.length === 0,
     JSON.stringify({ up: upEdges.length, far: farUp.map(e => `${e.from}->${e.to}@${Math.round(e.points[1].x)}`) }))
 
+  // R65（用户反馈）：自环（A→A）不许退化成"没有来由的箭头"——必须从下面出去、绕侧边回来
+  const selfSrc = ['module fsm_self (input wire c, input wire r, input wire g, output wire y);',
+    '  typedef enum { S0, S1 } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= S0;', '    else case (state)',
+    '      S0: if (g) state <= S0;',        // 自环
+    '      S1: state <= S0;',
+    '    endcase', '  end', '  assign y = state == S1;', 'endmodule', ''].join('\n')
+  const selfMod = buildProject({ 'fsm_self.sv': selfSrc }).allModules[0]
+  const selfFsm = detectFsms(selfMod, selfSrc)[0]
+  const selfGeo = fsmDiagramGeometry(selfFsm, FSM_LAYERED_OPTS)
+  const loop = selfGeo.edges.find(e => e.from === e.to && e.from === 'S0')
+  const box = selfGeo.boxes.find(b => b.name === 'S0')
+  check('自环：起点在框**下沿**（y = 框底），且不是单点',
+    !!loop && !!box && Math.abs(loop.points[0].y - (box.y + box.h)) <= 1
+    && loop.points.length >= 5, JSON.stringify(loop?.points))
+  check('自环：先下到 lane（y > 框底）再绕到侧边（x 在框外），最后水平指回框侧沿',
+    !!loop && !!box
+    && loop.points[1].y > box.y + box.h
+    && (loop.points[2].x >= box.x + box.w || loop.points[2].x <= box.x)
+    && Math.abs(loop.points[loop.points.length - 1].x - (loop.points[2].x > box.x + box.w ? box.x + box.w + 2 : box.x - 2)) <= 1
+    && Math.abs(loop.points[loop.points.length - 1].y - loop.points[3].y) <= 1,
+    JSON.stringify(loop?.points?.map(pt => [Math.round(pt.x), Math.round(pt.y)])))
+  check('自环：首尾点相距足够远（不会看起来"没有来由"）',
+    !!loop && Math.hypot(loop.points[0].x - loop.points[loop.points.length - 1].x,
+      loop.points[0].y - loop.points[loop.points.length - 1].y) > 20, '')
+
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
   check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',

@@ -3574,6 +3574,26 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok(`每条线的起点都贴住状态框边缘（${strokes.paths} 条线，无悬空）`)
         : bad(`有 ${strokes.farStarts.length} 条线起点离框远：${JSON.stringify(strokes.farStarts.slice(0, 3))}`)
 
+      // ④d R65：自环（状态→自己）不能退化成单点箭头
+      const selfLoop = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
+        const paths = Array.from(svg.querySelectorAll('.fsm-path'))
+        const loops = paths.filter(p => {
+          const id = p.getAttribute('data-testid') || ''
+          const m = id.match(/^fsm-edge-(.+)-(.+)$/)
+          return m && m[1] === m[2]
+        })
+        return loops.map(p => {
+          const n = (p.getAttribute('d') || '').match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+          const pts = []
+          for (let i = 0; i + 1 < n.length; i += 2) pts.push([n[i], n[i + 1]])
+          return { testid: p.getAttribute('data-testid'), n: pts.length, first: pts[0], last: pts[pts.length - 1] }
+        })
+      })
+      selfLoop.every(l => l.n >= 5 && Math.hypot(l.first[0] - l.last[0], l.first[1] - l.last[1]) > 20)
+        ? ok(`自环都有完整绕行（${selfLoop.length} 条自环，每条 ≥5 个点且首尾分离）`)
+        : bad(`自环仍是退化箭头：${JSON.stringify(selfLoop)}`)
+
       // ⑤a 走线不重合（R61）：两条边的竖线 x 不许完全相同
       const noOverlap = await page.evaluate(() => {
         const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')

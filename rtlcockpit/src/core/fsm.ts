@@ -419,9 +419,12 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   const plan = fsm.edges.map((e, i) => {
     const ra = rowOf.get(e.from)
     const rb = rowOf.get(e.to)
+    const p0 = e.from
+    const p1 = e.to
     if (ra === undefined || rb === undefined) return null
-    const kind: 'down-adj' | 'same-row' | 'gutter' =
-      ra === rb ? 'same-row' : (rb === ra + 1 ? 'down-adj' : 'gutter')
+    // 自环（A→A）必须单独一类：不然会退化成一个"没有来由的箭头"（用户反馈）
+    const kind: 'self' | 'down-adj' | 'same-row' | 'gutter' =
+      p0 === p1 ? 'self' : ra === rb ? 'same-row' : (rb === ra + 1 ? 'down-adj' : 'gutter')
     return { e, index: i + 1, ra, rb, kind }
   }).filter((x): x is NonNullable<typeof x> => x !== null)
 
@@ -431,8 +434,10 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   // 通道别太宽：竖向线离框越近越好（用户反馈"起始位置离框远"）
   // 侧通道**紧贴框列**（用户反馈：向上的箭头起点/竖线离框太远）
   // 宽度 = 8px 间隙 + 每条边 8px + 8px 收尾
-  const gutterL = gutterCountL > 0 ? 8 + gutterCountL * 8 + 8 : 0
-  const gutterR = gutterCountR > 0 ? 8 + gutterCountR * 8 + 8 : 0
+  const selfCount = plan.filter(p => p.kind === 'self').length
+  const gutterL = Math.max(gutterCountL > 0 ? 8 + gutterCountL * 8 + 8 : 0, 0)
+  const gutterR = Math.max(gutterCountR > 0 ? 8 + gutterCountR * 8 + 8 : 0,
+    selfCount > 0 ? 12 + selfCount * 8 + 8 : 0)
 
   // 2026-11-18（R60，用户要求）：**不再有右侧条件列与虚线引线** —— 图是纯图，
   // 条件/跳转交给右窗的"状态跳转列表"（点列表能反向高亮图上的状态与连线）。
@@ -480,6 +485,8 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   const slotUsed = new Map<number, number>()
   /** gutter 方向 → 已用条数（给横向短段全局唯一的 y 偏移） */
   const gutterUsed = new Map<'L' | 'R', number>()
+  /** 每个状态的自环条数（决定侧向偏移，避免多条自环重叠） */
+  const selfUsed = new Map<string, number>()
   const gutterSlotL = new Map<number, number>()
   const gutterSlotR = new Map<number, number>()
   const edges: FsmEdgeAnchor[] = []
@@ -490,6 +497,30 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     if (!a || !b) continue
     const cond = p.e.cond.length > condChars ? p.e.cond.slice(0, condChars - 1) + '…' : p.e.cond
     const text = `${p.e.from}→${p.e.to} ${cond}`
+
+    if (p.kind === 'self') {
+      // 自环：**从框下沿出去 → 下到 lane → 绕到侧边 → 竖直上行 → 水平指回框的侧沿**
+      const k = selfUsed.get(p.e.from) ?? 0
+      selfUsed.set(p.e.from, k + 1)
+      const right = k % 2 === 0                     // 偶数走右、奇数走左
+      const boxR = a.x + a.w
+      const boxL = a.x
+      const sideX = right ? boxR + 12 + k * 6 : boxL - 12 - k * 6
+      const yLane = a.y + a.h + 16 + k * 8
+      const cx = a.x + a.w / 2 + (k % 3 - 1) * 8
+      const cy = a.y + a.h / 2
+      edges.push({
+        index: p.index, from: p.e.from, to: p.e.to, route: 'gutter', band: p.ra,
+        points: [
+          { x: cx, y: a.y + a.h },            // 从框下沿出去
+          { x: cx, y: yLane },                // 下到 lane
+          { x: sideX, y: yLane },             // 横到侧边
+          { x: sideX, y: cy },                // 竖直上行
+          { x: right ? boxR + 2 : boxL - 2, y: cy }, // 指回框的侧沿
+        ],
+      })
+      continue
+    }
 
     if (p.kind === 'gutter') {
       const goingDown = p.rb > p.ra
