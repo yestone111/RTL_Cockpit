@@ -511,7 +511,9 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const right = k % 2 === 0                     // 偶数走右、奇数走左
       const boxR = a.x + a.w
       const boxL = a.x
-      const sideX = right ? boxR + CH_START + k * CH_STEP : boxL - CH_START - k * CH_STEP
+      // 自环侧通道**排在跨行通道之后**（否则会与 gutter 共用同一个 x → 竖线重合）
+      const selfBase = right ? (gutterCountR + k) : (gutterCountL + k)
+      const sideX = right ? boxR + CH_START + selfBase * CH_STEP : boxL - CH_START - selfBase * CH_STEP
       const yLane = a.y + a.h + 20 + k * 12
       const cx = a.x + a.w / 2 + (k % 3 - 1) * 8
       const cy = a.y + a.h / 2
@@ -630,4 +632,37 @@ export function highlightForEdge(fsm: FsmModel, edgeIndex: number): { states: st
   const e = fsm.edges[edgeIndex]
   if (!e) return { states: [], edge: null }
   return { states: [e.from, e.to], edge: edgeIndex }
+}
+
+/**
+ * 全局线段重合审计（2026-11-19，R69；用户要求"上下左右都不要出现重叠"）
+ *
+ * 把每条边拆成轴对齐线段，两两比较：**同一条线（x 或 y 相差 <2）且区间重叠 > tolerance** 即判重合。
+ * 这是"所有方向一次查完"的判据 —— 冒烟与浏览器都用它，避免再出现"修了横的、竖的又撞"。
+ */
+export function findSegmentOverlaps(geom: FsmGeometry, tolerance = 2): { axis: 'v' | 'h'; at: number; a: number; b: number; overlap: number }[] {
+  const segs: { e: number; axis: 'v' | 'h'; at: number; lo: number; hi: number }[] = []
+  geom.edges.forEach((e, ei) => {
+    for (let i = 0; i < e.points.length - 1; i++) {
+      const p = e.points[i]
+      const q = e.points[i + 1]
+      if (Math.abs(p.x - q.x) < 0.5) {
+        segs.push({ e: ei, axis: 'v', at: Math.round(p.x), lo: Math.min(p.y, q.y), hi: Math.max(p.y, q.y) })
+      } else if (Math.abs(p.y - q.y) < 0.5) {
+        segs.push({ e: ei, axis: 'h', at: Math.round(p.y), lo: Math.min(p.x, q.x), hi: Math.max(p.x, q.x) })
+      }
+    }
+  })
+  const out: { axis: 'v' | 'h'; at: number; a: number; b: number; overlap: number }[] = []
+  for (let i = 0; i < segs.length; i++) {
+    for (let j = i + 1; j < segs.length; j++) {
+      const A = segs[i]
+      const B = segs[j]
+      if (A.e === B.e || A.axis !== B.axis) continue
+      if (Math.abs(A.at - B.at) >= tolerance) continue
+      const overlap = Math.min(A.hi, B.hi) - Math.max(A.lo, B.lo)
+      if (overlap > tolerance) out.push({ axis: A.axis, at: A.at, a: A.e, b: B.e, overlap })
+    }
+  }
+  return out
 }

@@ -3594,6 +3594,36 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok(`自环都有完整绕行（${selfLoop.length} 条自环，每条 ≥5 个点且首尾分离）`)
         : bad(`自环仍是退化箭头：${JSON.stringify(selfLoop)}`)
 
+      // ④e R69：**全局**重合审计（上下左右一起查，与冒烟同判据）
+      const audit = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
+        const paths = Array.from(svg.querySelectorAll('.fsm-path'))
+        const segs = []
+        paths.forEach((p, ei) => {
+          const n = (p.getAttribute('d') || '').match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+          for (let i = 0; i + 3 < n.length; i += 2) {
+            const x1 = n[i], y1 = n[i + 1], x2 = n[i + 2], y2 = n[i + 3]
+            if (Math.abs(x1 - x2) < 0.5) segs.push({ e: ei, axis: 'v', at: Math.round(x1), lo: Math.min(y1, y2), hi: Math.max(y1, y2) })
+            else if (Math.abs(y1 - y2) < 0.5) segs.push({ e: ei, axis: 'h', at: Math.round(y1), lo: Math.min(x1, x2), hi: Math.max(x1, x2) })
+          }
+        })
+        let bad = 0
+        let sample = ''
+        for (let i = 0; i < segs.length; i++) {
+          for (let j = i + 1; j < segs.length; j++) {
+            const A = segs[i], B = segs[j]
+            if (A.e === B.e || A.axis !== B.axis) continue
+            if (Math.abs(A.at - B.at) >= 2) continue
+            const ov = Math.min(A.hi, B.hi) - Math.max(A.lo, B.lo)
+            if (ov > 2) { bad++; if (!sample) sample = `${A.axis}=${A.at} ${A.e}×${B.e} ${Math.round(ov)}px` }
+          }
+        }
+        return { segs: segs.length, bad, sample }
+      })
+      audit.bad === 0
+        ? ok(`全局线段审计：上下左右无重合（${audit.segs} 段线，0 对重叠）`)
+        : bad(`仍有 ${audit.bad} 对线段重合：${audit.sample}`)
+
       // ⑤a 走线不重合（R61）：两条边的竖线 x 不许完全相同
       const noOverlap = await page.evaluate(() => {
         const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')

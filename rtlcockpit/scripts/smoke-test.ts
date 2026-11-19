@@ -45,7 +45,7 @@ import {
   metaComment,
 } from '../src/core/coverage'
 import { generateWrapperTb } from '../src/core/tbGen'
-import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox, rectHitsBox, edgeSegments, edgesFromState, highlightForEdge, FSM_LAYERED_OPTS } from '../src/core/fsm'
+import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox, rectHitsBox, edgeSegments, edgesFromState, highlightForEdge, FSM_LAYERED_OPTS, findSegmentOverlaps } from '../src/core/fsm'
 import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
@@ -2478,6 +2478,22 @@ function fsmChecks() {
   }).map(([k, xs]) => `${k}:${JSON.stringify([...new Set(xs)].sort((a, b) => a - b))}`)
   check('同一目标框的多条入线：箭头中心至少相距 12px（8px 箭头不会互压）',
     tooClose.length === 0, JSON.stringify(tooClose))
+
+  // R69（用户："上下左右都不要出现重叠"）：**一次审计所有方向**
+  const auditCases: { name: string; src: string }[] = [
+    { name: '4 状态夹具', src: src },
+    { name: '8 状态/11 边', src: bigSrc },
+    { name: '同源双跨行', src: fanSrc },
+    { name: '自环', src: selfSrc },
+  ]
+  for (const c of auditCases) {
+    const m2 = buildProject({ 'x.sv': c.src }).allModules[0]
+    const f2 = detectFsms(m2, c.src)[0]
+    const g2 = fsmDiagramGeometry(f2, FSM_LAYERED_OPTS)
+    const overlaps = findSegmentOverlaps(g2)
+    check(`全局审计（${c.name}）：上下左右线**无重合**（${f2.edges.length} 条边）`,
+      overlaps.length === 0, JSON.stringify(overlaps.slice(0, 3)))
+  }
 
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
