@@ -81,8 +81,8 @@ export function FsmDiagram(props: FsmDiagramProps) {
             const isFlash = flashSet.has(a.index - 1)
             const isLit = litEdge === a.index - 1
             const strong = hi.has(a.from) || hi.has(a.to)
-            const cls = `fsm-path${isLit ? ' lit' : ''}${isFlash ? ' flash' : ''}${strong ? ' strong' : ''}`
-            const marker = isLit ? 'url(#fsm-arrow-lit)' : isFlash ? 'url(#fsm-arrow-hot)' : 'url(#fsm-arrow)'
+            const cls = `fsm-path${isFlash ? ' flash' : ''}${isLit ? ' lit' : ''}${strong ? ' strong' : ''}`
+            const marker = isFlash ? 'url(#fsm-arrow-hot)' : isLit ? 'url(#fsm-arrow-lit)' : 'url(#fsm-arrow)'
             const d = a.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x} ${p.y}`).join(' ')
             return (
               <path key={`p-${a.index}`} className={cls} d={d} fill="none"
@@ -99,7 +99,8 @@ export function FsmDiagram(props: FsmDiagramProps) {
             const isFlashOrigin = flashState === b.name
             const isReset = fsm.resetState === b.name
             const state = fsm.states.find(x => x.name === b.name)
-            const cls = `fsm-state${isHi ? ' hi' : ''}${isLitState ? ' lit' : ''}${isFlashOrigin ? ' flash-origin' : ''}${isReset ? ' reset' : ''}`
+            // 点列表选中的两端状态用**橙色**（与闪光同色），不再用蓝色
+            const cls = `fsm-state${isHi ? ' hi' : ''}${isLitState ? ' lit-orange' : ''}${isFlashOrigin ? ' flash-origin' : ''}${isReset ? ' reset' : ''}`
             return (
               <g key={b.name} className={cls} data-testid={`fsm-state-${b.name}`}
                  onClick={() => {
@@ -138,8 +139,10 @@ export function FsmDiagram(props: FsmDiagramProps) {
                         title={onReveal ? `跳到源码第 ${e.line} 行` : undefined}
                         onClick={() => {
                           const { states, edge } = highlightForEdge(fsm, i)
+                          // 用户要求：点右侧列表 → 对应的走线**橙色闪烁**（与点状态同色）
                           setLitEdge(edge); setLitStates(states)
-                          setFlashState(null); setFlash([])
+                          setFlashState(states[0] ?? null)
+                          setFlash(edge === null ? [] : [edge])
                         }}
                         onDoubleClick={() => onReveal?.(e.line)}>
                   <span className="fsm-row-idx">#{i + 1}</span>

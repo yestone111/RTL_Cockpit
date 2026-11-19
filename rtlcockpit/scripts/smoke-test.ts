@@ -2341,6 +2341,35 @@ function fsmChecks() {
     !('labelX' in (geo.edges[0] ?? {})) && !('lead' in (geo.edges[0] ?? {})),
     JSON.stringify(Object.keys(geo.edges[0] ?? {})))
   const segHitsBox = edgeSegments(geo).filter(sg => rectHitsBox(geo, sg.seg[0], sg.seg[1], sg.seg[2], sg.seg[3], 0) !== null)
+  // 走线不重合（用户："有些地方重合以后分不清哪一根是哪一根"）：
+  // 同一带内，每条边的**竖向段 x 必须互不相同**，横向段 y 也必须互不相同
+  const dupX = (() => {
+    const band = geo.bandHeights.length
+    for (let b = 0; b < band; b++) {
+      const xs: { edge: string; x: number }[] = []
+      for (const e of geo.edges) {
+        if (e.points.length < 4) continue
+        xs.push({ edge: `${e.from}->${e.to}`, x: Math.round(e.points[1].x) })
+        xs.push({ edge: `${e.from}->${e.to}`, x: Math.round(e.points[2].x) })
+      }
+      const byEdge = new Map<string, number[]>()
+      for (const it of xs) byEdge.set(it.edge, [...(byEdge.get(it.edge) ?? []), it.x])
+      const edges = [...byEdge.entries()]
+      for (let i = 0; i < edges.length; i++) {
+        for (let j = i + 1; j < edges.length; j++) {
+          // 两条边的竖线 x 全同 → 完全重合
+          const a = edges[i][1].slice().sort((x, y) => x - y)
+          const b2 = edges[j][1].slice().sort((x, y) => x - y)
+          if (a.length === 2 && b2.length === 2 && a[0] === b2[0] && a[1] === b2[1]) {
+            return `${edges[i][0]} × ${edges[j][0]}`
+          }
+        }
+      }
+    }
+    return null
+  })()
+  check('几何：**没有两条边的竖线完全重合**（每条边有自己的通道，分得清）',
+    dupX === null, String(dupX))
   check('几何：**线段不穿过任何状态框**（正交走线，箭头不会被框盖住）',
     segHitsBox.length === 0, JSON.stringify(segHitsBox.slice(0, 4).map(sg => `${sg.from}->${sg.to}`)))
   const arrowInBox = geo.edges.filter(e => {

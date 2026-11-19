@@ -3467,23 +3467,56 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         const ov = document.querySelector('[data-testid=fsm-overlay]')
         const svg = ov.querySelector('[data-testid=fsm-diagram]')
         const litPaths = Array.from(svg.querySelectorAll('.fsm-path.lit'))
+        const flashPaths = Array.from(svg.querySelectorAll('.fsm-path.flash'))
+        const litPath = litPaths[0]
         return {
           rowLit: ov.querySelector('[data-testid=fsm-row-1]')?.classList.contains('lit'),
           edgeCount: litPaths.length,
-          edgeIndex: litPaths[0]?.getAttribute('data-edge-index'),
-          states: Array.from(svg.querySelectorAll('.fsm-state.lit')).map(g => g.getAttribute('data-testid')).sort(),
-          flashLeft: svg.querySelectorAll('.fsm-path.flash').length,
+          edgeIndex: litPath?.getAttribute('data-edge-index'),
+          states: Array.from(svg.querySelectorAll('.fsm-state.lit-orange')).map(g => g.getAttribute('data-testid')).sort(),
+          orangeStates: svg.querySelectorAll('.fsm-state.lit-orange').length,
+          flashCount: flashPaths.length,
+          flashIsSame: !!litPath && !!flashPaths[0] && flashPaths[0] === litPath,
+          flashAnim: flashPaths[0] ? getComputedStyle(flashPaths[0]).animationName : '',
         }
       })
+      // R61：点列表 → 该边**橙色闪烁**（与点状态一致），只有这一条闪
       lit.rowLit && lit.edgeCount === 1 && lit.edgeIndex === '1'
         ? ok(`点列表第 2 行 → 左侧对应边亮起（0 基 #${lit.edgeIndex}，只亮一条）`)
         : bad(`边高亮不对：${JSON.stringify(lit)}`)
+      lit.flashCount === 1 && lit.flashIsSame === true
+        ? ok('该边同时**橙色闪烁**（与点状态同一种闪光，且只有它一条）')
+        : bad(`闪烁不对：${JSON.stringify({ n: lit.flashCount, same: lit.flashIsSame })}`)
+      lit.flashAnim && lit.flashAnim !== 'none'
+        ? ok(`闪烁有动画（${lit.flashAnim}）`)
+        : bad(`没有动画：${lit.flashAnim}`)
       lit.states.length === 2
-        ? ok(`该行两端状态也亮起（${lit.states.map(x => String(x).replace('fsm-state-', '')).join(' / ')}）`)
-        : bad(`状态高亮不对：${JSON.stringify(lit)}`)
-      lit.flashLeft === 0
-        ? ok('点列表时把"状态闪光"清掉（不会两种高亮混在一起）')
-        : bad(`闪光没清：${lit.flashLeft}`)
+        ? ok(`该行两端状态也橙色亮起（${lit.states.map(x => String(x).replace('fsm-state-', '')).join(' / ')}）`)
+        : bad(`状态高亮不对：${JSON.stringify(lit.states)}`)
+      lit.orangeStates === 2
+        ? ok('两端状态用的是橙色高亮（与走线闪光同色）')
+        : bad(`状态高亮颜色不对：${lit.orangeStates}`)
+
+      // ⑤a 走线不重合（R61）：两条边的竖线 x 不许完全相同
+      const noOverlap = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
+        const xsOf = (p) => {
+          const nums = (p.getAttribute('d') || '').match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+          // d = "M x1 y1 L x1 y2 L x2 y2 L x2 y3" → 竖向段的 x 是第 1、3、5、7 个数
+          return [nums[0], nums[2], nums[4], nums[6]].filter(n => typeof n === 'number').map(n => Math.round(n))
+        }
+        const list = Array.from(svg.querySelectorAll('.fsm-path')).map(p => xsOf(p).sort((a, b) => a - b))
+        let dup = null
+        for (let i = 0; i < list.length; i++) {
+          for (let j = i + 1; j < list.length; j++) {
+            if (list[i].length === list[j].length && list[i].every((v, k) => v === list[j][k])) dup = `${i}×${j}`
+          }
+        }
+        return { paths: list.length, dup }
+      })
+      noOverlap.paths >= 5 && noOverlap.dup === null
+        ? ok(`走线不重合：${noOverlap.paths} 条边的竖向通道互不相同（没有两条完全贴合）`)
+        : bad(`走线仍有重合：${JSON.stringify(noOverlap)}`)
 
       // ⑤b 结构与标记的补充判据（补齐 IN-12 的断言增量）
       const extra = await page.evaluate(() => {

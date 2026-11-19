@@ -412,10 +412,11 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     return { e, index: i + 1, ra, rb, kind }
   }).filter((x): x is NonNullable<typeof x> => x !== null)
 
-  const needGutterL = plan.some(p => p.kind === 'gutter' && p.rb < p.ra)
-  const needGutterR = plan.some(p => p.kind === 'gutter' && p.rb > p.ra)
-  const gutterL = needGutterL ? gutterW : 0
-  const gutterR = needGutterR ? gutterW : 0
+  const gutterCountL = plan.filter(p => p.kind === 'gutter' && p.rb < p.ra).length
+  const gutterCountR = plan.filter(p => p.kind === 'gutter' && p.rb > p.ra).length
+  // 侧通道按"要用几条"加宽（每条 10px），这样每条跨行/上行边都有自己的竖向通道
+  const gutterL = gutterCountL > 0 ? Math.max(gutterW, gutterCountL * 10 + 12) : 0
+  const gutterR = gutterCountR > 0 ? Math.max(gutterW, gutterCountR * 10 + 12) : 0
 
   // 2026-11-18（R60，用户要求）：**不再有右侧条件列与虚线引线** —— 图是纯图，
   // 条件/跳转交给右窗的"状态跳转列表"（点列表能反向高亮图上的状态与连线）。
@@ -432,6 +433,17 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   for (let b = 0; b < rowCount; b++) {
     const n = perBand.get(b) ?? 0
     bandHeights.push(n === 0 ? baseBand : Math.max(baseBand, n * labelSlot + 26))
+  }
+  /** 每个带里的边按顺序编号（用于给**唯一**的竖向偏移，避免两根线重合分不清） */
+  const bandOrdinal = new Map<number, { k: number; n: number }>()
+  {
+    const seen = new Map<number, number>()
+    for (const p of plan) {
+      if (p.kind === 'gutter') continue
+      const k = seen.get(p.ra) ?? 0
+      seen.set(p.ra, k + 1)
+      bandOrdinal.set(p.index, { k, n: perBand.get(p.ra) ?? 1 })
+    }
   }
 
   const rowY: number[] = []
@@ -468,8 +480,8 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       slotMap.set(p.rb, slot + 1)
       // 垂直通道的 x：左/右 gutter 的中线（多条边时按 slot 错开 8px，避免完全重合）
       const baseX = goingDown ? (width - gutterR / 2) : (gutterL / 2)
-      const reverseG = plan.some(x => x !== p && x.e.from === p.e.to && x.e.to === p.e.from)
-      const gx = baseX + (slot % 2 === 0 ? -6 : 6) + (reverseG ? 6 : 0)
+      // 每条跨行/上行边在通道里占一个唯一 x（不再用奇偶 2 档）
+      const gx = baseX + (slot - ((goingDown ? gutterCountR : gutterCountL) - 1) / 2) * 10
       const y1 = a.y + a.h / 2
       const y2 = b.y + b.h / 2
       const startX = goingDown ? a.x + a.w : a.x
@@ -489,9 +501,11 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     // 反向边（A→B 与 B→A）必须**各自一条 lane**，否则会叠成"一根线两个方向"
     const reverse = edges.some(x => x.from === p.e.to && x.to === p.e.from)
     const laneY = bandTop + 30 + slot * labelSlot
-    // 竖线按槽位奇偶左右错开 ±6px：否则同一状态框进出两条边会共用同一条竖线，
-    // 看起来就是"一根线上两个方向"（用户报的就是这个）。错开后两条线各走各的。
-    const shift = slot % 2 === 0 ? -6 : 6
+    // 竖线用**该带内的唯一序号**做偏移（居中对称，步长 5px）：
+    // 同一状态框进出的多条边不会再共用同一条竖线 → "重合分不清哪根"的问题消失。
+    const ord = bandOrdinal.get(p.index) ?? { k: slot, n: 1 }
+    const spread = Math.min(5, Math.max(3, Math.floor(boxW / Math.max(6, ord.n * 3))))
+    const shift = Math.round((ord.k - (ord.n - 1) / 2) * spread)
     const ax = a.x + a.w / 2 + shift
     const bx = b.x + b.w / 2 + shift
     const startY = a.y + a.h
