@@ -19,7 +19,7 @@
 
 import { useState } from 'react'
 import type { FsmModel } from '../../core/fsm'
-import { fsmDiagramGeometry, edgesFromState, highlightForEdge } from '../../core/fsm'
+import { fsmDiagramGeometry, edgesFromState, highlightForEdge, FSM_LAYERED_OPTS } from '../../core/fsm'
 
 export interface FsmDiagramProps {
   fsm: FsmModel
@@ -33,7 +33,8 @@ const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n -
 
 export function FsmDiagram(props: FsmDiagramProps) {
   const { fsm, highlight, reason, onReveal } = props
-  const geo = fsmDiagramGeometry(fsm)
+  // 分层摆放：每个状态独占一行（用户要求：横向排列会让不同模块的横线重叠）
+  const geo = fsmDiagramGeometry(fsm, FSM_LAYERED_OPTS)
   /** 点状态后"闪光"的边（该状态的出边） */
   const [flash, setFlash] = useState<number[]>([])
   const [flashState, setFlashState] = useState<string | null>(null)

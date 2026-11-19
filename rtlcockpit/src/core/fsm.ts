@@ -370,6 +370,19 @@ export function estimateTextWidth(text: string, charW = 5.6): number {
   return Math.max(18, Math.round(text.length * charW) + 8)
 }
 
+/** 分层布局（用户要求："不要横向排列模块，分层摆放"）：每个状态独占一行，横向段不再跨列重叠 */
+export const FSM_LAYERED_OPTS = {
+  cols: 1,
+  boxW: 200,
+  boxH: 46,
+  baseBand: 46,
+  labelSlot: 24,
+  gapX: 0,
+  pad: 14,
+  top: 26,
+  gutter: 72,
+} as const
+
 export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   cols?: number
   boxW?: number
@@ -482,8 +495,10 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const baseX = goingDown ? (width - gutterR / 2) : (gutterL / 2)
       // 每条跨行/上行边在通道里占一个唯一 x（不再用奇偶 2 档）
       const gx = baseX + (slot - ((goingDown ? gutterCountR : gutterCountL) - 1) / 2) * 10
-      const y1 = a.y + a.h / 2
-      const y2 = b.y + b.h / 2
+      // 横向短段也要切分：同源/同目标的多条跨行边，进出点的 y 各自错开 6px
+      const gSlot = slot - ((goingDown ? gutterCountR : gutterCountL) - 1) / 2
+      const y1 = a.y + a.h / 2 + Math.round(gSlot) * 6
+      const y2 = b.y + b.h / 2 + Math.round(gSlot) * 6
       const startX = goingDown ? a.x + a.w : a.x
       const endX = goingDown ? b.x + b.w + 2 : b.x - 2
       edges.push({

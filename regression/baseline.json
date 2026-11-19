@@ -13,9 +13,9 @@
   "signalDigest": "973771cc",
   "updatedAt": "2026-11-18T04:11:11.926Z",
   "portSnippets": 1288,
-  "smokeMin": 899,
-  "smokeStaticMin": 881,
-  "uiAssertMin": 617,
+  "smokeMin": 902,
+  "smokeStaticMin": 884,
+  "uiAssertMin": 621,
   "coreAssertMin": 13,
   "$comment": "由 regression/core-regression.ts 维护。smokeMin = 冒烟**运行时**断言数下限（scripts/smoke-test.ts 自查）；smokeStaticMin = 静态 check() 调用点数下限（invariants.sh IN-06 用，秒级）。两者差值来自循环里生成的断言（如 RT-M12 端点覆盖：1 个调用点 → 9 条断言），不要把它们当成同一个数。uiAssertMin / coreAssertMin = ui-regression.cjs / core-regression.ts 的断言调用点数下限（invariants.sh IN-12 用）——R2/R7/R8 的防线在 UI 回归里、R1 的防线在核心回归里，没有下限就能靠删断言把门禁变绿。更新基线请用 RTL_REG_UPDATE_BASELINE=1 并在 测试记录.md 说明原因（uiAssertMin/coreAssertMin 由 core-regression 的 { ...prev, ...stats } 合并保留，不会被覆盖）。"
 }

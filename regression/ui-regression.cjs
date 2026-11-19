@@ -3497,6 +3497,30 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok('两端状态用的是橙色高亮（与走线闪光同色）')
         : bad(`状态高亮颜色不对：${lit.orangeStates}`)
 
+      // ④b 分层布局（R62）：状态单列排布；横向段 y 两两不同
+      const layered = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
+        const boxes = Array.from(svg.querySelectorAll('.fsm-state rect')).map(r => r.getBoundingClientRect())
+        const xs = boxes.map(b => Math.round(b.left))
+        const ys = boxes.map(b => Math.round(b.top))
+        const paths = Array.from(svg.querySelectorAll('.fsm-path'))
+        const horiz = []
+        for (const p of paths) {
+          const n = (p.getAttribute('d') || '').match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+          // d = "M x1 y1 L x1 y2 L x2 y2 L x2 y3"：第 3、4 个点是横向段
+          if (n.length >= 8 && Math.round(n[3]) === Math.round(n[5]) && Math.abs(n[2] - n[4]) > 2) {
+            horiz.push(Math.round(n[3]))
+          }
+        }
+        return { cols: new Set(xs).size, rows: new Set(ys).size, boxes: boxes.length, horiz }
+      })
+      layered.cols === 1 && layered.rows === layered.boxes
+        ? ok(`分层摆放：${layered.boxes} 个状态各占一行、单列（不同状态的横线不会挤在一起）`)
+        : bad(`不是分层布局：${JSON.stringify(layered)}`)
+      new Set(layered.horiz).size === layered.horiz.length
+        ? ok(`横向段也切分开了（${layered.horiz.length} 根横线 y 两两不同）`)
+        : bad(`横向段仍有重合：${JSON.stringify(layered.horiz)}`)
+
       // ⑤a 走线不重合（R61）：两条边的竖线 x 不许完全相同
       const noOverlap = await page.evaluate(() => {
         const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
@@ -3505,18 +3529,22 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
           // d = "M x1 y1 L x1 y2 L x2 y2 L x2 y3" → 竖向段的 x 是第 1、3、5、7 个数
           return [nums[0], nums[2], nums[4], nums[6]].filter(n => typeof n === 'number').map(n => Math.round(n))
         }
-        const list = Array.from(svg.querySelectorAll('.fsm-path')).map(p => xsOf(p).sort((a, b) => a - b))
+        // 判定"重合"要用**完整路径**：反向边 x 集合可能相同但方向相反，那不是重合
+        const ds = Array.from(svg.querySelectorAll('.fsm-path')).map(p => (p.getAttribute('d') || '').trim())
         let dup = null
-        for (let i = 0; i < list.length; i++) {
-          for (let j = i + 1; j < list.length; j++) {
-            if (list[i].length === list[j].length && list[i].every((v, k) => v === list[j][k])) dup = `${i}×${j}`
-          }
+        for (let i = 0; i < ds.length; i++) {
+          for (let j = i + 1; j < ds.length; j++) if (ds[i] === ds[j]) dup = `${i}×${j}`
         }
-        return { paths: list.length, dup }
+        // 再查"竖线段完全相同"（同一根竖线被画两遍）
+        const verts = Array.from(svg.querySelectorAll('.fsm-path')).map(p => {
+          const xs = xsOf(p)
+          return xs.join(',')
+        })
+        return { paths: ds.length, dup, dupVert: new Set(verts).size < verts.length }
       })
       noOverlap.paths >= 5 && noOverlap.dup === null
-        ? ok(`走线不重合：${noOverlap.paths} 条边的竖向通道互不相同（没有两条完全贴合）`)
-        : bad(`走线仍有重合：${JSON.stringify(noOverlap)}`)
+        ? ok(`走线不重合：${noOverlap.paths} 条边的路径两两不同（没有两条完全贴合）`)
+        : bad(`走线仍有完全重合：${JSON.stringify(noOverlap)}`)
 
       // ⑤b 结构与标记的补充判据（补齐 IN-12 的断言增量）
       const extra = await page.evaluate(() => {

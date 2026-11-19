@@ -45,7 +45,7 @@ import {
   metaComment,
 } from '../src/core/coverage'
 import { generateWrapperTb } from '../src/core/tbGen'
-import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox, rectHitsBox, edgeSegments, edgesFromState, highlightForEdge } from '../src/core/fsm'
+import { detectFsms, fsmForSignal, layoutFsm, fsmDiagramGeometry, anchorHitsBox, rectHitsBox, edgeSegments, edgesFromState, highlightForEdge, FSM_LAYERED_OPTS } from '../src/core/fsm'
 import {
   DEFINITION_HINT, listDefinitionLinks, resolveDefinitionAt,
   includeClosureOf, includeDeclarations, scanDeclarations, declKindOf, declaresLocally,
@@ -2302,6 +2302,23 @@ function fsmChecks() {
     noFsm, 'module comb (input wire a, output wire y);\n assign y = a;\nendmodule\n', 'a')
   check('模块里没有状态机 → 明确说"没识别到"（不画空图）',
     none.fsm === null && none.reason.includes('没识别到状态机'), none.reason)
+
+  // 分层布局（R62）：每个状态独占一行；**横向段也各自切分**（y 互不相同）
+  const layered = fsmDiagramGeometry(fsm, FSM_LAYERED_OPTS)
+  check('分层布局：每个状态独占一行（4 个状态 → 4 行，单列）',
+    new Set(layered.boxes.map(b => Math.round(b.y))).size === fsm.states.length
+    && new Set(layered.boxes.map(b => Math.round(b.x))).size === 1,
+    JSON.stringify(layered.boxes.map(b => [Math.round(b.x), Math.round(b.y)])))
+  const horizYs: number[] = []
+  for (const e of layered.edges) {
+    for (let i = 0; i < e.points.length - 1; i++) {
+      const p1 = e.points[i], p2 = e.points[i + 1]
+      if (Math.abs(p1.y - p2.y) < 0.5 && Math.abs(p1.x - p2.x) > 2) horizYs.push(Math.round(p1.y))
+    }
+  }
+  check('分层布局：**横向段 y 两两不同**（同一模块的多根横线也切分开）',
+    new Set(horizYs).size === horizYs.length, JSON.stringify(horizYs))
+  check('分层布局：框更高（≥44px，给横向段留空间）', FSM_LAYERED_OPTS.boxH >= 44, String(FSM_LAYERED_OPTS.boxH))
 
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
