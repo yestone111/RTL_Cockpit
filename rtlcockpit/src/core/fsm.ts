@@ -572,9 +572,12 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     // 竖线用**该带内的唯一序号**做偏移（居中对称，步长 5px）：
     // 同一状态框进出的多条边不会再共用同一条竖线 → "重合分不清哪根"的问题消失。
     const ord = bandOrdinal.get(p.index) ?? { k: slot, n: 1 }
-    // 横向间距（R67）：步长 8–14px，钳制 ±18px（仍在框内，保持"贴着框"）
-    const spread = Math.max(8, Math.min(14, Math.floor(boxW / Math.max(4, ord.n * 2))))
-    const shift = Math.max(-18, Math.min(18, Math.round((ord.k - (ord.n - 1) / 2) * spread)))
+    // 横向错开（R68 修回退）：**按该带条数等比分布**在 ±span 内，不再"先乘步长再钳制"
+    // —— 钳制会把外侧几条压到同一个 x（用户看到的"向下的线又重合了"）。
+    // 步长下限 7px（箭头 8px 宽，相邻箭头才不会碰），跨度上限 36px（仍贴着框）。
+    const span = Math.min(36, Math.max(18, Math.round(boxW * 0.3)))
+    const step = ord.n > 1 ? Math.max(7, Math.min(28, span / (ord.n - 1))) : 0
+    const shift = Math.round((ord.k - (ord.n - 1) / 2) * step)
     const ax = a.x + a.w / 2 + shift
     const bx = b.x + b.w / 2 + shift
     const startY = a.y + a.h

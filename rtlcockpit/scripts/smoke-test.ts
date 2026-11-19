@@ -2454,6 +2454,31 @@ function fsmChecks() {
   check('间距美观：并行竖线的横向步长 ≥8px', xs.length < 2 || minXGap >= 8,
     JSON.stringify({ xs: xs.length, minXGap }))
 
+  // R68（回退修复）：同带内**每一条**向下的边，竖向段 x 必须互不相同（钳制曾把外侧几条压成同一个 x）
+  const bandXs = (() => {
+    const per = new Map<number, number[]>()
+    for (const e of layeredBig.edges) {
+      const row = Math.round(e.points[0].y)
+      per.set(row, [...(per.get(row) ?? []), Math.round(e.points[1].x)])
+    }
+    for (const [row, xs] of per) {
+      if (new Set(xs).size !== xs.length) return { row, xs }
+    }
+    return null
+  })()
+  check('向下的指向线：同一行间带内每条边的竖向 x 互不相同（不再被钳制压成一条）',
+    bandXs === null, JSON.stringify(bandXs))
+  // 同目标框的入线：箭头（8px 宽）之间至少留 4px 净空
+  const entryXs = new Map<string, number[]>()
+  for (const e of layeredBig.edges) entryXs.set(e.to, [...(entryXs.get(e.to) ?? []), Math.round(e.points[e.points.length - 1].x)])
+  const tooClose = [...entryXs.entries()].filter(([, xs]) => {
+    const s2 = [...new Set(xs)].sort((a, b) => a - b)
+    for (let i = 1; i < s2.length; i++) if (s2[i] - s2[i - 1] < 12) return true
+    return false
+  }).map(([k, xs]) => `${k}:${JSON.stringify([...new Set(xs)].sort((a, b) => a - b))}`)
+  check('同一目标框的多条入线：箭头中心至少相距 12px（8px 箭头不会互压）',
+    tooClose.length === 0, JSON.stringify(tooClose))
+
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
   check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',
