@@ -2480,11 +2480,15 @@ function fsmChecks() {
     tooClose.length === 0, JSON.stringify(tooClose))
 
   // R69（用户："上下左右都不要出现重叠"）：**一次审计所有方向**
-  // 自环与跨行下行同时存在，且都走右侧通道（专门复现"通道共用 x"这类重合）
+  // 自环与跨行下行同时存在，且都走**右侧通道** k=0（专门复现"通道共用 x"这类重合）
+  // ⚠ 必须写成**多行**：单行多语句（`A: if (g) state <= A; if (h) state <= D;`）当前只抓第一条迁移
   const mixSrc = ['module fsm_mix (input wire c, input wire r, input wire g, input wire h, output wire y);',
     '  typedef enum { A, B, C, D } t_s;', '  t_s state;',
     '  always @(posedge c) begin', '    if (!r) state <= A;', '    else case (state)',
-    '      A: if (g) state <= A; else if (h) state <= C;',   // 自环 + 跨 2 行下行
+    '      A: begin',
+    '        if (g) state <= A;',      // 自环 → 右侧通道 k=0
+    '        if (h) state <= D;',      // 跨 3 行下行 → 右侧通道 k=0（与自环同侧同 k）
+    '      end',
     '      B: state <= C;', '      C: state <= D;', '      D: state <= A;',
     '    endcase', '  end', '  assign y = state == B;', 'endmodule', ''].join('\n')
   const auditCases: { name: string; src: string }[] = [
@@ -2494,6 +2498,27 @@ function fsmChecks() {
     { name: '自环', src: selfSrc },
     { name: '自环 + 跨行下行（同侧通道）', src: mixSrc },
   ]
+  // R69 本质断言：**同一个状态机里**，自环的侧通道 x 与跨行边的侧通道 x 必须不同
+  // 构造：枚举先声明（行号更早 → 行序 S0..S4），S0 既自环又跨 4 行到 S4 → 两条都走**右侧 k=0**
+  const skipSrc = ['module fsm_skip (input wire c, input wire r, input wire g, input wire h, output wire y);',
+    '  typedef enum { S0, S1, S2, S3, S4 } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= S0;', '    else case (state)',
+    '      S0: begin',
+    '        if (g) state <= S0;',    // 自环 → 右侧通道 k=0
+    '        if (h) state <= S4;',    // 跨 4 行下行 → 右侧通道 k=0（与自环同侧同 k）
+    '      end',
+    '      S1: state <= S2;', '      S2: state <= S3;', '      S3: state <= S4;', '      S4: state <= S0;',
+    '    endcase', '  end', '  assign y = state == S3;', 'endmodule', ''].join('\n')
+  {
+    const gSkip = fsmDiagramGeometry(detectFsms(buildProject({ 'skip.sv': skipSrc }).allModules[0], skipSrc)[0], FSM_LAYERED_OPTS)
+    const selfXs = gSkip.edges.filter(e => e.from === e.to).map(e => Math.round(e.points[2].x))
+    const gutXs = gSkip.edges.filter(e => e.route === 'gutter' && e.from !== e.to).map(e => Math.round(e.points[2].x))
+    const clash = selfXs.filter(x => gutXs.some(gx => Math.abs(gx - x) < 2))
+    check('自环侧通道与跨行侧通道用**不同** x（共用就会叠成一根竖线）',
+      selfXs.length > 0 && gutXs.length > 0 && clash.length === 0,
+      JSON.stringify({ selfXs, gutXs, clash }))
+  }
+
   for (const c of auditCases) {
     const m2 = buildProject({ 'x.sv': c.src }).allModules[0]
     const f2 = detectFsms(m2, c.src)[0]
