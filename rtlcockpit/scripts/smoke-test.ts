@@ -2385,6 +2385,26 @@ function fsmChecks() {
   check('同源两条跨行边（A→D、A→E）：横向短段不重叠（同 y 且 x 区间相交才算撞）',
     fanH.length >= 2 && fanDup === null, fanDup === null ? JSON.stringify(fanH) : `y=${fanDup}`)
 
+  // R64（用户反馈）：**向上的箭头**竖线必须紧贴框列（不能跑到画布边缘）
+  const upEdges = layered.edges.filter(e => {
+    const f = layered.boxes.find(b => b.name === e.from)
+    const t = layered.boxes.find(b => b.name === e.to)
+    return f && t && t.y < f.y
+  })
+  const farUp = upEdges.filter(e => {
+    const f = layered.boxes.find(b => b.name === e.from)!
+    const colRight = Math.max(...layered.boxes.map(b => b.x + b.w))
+    const colLeft = Math.min(...layered.boxes.map(b => b.x))
+    const vx = e.points[1].x   // 竖线的 x
+    const distRight = vx - colRight
+    const distLeft = colLeft - vx
+    const d = Math.max(distRight, distLeft)
+    return !(d >= -1 && d <= 8 + layered.edges.length * 8 + 6)
+  })
+  check('向上的箭头：竖线紧贴框列（通道在框外 ≤8+n*8 px，不再远在天边）',
+    upEdges.length > 0 && farUp.length === 0,
+    JSON.stringify({ up: upEdges.length, far: farUp.map(e => `${e.from}->${e.to}@${Math.round(e.points[1].x)}`) }))
+
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
   check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',

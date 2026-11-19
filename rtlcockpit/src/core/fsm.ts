@@ -429,8 +429,10 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   const gutterCountR = plan.filter(p => p.kind === 'gutter' && p.rb > p.ra).length
   // 侧通道按"要用几条"加宽（每条 10px），这样每条跨行/上行边都有自己的竖向通道
   // 通道别太宽：竖向线离框越近越好（用户反馈"起始位置离框远"）
-  const gutterL = gutterCountL > 0 ? Math.max(46, gutterCountL * 9 + 10) : 0
-  const gutterR = gutterCountR > 0 ? Math.max(46, gutterCountR * 9 + 10) : 0
+  // 侧通道**紧贴框列**（用户反馈：向上的箭头起点/竖线离框太远）
+  // 宽度 = 8px 间隙 + 每条边 8px + 8px 收尾
+  const gutterL = gutterCountL > 0 ? 8 + gutterCountL * 8 + 8 : 0
+  const gutterR = gutterCountR > 0 ? 8 + gutterCountR * 8 + 8 : 0
 
   // 2026-11-18（R60，用户要求）：**不再有右侧条件列与虚线引线** —— 图是纯图，
   // 条件/跳转交给右窗的"状态跳转列表"（点列表能反向高亮图上的状态与连线）。
@@ -494,14 +496,16 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const slotMap = goingDown ? gutterSlotR : gutterSlotL
       const slot = slotMap.get(p.rb) ?? 0
       slotMap.set(p.rb, slot + 1)
-      // 垂直通道的 x：左/右 gutter 的中线（多条边时按 slot 错开 8px，避免完全重合）
-      const baseX = goingDown ? (width - gutterR / 2) : (gutterL / 2)
-      // 每条跨行/上行边在通道里占一个唯一 x（不再用奇偶 2 档）
-      const gx = baseX + (slot - ((goingDown ? gutterCountR : gutterCountL) - 1) / 2) * 10
+      // 竖向通道**紧贴框列**：右通道 = 框右沿 + 8 + k*8；左通道 = 框左沿 - 8 - k*8
+      // （用户反馈：向上的箭头竖线离框太远 —— 原来通道在画布边缘，现在贴着框）
+      const boxRight = gutterL + pad + cols * boxW + (cols - 1) * gapX
+      const boxLeft = gutterL + pad
+      const k = gutterUsed.get(goingDown ? 'R' : 'L') ?? 0
+      const gx = goingDown ? boxRight + 8 + k * 8 : boxLeft - 8 - k * 8
       // 横向短段必须**全局唯一**：用该方向的全局序号（不只按目标行计数），
       // 否则不同源/不同目标的跨行边会在同一个 y 上撞成一条（用户反馈"右侧横向线还有重叠"）
-      const gIdx = gutterUsed.get(goingDown ? 'R' : 'L') ?? 0
-      gutterUsed.set(goingDown ? 'R' : 'L', gIdx + 1)
+      const gIdx = k
+      gutterUsed.set(goingDown ? 'R' : 'L', k + 1)
       const maxOff = Math.max(2, Math.floor(boxH / 2) - 8)
       // 用**该方向的全局序号**算偏移（不能按目标行：A→D 与 A→E 目标行不同却都拿到 0 → 撞 y）
       const dirCount = Math.max(1, goingDown ? gutterCountR : gutterCountL)
