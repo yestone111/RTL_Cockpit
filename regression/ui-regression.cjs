@@ -3542,7 +3542,7 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
           startOf.set(p, pts[0])
           for (let i = 0; i < pts.length - 1; i++) {
             if (Math.abs(pts[i].y - pts[i + 1].y) < 0.6 && Math.abs(pts[i].x - pts[i + 1].x) > 2) {
-              horizontals.push(Math.round(pts[i].y))
+              horizontals.push({ y: Math.round(pts[i].y), x1: Math.min(pts[i].x, pts[i + 1].x), x2: Math.max(pts[i].x, pts[i + 1].x) })
             }
           }
         }
@@ -3559,8 +3559,16 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         }
         return { horizontals, farStarts, paths: paths.length }
       })
-      new Set(strokes.horizontals).size === strokes.horizontals.length
-        ? ok(`横向箭头线不重叠（${strokes.horizontals.length} 段横线的 y 两两不同）`)
+      ;(() => {
+        const h = strokes.horizontals
+        for (let i = 0; i < h.length; i++) {
+          for (let j = i + 1; j < h.length; j++) {
+            if (h[i].y === h[j].y && Math.min(h[i].x2, h[j].x2) - Math.max(h[i].x1, h[j].x1) > 2) return false
+          }
+        }
+        return true
+      })()
+        ? ok(`横向箭头线不重叠（${strokes.horizontals.length} 段横线：同 y 的都不在 x 上交叠）`)
         : bad(`横向线仍有重合：${JSON.stringify(strokes.horizontals)}`)
       strokes.farStarts.length === 0
         ? ok(`每条线的起点都贴住状态框边缘（${strokes.paths} 条线，无悬空）`)

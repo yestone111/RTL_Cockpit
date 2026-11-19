@@ -503,8 +503,12 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const gIdx = gutterUsed.get(goingDown ? 'R' : 'L') ?? 0
       gutterUsed.set(goingDown ? 'R' : 'L', gIdx + 1)
       const maxOff = Math.max(2, Math.floor(boxH / 2) - 8)
-      const off1 = Math.max(-maxOff, Math.min(maxOff, (slot % 3 - 1) * 6))
-      const off2 = Math.max(-maxOff, Math.min(maxOff, (gIdx % 3 - 1) * 6))
+      // 用**该方向的全局序号**算偏移（不能按目标行：A→D 与 A→E 目标行不同却都拿到 0 → 撞 y）
+      const dirCount = Math.max(1, goingDown ? gutterCountR : gutterCountL)
+      const spreadG = Math.max(3, Math.min(8, Math.floor((boxH - 10) / dirCount)))
+      const base = Math.round((gIdx - (dirCount - 1) / 2) * spreadG)
+      const off1 = Math.max(-maxOff, Math.min(maxOff, base))
+      const off2 = off1
       const y1 = a.y + a.h / 2 + off1
       const y2 = b.y + b.h / 2 + off2
       const startX = goingDown ? a.x + a.w : a.x

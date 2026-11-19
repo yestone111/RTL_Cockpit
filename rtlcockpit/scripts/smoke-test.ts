@@ -2354,6 +2354,37 @@ function fsmChecks() {
   check('8 状态/11 边：每条线的**起点都贴住源框边缘**（不悬空、不离框远）',
     farStart.length === 0, JSON.stringify(farStart.map(e => `${e.from}->${e.to} @${Math.round(e.points[0].x)},${Math.round(e.points[0].y)}`)))
 
+  // R63 关键形状：**同一个源有两条跨行边**（横向短段最容易撞 y）
+  const fanSrc = ['module fsm_fan (input wire c, input wire r, input wire g0, input wire g1, output wire y);',
+    '  typedef enum { A, B, C, D, E } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= A;', '    else case (state)',
+    '      A: if (g0) state <= D; else if (g1) state <= E;',
+    '      B: state <= C;', '      C: state <= D;', '      D: state <= E;', '      E: state <= A;',
+    '    endcase', '  end', '  assign y = state == D;', 'endmodule', ''].join('\n')
+  const fanMod = buildProject({ 'fsm_fan.sv': fanSrc }).allModules[0]
+  const fanGeo = fsmDiagramGeometry(detectFsms(fanMod, fanSrc)[0], FSM_LAYERED_OPTS)
+  // 判"横向重叠"必须同时看 **y 与 x 区间**：y 相同但分处框两侧（x 不重叠）不算重叠
+  const fanH: { y: number; x1: number; x2: number }[] = []
+  for (const e of fanGeo.edges) {
+    for (let i = 0; i < e.points.length - 1; i++) {
+      const a = e.points[i], b = e.points[i + 1]
+      if (Math.abs(a.y - b.y) < 0.5 && Math.abs(a.x - b.x) > 2) {
+        fanH.push({ y: Math.round(a.y), x1: Math.min(a.x, b.x), x2: Math.max(a.x, b.x) })
+      }
+    }
+  }
+  const fanDup = (() => {
+    for (let i = 0; i < fanH.length; i++) {
+      for (let j = i + 1; j < fanH.length; j++) {
+        if (fanH[i].y === fanH[j].y
+          && Math.min(fanH[i].x2, fanH[j].x2) - Math.max(fanH[i].x1, fanH[j].x1) > 2) return `${fanH[i].y}`
+      }
+    }
+    return null
+  })()
+  check('同源两条跨行边（A→D、A→E）：横向短段不重叠（同 y 且 x 区间相交才算撞）',
+    fanH.length >= 2 && fanDup === null, fanDup === null ? JSON.stringify(fanH) : `y=${fanDup}`)
+
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
   check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',
