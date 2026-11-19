@@ -2480,11 +2480,19 @@ function fsmChecks() {
     tooClose.length === 0, JSON.stringify(tooClose))
 
   // R69（用户："上下左右都不要出现重叠"）：**一次审计所有方向**
+  // 自环与跨行下行同时存在，且都走右侧通道（专门复现"通道共用 x"这类重合）
+  const mixSrc = ['module fsm_mix (input wire c, input wire r, input wire g, input wire h, output wire y);',
+    '  typedef enum { A, B, C, D } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= A;', '    else case (state)',
+    '      A: if (g) state <= A; else if (h) state <= C;',   // 自环 + 跨 2 行下行
+    '      B: state <= C;', '      C: state <= D;', '      D: state <= A;',
+    '    endcase', '  end', '  assign y = state == B;', 'endmodule', ''].join('\n')
   const auditCases: { name: string; src: string }[] = [
     { name: '4 状态夹具', src: src },
     { name: '8 状态/11 边', src: bigSrc },
     { name: '同源双跨行', src: fanSrc },
     { name: '自环', src: selfSrc },
+    { name: '自环 + 跨行下行（同侧通道）', src: mixSrc },
   ]
   for (const c of auditCases) {
     const m2 = buildProject({ 'x.sv': c.src }).allModules[0]
