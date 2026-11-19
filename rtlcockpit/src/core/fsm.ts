@@ -428,8 +428,9 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   const gutterCountL = plan.filter(p => p.kind === 'gutter' && p.rb < p.ra).length
   const gutterCountR = plan.filter(p => p.kind === 'gutter' && p.rb > p.ra).length
   // 侧通道按"要用几条"加宽（每条 10px），这样每条跨行/上行边都有自己的竖向通道
-  const gutterL = gutterCountL > 0 ? Math.max(gutterW, gutterCountL * 10 + 12) : 0
-  const gutterR = gutterCountR > 0 ? Math.max(gutterW, gutterCountR * 10 + 12) : 0
+  // 通道别太宽：竖向线离框越近越好（用户反馈"起始位置离框远"）
+  const gutterL = gutterCountL > 0 ? Math.max(46, gutterCountL * 9 + 10) : 0
+  const gutterR = gutterCountR > 0 ? Math.max(46, gutterCountR * 9 + 10) : 0
 
   // 2026-11-18（R60，用户要求）：**不再有右侧条件列与虚线引线** —— 图是纯图，
   // 条件/跳转交给右窗的"状态跳转列表"（点列表能反向高亮图上的状态与连线）。
@@ -475,6 +476,8 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
   const pos = new Map(boxes.map(b => [b.name, b]))
 
   const slotUsed = new Map<number, number>()
+  /** gutter 方向 → 已用条数（给横向短段全局唯一的 y 偏移） */
+  const gutterUsed = new Map<'L' | 'R', number>()
   const gutterSlotL = new Map<number, number>()
   const gutterSlotR = new Map<number, number>()
   const edges: FsmEdgeAnchor[] = []
@@ -495,10 +498,15 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
       const baseX = goingDown ? (width - gutterR / 2) : (gutterL / 2)
       // 每条跨行/上行边在通道里占一个唯一 x（不再用奇偶 2 档）
       const gx = baseX + (slot - ((goingDown ? gutterCountR : gutterCountL) - 1) / 2) * 10
-      // 横向短段也要切分：同源/同目标的多条跨行边，进出点的 y 各自错开 6px
-      const gSlot = slot - ((goingDown ? gutterCountR : gutterCountL) - 1) / 2
-      const y1 = a.y + a.h / 2 + Math.round(gSlot) * 6
-      const y2 = b.y + b.h / 2 + Math.round(gSlot) * 6
+      // 横向短段必须**全局唯一**：用该方向的全局序号（不只按目标行计数），
+      // 否则不同源/不同目标的跨行边会在同一个 y 上撞成一条（用户反馈"右侧横向线还有重叠"）
+      const gIdx = gutterUsed.get(goingDown ? 'R' : 'L') ?? 0
+      gutterUsed.set(goingDown ? 'R' : 'L', gIdx + 1)
+      const maxOff = Math.max(2, Math.floor(boxH / 2) - 8)
+      const off1 = Math.max(-maxOff, Math.min(maxOff, (slot % 3 - 1) * 6))
+      const off2 = Math.max(-maxOff, Math.min(maxOff, (gIdx % 3 - 1) * 6))
+      const y1 = a.y + a.h / 2 + off1
+      const y2 = b.y + b.h / 2 + off2
       const startX = goingDown ? a.x + a.w : a.x
       const endX = goingDown ? b.x + b.w + 2 : b.x - 2
       edges.push({
@@ -520,7 +528,8 @@ export function fsmDiagramGeometry(fsm: FsmModel, opts: {
     // 同一状态框进出的多条边不会再共用同一条竖线 → "重合分不清哪根"的问题消失。
     const ord = bandOrdinal.get(p.index) ?? { k: slot, n: 1 }
     const spread = Math.min(5, Math.max(3, Math.floor(boxW / Math.max(6, ord.n * 3))))
-    const shift = Math.round((ord.k - (ord.n - 1) / 2) * spread)
+    // 钳制在 ±10px：竖向段仍贴着状态框（用户反馈"起始位置离框远"）
+    const shift = Math.max(-10, Math.min(10, Math.round((ord.k - (ord.n - 1) / 2) * spread)))
     const ax = a.x + a.w / 2 + shift
     const bx = b.x + b.w / 2 + shift
     const startY = a.y + a.h

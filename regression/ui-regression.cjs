@@ -3521,6 +3521,51 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
         ? ok(`横向段也切分开了（${layered.horiz.length} 根横线 y 两两不同）`)
         : bad(`横向段仍有重合：${JSON.stringify(layered.horiz)}`)
 
+      // ④c R63：横向段 y 全局唯一 + 每条线起点贴住源框
+      const strokes = await page.evaluate(() => {
+        const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')
+        const boxes = Array.from(svg.querySelectorAll('.fsm-state')).map(g => {
+          const r = g.querySelector('rect').getBoundingClientRect()
+          return { name: (g.getAttribute('data-testid') || '').replace('fsm-state-', ''), ...r.toJSON() }
+        })
+        const paths = Array.from(svg.querySelectorAll('.fsm-path'))
+        const ctm = svg.getScreenCTM()
+        const pt = (x, y) => new DOMPoint(x, y).matrixTransform(ctm)
+        const horizontals = []
+        const farStarts = []
+        const startOf = new Map()
+        for (const p of paths) {
+          const nums = (p.getAttribute('d') || '').match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+          const pts = []
+          for (let i = 0; i + 1 < nums.length; i += 2) pts.push(pt(nums[i], nums[i + 1]))
+          if (pts.length < 2) continue
+          startOf.set(p, pts[0])
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (Math.abs(pts[i].y - pts[i + 1].y) < 0.6 && Math.abs(pts[i].x - pts[i + 1].x) > 2) {
+              horizontals.push(Math.round(pts[i].y))
+            }
+          }
+        }
+        // 起点贴框：离最近的状态框边线不超过 3px
+        for (const [p, s] of startOf) {
+          const near = boxes.some(b => {
+            const onVert = Math.abs(s.x - b.left) <= 3 || Math.abs(s.x - b.right) <= 3
+            const onHorz = Math.abs(s.y - b.top) <= 3 || Math.abs(s.y - b.bottom) <= 3
+            const insideY = s.y >= b.top - 12 && s.y <= b.bottom + 12
+            const insideX = s.x >= b.left - 12 && s.x <= b.right + 12
+            return (onHorz && insideX) || (onVert && insideY)
+          })
+          if (!near) farStarts.push(`${p.getAttribute('data-testid')} @${Math.round(s.x)},${Math.round(s.y)}`)
+        }
+        return { horizontals, farStarts, paths: paths.length }
+      })
+      new Set(strokes.horizontals).size === strokes.horizontals.length
+        ? ok(`横向箭头线不重叠（${strokes.horizontals.length} 段横线的 y 两两不同）`)
+        : bad(`横向线仍有重合：${JSON.stringify(strokes.horizontals)}`)
+      strokes.farStarts.length === 0
+        ? ok(`每条线的起点都贴住状态框边缘（${strokes.paths} 条线，无悬空）`)
+        : bad(`有 ${strokes.farStarts.length} 条线起点离框远：${JSON.stringify(strokes.farStarts.slice(0, 3))}`)
+
       // ⑤a 走线不重合（R61）：两条边的竖线 x 不许完全相同
       const noOverlap = await page.evaluate(() => {
         const svg = document.querySelector('[data-testid=fsm-overlay] [data-testid=fsm-diagram]')

@@ -1,0 +1,1154 @@
+{
+  "version": 1,
+  "created_at": "2026-11-19T03:18:44Z",
+  "updated_at": "2026-11-19T03:18:44Z",
+  "files": {
+    ".claude/settings.local.json": {
+      "role": "index",
+      "sha256": "7d9143bce2fcaad2d22c92c824329e62c3cadc579e3cfaf1cfb09901487ba487",
+      "size": 322,
+      "normalized_sha256": "7d9143bce2fcaad2d22c92c824329e62c3cadc579e3cfaf1cfb09901487ba487"
+    },
+    ".gitattributes": {
+      "role": "index",
+      "sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476",
+      "size": 291,
+      "normalized_sha256": "21fa16a2122e2b0360b47502c577428b645437e08e9e87ffba661f84853cb476"
+    },
+    ".gitignore": {
+      "role": "index",
+      "sha256": "fdcba5a7513e9826c57ec8d047971dc30fdb92965fe206627f8b341602936e16",
+      "size": 413,
+      "normalized_sha256": "fdcba5a7513e9826c57ec8d047971dc30fdb92965fe206627f8b341602936e16"
+    },
+    "AGENTS.md": {
+      "role": "index",
+      "sha256": "87e3a13b1d125c59d570094b6da73bc2d9a5ca8e2f81dd3c41fe845d55fd286e",
+      "size": 19584,
+      "normalized_sha256": "87e3a13b1d125c59d570094b6da73bc2d9a5ca8e2f81dd3c41fe845d55fd286e"
+    },
+    "LICENSE": {
+      "role": "index",
+      "sha256": "a92bc5147318f72a6bf380afe01c6adb18f5d0355ef205bb700c2e6f4560bed7",
+      "size": 1080,
+      "normalized_sha256": "a92bc5147318f72a6bf380afe01c6adb18f5d0355ef205bb700c2e6f4560bed7"
+    },
+    "README.md": {
+      "role": "index",
+      "sha256": "2d12781331ede7c49b867c06858d5f21ef1b9ae6b54c1f5cfb2b320ffc650c1e",
+      "size": 3625,
+      "normalized_sha256": "2d12781331ede7c49b867c06858d5f21ef1b9ae6b54c1f5cfb2b320ffc650c1e"
+    },
+    "RTLCockpit_doc/RTLCockpit P1 设计稿 v1.md": {
+      "role": "index",
+      "sha256": "b50531ecd5e9ef6f782dda8e04af8faeee8d885619c633fd534833d2ef5c98d2",
+      "size": 42192,
+      "normalized_sha256": "b50531ecd5e9ef6f782dda8e04af8faeee8d885619c633fd534833d2ef5c98d2"
+    },
+    "RTLCockpit_doc/RTLCockpit 产品手册.md": {
+      "role": "index",
+      "sha256": "82c018656e5ee261ffcff4e46945c5724ba55b6b63403fff3e3dd072b7aee9ac",
+      "size": 49776,
+      "normalized_sha256": "82c018656e5ee261ffcff4e46945c5724ba55b6b63403fff3e3dd072b7aee9ac"
+    },
+    "RTLCockpit_doc/RTLCockpit 实施工作计划 v1.5.md": {
+      "role": "index",
+      "sha256": "4892a7a0d4d8fdb3714f12c5100f8ae391577dec1b7a980aeec941a296e17509",
+      "size": 59457,
+      "normalized_sha256": "4892a7a0d4d8fdb3714f12c5100f8ae391577dec1b7a980aeec941a296e17509"
+    },
+    "RTLCockpit_doc/RTLCockpit 开发交接与架构说明 v1.md": {
+      "role": "index",
+      "sha256": "6337d63382d22414950f3cc5181733bbb314be6f3dd1f231d1c588b340809183",
+      "size": 89066,
+      "normalized_sha256": "6337d63382d22414950f3cc5181733bbb314be6f3dd1f231d1c588b340809183"
+    },
+    "RTLCockpit_doc/temp.md": {
+      "role": "index",
+      "sha256": "b63415f75550f014105bf2555b6bbe67f455cbf31827bb2c26234d51c3e89cc9",
+      "size": 50676,
+      "normalized_sha256": "b63415f75550f014105bf2555b6bbe67f455cbf31827bb2c26234d51c3e89cc9"
+    },
+    "RTLCockpit_doc/最初需求/RTLCockpit v1.1 增补：增强模块开关设计.md": {
+      "role": "index",
+      "sha256": "9208c7ffe9d02c40ff01615913784ab5d44a2074dd6aa108a04651feb38f2d1d",
+      "size": 6330,
+      "normalized_sha256": "9208c7ffe9d02c40ff01615913784ab5d44a2074dd6aa108a04651feb38f2d1d"
+    },
+    "RTLCockpit_doc/最初需求/RTLCockpit 界面布局 v1.3 调整稿.md": {
+      "role": "index",
+      "sha256": "66df8d57f19afa7169e58627ddb159fa2f9b835b6cf78758ec9c8e1acc27a0e8",
+      "size": 15382,
+      "normalized_sha256": "66df8d57f19afa7169e58627ddb159fa2f9b835b6cf78758ec9c8e1acc27a0e8"
+    },
+    "RTLCockpit_doc/最初需求/RTLCockpit 界面布局 v1.4：SpecLens 位置安排.md": {
+      "role": "index",
+      "sha256": "e1683749ac57614c90b086a43d1cf33df4085e20749c0deb6da8820271d61127",
+      "size": 16956,
+      "normalized_sha256": "e1683749ac57614c90b086a43d1cf33df4085e20749c0deb6da8820271d61127"
+    },
+    "RTLCockpit_doc/最初需求/RTLCockpit 设计指导文档 v1.2 增补稿.md": {
+      "role": "index",
+      "sha256": "568d4700c78c4fdf7835384b2f45eb0c2f5c4fed90a84fb370a00b3bef2f0b99",
+      "size": 26311,
+      "normalized_sha256": "568d4700c78c4fdf7835384b2f45eb0c2f5c4fed90a84fb370a00b3bef2f0b99"
+    },
+    "RTLCockpit_doc/最初需求/RTLCockpit 设计指导文档 v1.md": {
+      "role": "index",
+      "sha256": "918b4e1c3731b903d7ba8070f178914f3991635ea17322b7bde19c0d3b49daae",
+      "size": 16181,
+      "normalized_sha256": "918b4e1c3731b903d7ba8070f178914f3991635ea17322b7bde19c0d3b49daae"
+    },
+    "RTLCockpit_进度与交接.md": {
+      "role": "index",
+      "sha256": "e8def0c1b6b20a51238958c589ca0b7b890f1fe4abe5ccc0469ae2e986c6c160",
+      "size": 12090,
+      "normalized_sha256": "e8def0c1b6b20a51238958c589ca0b7b890f1fe4abe5ccc0469ae2e986c6c160"
+    },
+    "aoci.code.txt": {
+      "role": "index",
+      "sha256": "12cbc237b863041b3ab7b6c6330091964cb014a20e624ec1f88de6056aed56c2",
+      "size": 21,
+      "normalized_sha256": "12cbc237b863041b3ab7b6c6330091964cb014a20e624ec1f88de6056aed56c2"
+    },
+    "aoci.meta.txt": {
+      "role": "index",
+      "sha256": "ebafbe54981dfb23686171bb5253ded8c2bbf9c697b73a1b1af9283d686a5cc4",
+      "size": 2307,
+      "normalized_sha256": "ebafbe54981dfb23686171bb5253ded8c2bbf9c697b73a1b1af9283d686a5cc4"
+    },
+    "aoci.txt": {
+      "role": "index",
+      "sha256": "0dd07298e369eb42e916844639b802d9d570cb600f0fed8af427152f2e91c785",
+      "size": 304,
+      "normalized_sha256": "0dd07298e369eb42e916844639b802d9d570cb600f0fed8af427152f2e91c785"
+    },
+    "regression/.gitignore": {
+      "role": "index",
+      "sha256": "0fb9017e6df55a085b1191f9a6dbb7cfea1b4a756fc8b546360e21f193468bd5",
+      "size": 174,
+      "normalized_sha256": "0fb9017e6df55a085b1191f9a6dbb7cfea1b4a756fc8b546360e21f193468bd5"
+    },
+    "regression/README.md": {
+      "role": "index",
+      "sha256": "ffa9c1326e9831d4aee27e9770262b2adf05ba76bbb8bf9d7dabb61055d0b524",
+      "size": 8565,
+      "normalized_sha256": "ffa9c1326e9831d4aee27e9770262b2adf05ba76bbb8bf9d7dabb61055d0b524"
+    },
+    "regression/affected.sh": {
+      "role": "index",
+      "sha256": "f47c3daf8acefda0ff97571aee8c942055919ac18c4c8b407b8e6f6a10492372",
+      "size": 7812,
+      "normalized_sha256": "f47c3daf8acefda0ff97571aee8c942055919ac18c4c8b407b8e6f6a10492372"
+    },
+    "regression/api-regression.sh": {
+      "role": "index",
+      "sha256": "9a8a89fe3544325b8248585f727e8e7e1639e1abca67c2296b85769aff67b25a",
+      "size": 10106,
+      "normalized_sha256": "9a8a89fe3544325b8248585f727e8e7e1639e1abca67c2296b85769aff67b25a"
+    },
+    "regression/baseline.json": {
+      "role": "index",
+      "sha256": "a92bb8dc549fb4157a5c30626adebff63f796ad4c7f89bcc3ff5b2934ff7ccec",
+      "size": 1243,
+      "normalized_sha256": "a92bb8dc549fb4157a5c30626adebff63f796ad4c7f89bcc3ff5b2934ff7ccec"
+    },
+    "regression/core-regression.ts": {
+      "role": "index",
+      "sha256": "5ad6573411f0a8ade10c3a8611d8612b782e0f3eb35c6b7ed6b4b94bdec97be1",
+      "size": 8678,
+      "normalized_sha256": "5ad6573411f0a8ade10c3a8611d8612b782e0f3eb35c6b7ed6b4b94bdec97be1"
+    },
+    "regression/dsh-cookie.mjs": {
+      "role": "index",
+      "sha256": "cf44c5acba859ebd43182df6ee0cf198acb04bf4a2723f789f0899f623279f09",
+      "size": 3819,
+      "normalized_sha256": "cf44c5acba859ebd43182df6ee0cf198acb04bf4a2723f789f0899f623279f09"
+    },
+    "regression/inprocess-live-check.mjs": {
+      "role": "index",
+      "sha256": "0beec0ee98b85393bd10c298edaecc487fc9708b6ac1d861477952cd59cb0c13",
+      "size": 9432,
+      "normalized_sha256": "0beec0ee98b85393bd10c298edaecc487fc9708b6ac1d861477952cd59cb0c13"
+    },
+    "regression/invariants.sh": {
+      "role": "index",
+      "sha256": "1864b0d8f687dfe613dfb473ccbf1ec59056c8d35e481f5959aea3fdfbfa2d55",
+      "size": 10458,
+      "normalized_sha256": "1864b0d8f687dfe613dfb473ccbf1ec59056c8d35e481f5959aea3fdfbfa2d55"
+    },
+    "regression/plugin-contract-check.mjs": {
+      "role": "index",
+      "sha256": "d07675d5178b954133fe20b648b147b892e7f96403617a100d1ae84355a6b95e",
+      "size": 23977,
+      "normalized_sha256": "d07675d5178b954133fe20b648b147b892e7f96403617a100d1ae84355a6b95e"
+    },
+    "regression/run-all.sh": {
+      "role": "index",
+      "sha256": "dfbb4676ffaa53e90e811f9e3220c58324f462f52a3e05f7b3800ed77233e46b",
+      "size": 7299,
+      "normalized_sha256": "dfbb4676ffaa53e90e811f9e3220c58324f462f52a3e05f7b3800ed77233e46b"
+    },
+    "regression/run-ui.sh": {
+      "role": "index",
+      "sha256": "690abaaf1ec018263b1f4dfdb770cea67837d4bead00d80a9830ce293edb7e11",
+      "size": 386,
+      "normalized_sha256": "690abaaf1ec018263b1f4dfdb770cea67837d4bead00d80a9830ce293edb7e11"
+    },
+    "regression/setup-ui.sh": {
+      "role": "index",
+      "sha256": "6ef0ef75fde9e4d02feed3312c3c72fbd7dbeba1cc314b188617d6f9980f68f9",
+      "size": 1341,
+      "normalized_sha256": "6ef0ef75fde9e4d02feed3312c3c72fbd7dbeba1cc314b188617d6f9980f68f9"
+    },
+    "regression/ui-regression.cjs": {
+      "role": "index",
+      "sha256": "82280dd9cb3f2137ee60d76ff4779a867ab86d150d29ff6a4787455166bf66f5",
+      "size": 254962,
+      "normalized_sha256": "82280dd9cb3f2137ee60d76ff4779a867ab86d150d29ff6a4787455166bf66f5"
+    },
+    "regression/回归清单.md": {
+      "role": "index",
+      "sha256": "6959adfbbc57e8d3f71ed346361beb5483efd85fbec25c8a6ecda8dae4bd88ad",
+      "size": 155142,
+      "normalized_sha256": "6959adfbbc57e8d3f71ed346361beb5483efd85fbec25c8a6ecda8dae4bd88ad"
+    },
+    "regression/测试记录.md": {
+      "role": "index",
+      "sha256": "bc825ffcc215017a71377eeec325c200e2d1bac5168f43b023c98072eae3639a",
+      "size": 304387,
+      "normalized_sha256": "bc825ffcc215017a71377eeec325c200e2d1bac5168f43b023c98072eae3639a"
+    },
+    "rtlcockpit-plugin/LICENSE": {
+      "role": "index",
+      "sha256": "1c799e33929dc70b34231952d5964ee3fe21a9a2bfb5fbbcd5f7105058ffbdb5",
+      "size": 542,
+      "normalized_sha256": "1c799e33929dc70b34231952d5964ee3fe21a9a2bfb5fbbcd5f7105058ffbdb5"
+    },
+    "rtlcockpit-plugin/README.md": {
+      "role": "index",
+      "sha256": "4612c36baee2d46c506b43439b79ff30d8c35e16417614fb38c4a2bceba14f1a",
+      "size": 1328,
+      "normalized_sha256": "4612c36baee2d46c506b43439b79ff30d8c35e16417614fb38c4a2bceba14f1a"
+    },
+    "rtlcockpit-plugin/cordis.patch.yml": {
+      "role": "index",
+      "sha256": "92d5e4635e487b2771c89ab041e589543097d1fc5a8da131bb62c98a5db938c4",
+      "size": 212,
+      "normalized_sha256": "92d5e4635e487b2771c89ab041e589543097d1fc5a8da131bb62c98a5db938c4"
+    },
+    "rtlcockpit-plugin/package.json": {
+      "role": "index",
+      "sha256": "e50e9a61955dd1625499e9e6a08314cbd40f7fd08a2958ec2e5c502f005ae523",
+      "size": 1162,
+      "normalized_sha256": "e50e9a61955dd1625499e9e6a08314cbd40f7fd08a2958ec2e5c502f005ae523"
+    },
+    "rtlcockpit/README.md": {
+      "role": "index",
+      "sha256": "8ca6528d3a7a17e9df1c91bcb99f0e0a9be81ace29303d5a7db546073ba841b6",
+      "size": 1671,
+      "normalized_sha256": "8ca6528d3a7a17e9df1c91bcb99f0e0a9be81ace29303d5a7db546073ba841b6"
+    },
+    "rtlcockpit/host/dsh-bridge.host.js": {
+      "role": "index",
+      "sha256": "ecdba1521d4e2553d6dee3d72f35043c00c62f1ccfadaf7b31523a72a7f61d9e",
+      "size": 3691,
+      "normalized_sha256": "ecdba1521d4e2553d6dee3d72f35043c00c62f1ccfadaf7b31523a72a7f61d9e"
+    },
+    "rtlcockpit/index.html": {
+      "role": "index",
+      "sha256": "389e2bee39ecf575272e999f5343ec9bc7ab3bf0dc72325e85176f2e87967b21",
+      "size": 300,
+      "normalized_sha256": "389e2bee39ecf575272e999f5343ec9bc7ab3bf0dc72325e85176f2e87967b21"
+    },
+    "rtlcockpit/package-lock.json": {
+      "role": "index",
+      "sha256": "45f75c981ebb1b664a0f44b050b8796ca94393e81441b4fb70223904e4324120",
+      "size": 92337,
+      "normalized_sha256": "45f75c981ebb1b664a0f44b050b8796ca94393e81441b4fb70223904e4324120"
+    },
+    "rtlcockpit/package.json": {
+      "role": "index",
+      "sha256": "ce11598f5ce478ed4ec8e771eb65adc30e28cf29698b622119f1239bec967ad3",
+      "size": 1166,
+      "normalized_sha256": "ce11598f5ce478ed4ec8e771eb65adc30e28cf29698b622119f1239bec967ad3"
+    },
+    "rtlcockpit/plugin-host/client.js": {
+      "role": "index",
+      "sha256": "02818db1d70cc0ba483dd5e2ee0fedd939935b4ac4b9b4949f272d06203f958d",
+      "size": 3306,
+      "normalized_sha256": "02818db1d70cc0ba483dd5e2ee0fedd939935b4ac4b9b4949f272d06203f958d"
+    },
+    "rtlcockpit/plugin-host/coverage-api.ts": {
+      "role": "index",
+      "sha256": "8fe05ae57d99b13e40985fa7675cefd44d711c0908c2f5aa354dc2422ff8750e",
+      "size": 2465,
+      "normalized_sha256": "8fe05ae57d99b13e40985fa7675cefd44d711c0908c2f5aa354dc2422ff8750e"
+    },
+    "rtlcockpit/plugin-host/entry.ts": {
+      "role": "index",
+      "sha256": "d68282ac50afac164422a6a7ddaffd9786da69b6ae5ea138c8ccabc0e71e4e28",
+      "size": 41203,
+      "normalized_sha256": "d68282ac50afac164422a6a7ddaffd9786da69b6ae5ea138c8ccabc0e71e4e28"
+    },
+    "rtlcockpit/plugin-host/night-api.ts": {
+      "role": "index",
+      "sha256": "97e1857ba98b8a8431a3e198d94f63f1e6607332038f0f0da184c4adf05d491f",
+      "size": 5167,
+      "normalized_sha256": "97e1857ba98b8a8431a3e198d94f63f1e6607332038f0f0da184c4adf05d491f"
+    },
+    "rtlcockpit/plugin-host/sim-gen-api.ts": {
+      "role": "index",
+      "sha256": "89510bec2cf18ef339790ccfa23dfe9c10c15029212e509b6fe954ad0c95fe03",
+      "size": 11583,
+      "normalized_sha256": "89510bec2cf18ef339790ccfa23dfe9c10c15029212e509b6fe954ad0c95fe03"
+    },
+    "rtlcockpit/public/sample-rtl/adder.v": {
+      "role": "index",
+      "sha256": "af6dcba2e5f8f5f5900aa0d4094b5daede452f6492e9efa0a2b3311fe8fbc514",
+      "size": 747,
+      "normalized_sha256": "af6dcba2e5f8f5f5900aa0d4094b5daede452f6492e9efa0a2b3311fe8fbc514"
+    },
+    "rtlcockpit/public/sample-rtl/alu.sv": {
+      "role": "index",
+      "sha256": "335e658d93c1cc74aebb3da65e03516bbc58dc6d3f7274c493f35756b316d709",
+      "size": 334,
+      "normalized_sha256": "335e658d93c1cc74aebb3da65e03516bbc58dc6d3f7274c493f35756b316d709"
+    },
+    "rtlcockpit/public/sample-rtl/cdc_sync.v": {
+      "role": "index",
+      "sha256": "c71cc505dbd326f87768d543e1292c9a1013db2837827ad7336c8d46e4e14cf5",
+      "size": 560,
+      "normalized_sha256": "c71cc505dbd326f87768d543e1292c9a1013db2837827ad7336c8d46e4e14cf5"
+    },
+    "rtlcockpit/public/sample-rtl/clk_div.v": {
+      "role": "index",
+      "sha256": "f4c435b1e4c45d21749459a1b36282416a04b34d43da36e62571b1f118910ee3",
+      "size": 532,
+      "normalized_sha256": "f4c435b1e4c45d21749459a1b36282416a04b34d43da36e62571b1f118910ee3"
+    },
+    "rtlcockpit/public/sample-rtl/fifo.v": {
+      "role": "index",
+      "sha256": "a61dbb61e9785f660ec03babddf28b1637861999216dc3c059745afb56e53249",
+      "size": 631,
+      "normalized_sha256": "a61dbb61e9785f660ec03babddf28b1637861999216dc3c059745afb56e53249"
+    },
+    "rtlcockpit/public/sample-rtl/manifest.json": {
+      "role": "index",
+      "sha256": "4f0d5f9159249fdb19ce9a2d465465057ebaa1a2d4b371332c05870b6abed3b4",
+      "size": 136,
+      "normalized_sha256": "4f0d5f9159249fdb19ce9a2d465465057ebaa1a2d4b371332c05870b6abed3b4"
+    },
+    "rtlcockpit/public/sample-rtl/node_a.v": {
+      "role": "index",
+      "sha256": "a624c7b35f2cc5dd16989cdf95a4eee0749190638bdf66c77bc3b9bce43a6275",
+      "size": 274,
+      "normalized_sha256": "a624c7b35f2cc5dd16989cdf95a4eee0749190638bdf66c77bc3b9bce43a6275"
+    },
+    "rtlcockpit/public/sample-rtl/node_b.v": {
+      "role": "index",
+      "sha256": "ee073429fb3759a3cfa65e2f03213e639e98c3b03000b1dcd07d5a7ffa9577cb",
+      "size": 226,
+      "normalized_sha256": "ee073429fb3759a3cfa65e2f03213e639e98c3b03000b1dcd07d5a7ffa9577cb"
+    },
+    "rtlcockpit/public/sample-rtl/reg.v": {
+      "role": "index",
+      "sha256": "c8878f50e747badc7cd5b18b2df541b3e33fde16ecff93119e7c0100a8fbce33",
+      "size": 348,
+      "normalized_sha256": "c8878f50e747badc7cd5b18b2df541b3e33fde16ecff93119e7c0100a8fbce33"
+    },
+    "rtlcockpit/public/sample-rtl/sim/.rtlcockpit-out/simv.vvp": {
+      "role": "index",
+      "sha256": "03aa21d5419fad4883e43fb22a408258b98d866120ae22d3cbd15076be698289",
+      "size": 12028,
+      "normalized_sha256": "03aa21d5419fad4883e43fb22a408258b98d866120ae22d3cbd15076be698289"
+    },
+    "rtlcockpit/public/sample-rtl/sim/tb_smoke.sv": {
+      "role": "index",
+      "sha256": "625ed958a0b321efa2dd6e67429c83e15cf4420f165ccf19b5b457695e39820b",
+      "size": 329,
+      "normalized_sha256": "625ed958a0b321efa2dd6e67429c83e15cf4420f165ccf19b5b457695e39820b"
+    },
+    "rtlcockpit/public/sample-rtl/sim/top_dut.v": {
+      "role": "index",
+      "sha256": "602061e85a734b7817f0a66d98726e728561967d36b8c13bb934049906bc9e54",
+      "size": 559,
+      "normalized_sha256": "602061e85a734b7817f0a66d98726e728561967d36b8c13bb934049906bc9e54"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke.cpp": {
+      "role": "index",
+      "sha256": "349040f2e8588d247bc7f177704c437842b321b3fa57eeebef52d482ca33bbd6",
+      "size": 3264,
+      "normalized_sha256": "32ba25556562093e58c3b0f000cfefad60a81551d237f3ef77ec2edcd56e59ce"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke.h": {
+      "role": "index",
+      "sha256": "a3ce37b380a1cfe37fff640f041e9319b8f75f5895dcf011914362297e7c23aa",
+      "size": 3540,
+      "normalized_sha256": "27732614df74604a080c32015057fdc712dbcfdcd450d967ba97c5a89e470125"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke.mk": {
+      "role": "index",
+      "sha256": "6655b8d594bc6e0bea3ace662c368be54075adedc2d10463c60809bb9da097ff",
+      "size": 1964,
+      "normalized_sha256": "dcc344e645b0c37219691ff521f5b75c46709c5991272eb9462a6c759282ff7e"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__ALL.a": {
+      "role": "index",
+      "sha256": "dc595d9c2b86b58d8c9855cab22cd10e3edc46f7d202eee25336d17caf42827d",
+      "size": 63806
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__ALL.cpp": {
+      "role": "index",
+      "sha256": "027b752c18e60343169bd7261dc2e20e3b5cf51599b80d8f633099bcda008cbe",
+      "size": 316,
+      "normalized_sha256": "0e9c863519cfbf0563ee95ccd93240a2ea57ea71a3dd003c068b189833ba996e"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__ALL.d": {
+      "role": "index",
+      "sha256": "f48a0ba542d402052aa642843dba83024ec0a2870dde2433cc93fe3f3f3f79d4",
+      "size": 700,
+      "normalized_sha256": "9da8800d7150de6395d6cc9d44ffc969bc31956012523fd1f8ed4fab66ae3ba6"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__Syms.h": {
+      "role": "index",
+      "sha256": "8358e470fb8bd24633826b18894a0fcd9a0caf6167008d86e704892ebf40f5fd",
+      "size": 1003,
+      "normalized_sha256": "ec6c803670b9e4bd461127130e8d285f51a12c91426541f4d62d97bd7bcb5432"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__Syms__Slow.cpp": {
+      "role": "index",
+      "sha256": "7520ed3b0cd2ad001d359b3cb0b6e182854f6a966bb4796ee4ea86a4923b338e",
+      "size": 910,
+      "normalized_sha256": "719f936469be572f48090c548bb999639057c3e8ffe4c327ca9896ef2db293b8"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke___024root.h": {
+      "role": "index",
+      "sha256": "947dd43908d7cfec4678a13cddf458073f2cf09de81b5aafab5ed02dd2e9fd69",
+      "size": 1962,
+      "normalized_sha256": "4cbe116a50f1c4dc970899dddf66415df2d1cead6b01cfdf4e34ebc0df29c19f"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke___024root__0.cpp": {
+      "role": "index",
+      "sha256": "0b1ea0a64dcf46d1626dd807ec55c7b33a2d7d5e7053039626ed0f3193cbbcde",
+      "size": 19594,
+      "normalized_sha256": "cbb37c92b7775c402519faab6ad5dfc54b826b4b22c896faaaa9bd396d7e94b7"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke___024root__0__Slow.cpp": {
+      "role": "index",
+      "sha256": "767eab6775765894be619b83200f44f4ae5515c199873fd1c85d6e9596e967dc",
+      "size": 4759,
+      "normalized_sha256": "4440a04af474fc18ad96b55e774452bb87d8eff52f511c5908095acdab3f6424"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke___024root__Slow.cpp": {
+      "role": "index",
+      "sha256": "669723a6e7f6a9168df9f627c25d6b89fda874a9d023ad97a2d96aa5ae163716",
+      "size": 753,
+      "normalized_sha256": "6873ec6aed4bd872d9a2caaa28d9f63dcecd4deff0d5ad9a7cf467ec5b3892a0"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__main.cpp": {
+      "role": "index",
+      "sha256": "019f64e548602c7f14178d171ccf7f0e74d9ba05ae9753781cc7fe4c928622bd",
+      "size": 1158,
+      "normalized_sha256": "ccf61829bb710bccf07ce47cedcd7b0708213310d58f8b3ea9d451828cd863e5"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__pch.h": {
+      "role": "index",
+      "sha256": "91587452cbb944796d0c9c4886ad0e82c304b0c5ad49a925143b0b4be3a36f56",
+      "size": 797,
+      "normalized_sha256": "d3445bc1a2d988140e22f1f91477638fd0a368956b4f36df1a573c269bd77c7b"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__ver.d": {
+      "role": "index",
+      "sha256": "6e542feee1fa66ef53d7f6d8c396c799b6ba88a785660353b3a9d76bd6fa7520",
+      "size": 663,
+      "normalized_sha256": "90e1d4904b8e1f7ef05aae6d6f377bd0fdd31ffa995a3d246e863fb1f9b8c380"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke__verFiles.dat": {
+      "role": "index",
+      "sha256": "a32e74c33dccd078268bd920ada015867820ffc0d0de23839621db756301d00c",
+      "size": 3161,
+      "normalized_sha256": "ab058f932c2fd4dcdc3d2224c5260a13286c226d18898499f529f48da8c9fef6"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/Vtb_smoke_classes.mk": {
+      "role": "index",
+      "sha256": "587090f3a89bdd302842306e7283b45e08fc3d246e206b7070875ac42c2a7c30",
+      "size": 1785,
+      "normalized_sha256": "43d0f86ab04af1f5268abafdb0336750c3fd09e3467024eac5001b3c2a100874"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/verilated.d": {
+      "role": "index",
+      "sha256": "463f1fdd89b2f181f0a1b2bd499055d1fc6ab50bd41a76cd8e66487103c86b9b",
+      "size": 754,
+      "normalized_sha256": "6a2d9ff3f3d1bcd706969f62d5bf8a88473d8d7d4bb4525d4f7d2f35bd2bb172"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/verilated_threads.d": {
+      "role": "index",
+      "sha256": "fbf97dfaecf1b158e4e3b68405797944d47dfd6661a291525418cbbccc9c7426",
+      "size": 460,
+      "normalized_sha256": "d5727a8e77d2cd7713b2d141c4398d3e9ca5591c70063fce91aa37fcfeb72705"
+    },
+    "rtlcockpit/public/sample-rtl/sim/vobj/verilated_timing.d": {
+      "role": "index",
+      "sha256": "b458d35e86b7300b489c436d6a3de0780e88a034288646e19242b30c4da6913c",
+      "size": 457,
+      "normalized_sha256": "8a0f3ca4b11862b1ea9bd17772ab31c5ad7223f52babf54b180b5e934257c77d"
+    },
+    "rtlcockpit/public/sample-rtl/timer.vhd": {
+      "role": "index",
+      "sha256": "34413d0912b1a4787a086942cde6e04e20f5244e60ab20080fefb02423a4637a",
+      "size": 1055,
+      "normalized_sha256": "34413d0912b1a4787a086942cde6e04e20f5244e60ab20080fefb02423a4637a"
+    },
+    "rtlcockpit/public/sample-rtl/top.v": {
+      "role": "index",
+      "sha256": "8cabea2f2784ac198f9fb8819365eb28e8cba854a861a29980fa1ca446172550",
+      "size": 1338,
+      "normalized_sha256": "8cabea2f2784ac198f9fb8819365eb28e8cba854a861a29980fa1ca446172550"
+    },
+    "rtlcockpit/public/sample-rtl/transcript": {
+      "role": "index",
+      "sha256": "f7085c429c360eb23b44fc9e87fcfea48425ca4ae2bb2527c8253136d1e36dc0",
+      "size": 1110,
+      "normalized_sha256": "f7085c429c360eb23b44fc9e87fcfea48425ca4ae2bb2527c8253136d1e36dc0"
+    },
+    "rtlcockpit/scripts/build-plugin.sh": {
+      "role": "index",
+      "sha256": "b2c0e6b9a2c57631995f707bac7724e1d566d8db18b33d4db10f554d2fe9f4eb",
+      "size": 1151,
+      "normalized_sha256": "b2c0e6b9a2c57631995f707bac7724e1d566d8db18b33d4db10f554d2fe9f4eb"
+    },
+    "rtlcockpit/scripts/night-run.sh": {
+      "role": "index",
+      "sha256": "25c922ee332c34e78b7d7712569e48e04412ec20d70b1d55c002a6d2757a84fa",
+      "size": 1089,
+      "normalized_sha256": "25c922ee332c34e78b7d7712569e48e04412ec20d70b1d55c002a6d2757a84fa"
+    },
+    "rtlcockpit/scripts/night-run.ts": {
+      "role": "index",
+      "sha256": "c10d3d3912f1fcd81597f850add6a9a622fb9f0b3c7f42ba5a0ebe6722e56f47",
+      "size": 26992,
+      "normalized_sha256": "c10d3d3912f1fcd81597f850add6a9a622fb9f0b3c7f42ba5a0ebe6722e56f47"
+    },
+    "rtlcockpit/scripts/smoke-test.ts": {
+      "role": "index",
+      "sha256": "5d7dccdf859323f734042baf50ec40c1a4b9a1e45c11ef29e8f92d510ee8c1d4",
+      "size": 274378,
+      "normalized_sha256": "5d7dccdf859323f734042baf50ec40c1a4b9a1e45c11ef29e8f92d510ee8c1d4"
+    },
+    "rtlcockpit/src/core/agentTools.ts": {
+      "role": "index",
+      "sha256": "3c058874befc5e93c6cf309afa34088e02c1d0d79962df30e1a8491db4144829",
+      "size": 14821,
+      "normalized_sha256": "3c058874befc5e93c6cf309afa34088e02c1d0d79962df30e1a8491db4144829"
+    },
+    "rtlcockpit/src/core/apiBase.ts": {
+      "role": "index",
+      "sha256": "50530102d613b2f9d7150362c33cabaf7636de674da3bef0c79c1094104bdf26",
+      "size": 509,
+      "normalized_sha256": "50530102d613b2f9d7150362c33cabaf7636de674da3bef0c79c1094104bdf26"
+    },
+    "rtlcockpit/src/core/chat.ts": {
+      "role": "index",
+      "sha256": "df14c283c9211cf1d991df0f45b36c3bc8c27c7a764b1f45c451c057ff97900c",
+      "size": 12288,
+      "normalized_sha256": "df14c283c9211cf1d991df0f45b36c3bc8c27c7a764b1f45c451c057ff97900c"
+    },
+    "rtlcockpit/src/core/clipboard.ts": {
+      "role": "index",
+      "sha256": "13ac4bbe0509ff172d6b5cc2ad2b2f5e17c02c57879ddf3fdeebae6b419b0750",
+      "size": 1858,
+      "normalized_sha256": "13ac4bbe0509ff172d6b5cc2ad2b2f5e17c02c57879ddf3fdeebae6b419b0750"
+    },
+    "rtlcockpit/src/core/clock.ts": {
+      "role": "index",
+      "sha256": "b1f091c95a3510fcd3e481fd8f3d510358e6c6e498c1fac04cf83d0d9ed2337d",
+      "size": 9117,
+      "normalized_sha256": "b1f091c95a3510fcd3e481fd8f3d510358e6c6e498c1fac04cf83d0d9ed2337d"
+    },
+    "rtlcockpit/src/core/commentary.ts": {
+      "role": "index",
+      "sha256": "f4ae536cb459514894f956ee8a9f82931e516f6dfaf15f8295d32df527299b33",
+      "size": 5962,
+      "normalized_sha256": "f4ae536cb459514894f956ee8a9f82931e516f6dfaf15f8295d32df527299b33"
+    },
+    "rtlcockpit/src/core/complexity.ts": {
+      "role": "index",
+      "sha256": "dea2e577e5fcfee830671044e3b26c1f8b7faad0e1bb66dbac0e2fc82cab4e92",
+      "size": 3733,
+      "normalized_sha256": "dea2e577e5fcfee830671044e3b26c1f8b7faad0e1bb66dbac0e2fc82cab4e92"
+    },
+    "rtlcockpit/src/core/config.ts": {
+      "role": "index",
+      "sha256": "a5347d239676598b0c790dcf8dcb043f663ae85dc7cd3bd95deb3bb78b2ae469",
+      "size": 14979,
+      "normalized_sha256": "a5347d239676598b0c790dcf8dcb043f663ae85dc7cd3bd95deb3bb78b2ae469"
+    },
+    "rtlcockpit/src/core/contextBudget.ts": {
+      "role": "index",
+      "sha256": "54ffeeb2c028e96b92249c521b1cda907abb0bbc558b0a136833a52710b438fc",
+      "size": 11128,
+      "normalized_sha256": "54ffeeb2c028e96b92249c521b1cda907abb0bbc558b0a136833a52710b438fc"
+    },
+    "rtlcockpit/src/core/coverage.ts": {
+      "role": "index",
+      "sha256": "0bc0f57aa22fb641ba11db4fc908e72863f66c21df3272d8a2f03b746d2609a6",
+      "size": 11394,
+      "normalized_sha256": "0bc0f57aa22fb641ba11db4fc908e72863f66c21df3272d8a2f03b746d2609a6"
+    },
+    "rtlcockpit/src/core/cursorMap.ts": {
+      "role": "index",
+      "sha256": "f9f49035a1d642061b43a0d3eb4afb7aeceaf400bf4c50da3d6039565e1f6da8",
+      "size": 1413,
+      "normalized_sha256": "f9f49035a1d642061b43a0d3eb4afb7aeceaf400bf4c50da3d6039565e1f6da8"
+    },
+    "rtlcockpit/src/core/definition.ts": {
+      "role": "index",
+      "sha256": "b7e34c5f4d4bb043766b61919769a247357d3597e817801d7f1abceda5168f58",
+      "size": 18733,
+      "normalized_sha256": "b7e34c5f4d4bb043766b61919769a247357d3597e817801d7f1abceda5168f58"
+    },
+    "rtlcockpit/src/core/describe.ts": {
+      "role": "index",
+      "sha256": "65665e0300308c8074831e8faec69416583d1f3eb08a03a66ab4f4ec81328024",
+      "size": 3044,
+      "normalized_sha256": "65665e0300308c8074831e8faec69416583d1f3eb08a03a66ab4f4ec81328024"
+    },
+    "rtlcockpit/src/core/diff.ts": {
+      "role": "index",
+      "sha256": "5349a1843e41e00b313215aba0ce28b6ae5dd001ca9f8e64dd404d53d46eb13d",
+      "size": 2429,
+      "normalized_sha256": "5349a1843e41e00b313215aba0ce28b6ae5dd001ca9f8e64dd404d53d46eb13d"
+    },
+    "rtlcockpit/src/core/dirPicker.ts": {
+      "role": "index",
+      "sha256": "5aab94d65c4be36716eada8cccb48806281cde80d8b4c670313a1440ab15ec8e",
+      "size": 2947,
+      "normalized_sha256": "5aab94d65c4be36716eada8cccb48806281cde80d8b4c670313a1440ab15ec8e"
+    },
+    "rtlcockpit/src/core/evidence.ts": {
+      "role": "index",
+      "sha256": "762c108c19865c87a7315f0eb1c1db8140b2467850488874378e459039a2da9d",
+      "size": 6020,
+      "normalized_sha256": "762c108c19865c87a7315f0eb1c1db8140b2467850488874378e459039a2da9d"
+    },
+    "rtlcockpit/src/core/exprEval.ts": {
+      "role": "index",
+      "sha256": "e479579aac3e317257ab0396b8edf9619f9a8de63fae66109d9b92fcff71dfd6",
+      "size": 5701,
+      "normalized_sha256": "e479579aac3e317257ab0396b8edf9619f9a8de63fae66109d9b92fcff71dfd6"
+    },
+    "rtlcockpit/src/core/fileTree.ts": {
+      "role": "index",
+      "sha256": "ff46f5e6e1f193d7ad65a63a7953dd3659a00ec2825423419f7a6ab565e1d4b7",
+      "size": 3651,
+      "normalized_sha256": "ff46f5e6e1f193d7ad65a63a7953dd3659a00ec2825423419f7a6ab565e1d4b7"
+    },
+    "rtlcockpit/src/core/flowModules.ts": {
+      "role": "index",
+      "sha256": "2d335b65729ce6236cf8043a63715835058e8a6d7acafd7f2d0576f566773464",
+      "size": 2784,
+      "normalized_sha256": "2d335b65729ce6236cf8043a63715835058e8a6d7acafd7f2d0576f566773464"
+    },
+    "rtlcockpit/src/core/fsm.ts": {
+      "role": "index",
+      "sha256": "557f20b4037a6a1952fbc49f4c5d4114905cdfc8c4eeb918db33892be96c9db9",
+      "size": 24198,
+      "normalized_sha256": "557f20b4037a6a1952fbc49f4c5d4114905cdfc8c4eeb918db33892be96c9db9"
+    },
+    "rtlcockpit/src/core/functionAnalysis.ts": {
+      "role": "index",
+      "sha256": "3d2a4166a4d6a0a34aca83b80aa9204920285493e6673daaa1ca229dc5f75eef",
+      "size": 9891,
+      "normalized_sha256": "3d2a4166a4d6a0a34aca83b80aa9204920285493e6673daaa1ca229dc5f75eef"
+    },
+    "rtlcockpit/src/core/gate.ts": {
+      "role": "index",
+      "sha256": "24a3e745490d4f113066b6c74eee9aae57e7c351c3fc42fe2e7214337787d66b",
+      "size": 26439,
+      "normalized_sha256": "24a3e745490d4f113066b6c74eee9aae57e7c351c3fc42fe2e7214337787d66b"
+    },
+    "rtlcockpit/src/core/includeResolver.ts": {
+      "role": "index",
+      "sha256": "2ae0b2c17860a9b6336382ef05be52fb75861f6de8d0005cebda3398943d1010",
+      "size": 9299,
+      "normalized_sha256": "2ae0b2c17860a9b6336382ef05be52fb75861f6de8d0005cebda3398943d1010"
+    },
+    "rtlcockpit/src/core/logicAnalyzer.ts": {
+      "role": "index",
+      "sha256": "4a4d733777a920b447df4bbc7ba6e172e0ed7da699f73ff5c3967ae741a705f8",
+      "size": 13364,
+      "normalized_sha256": "4a4d733777a920b447df4bbc7ba6e172e0ed7da699f73ff5c3967ae741a705f8"
+    },
+    "rtlcockpit/src/core/mainline.ts": {
+      "role": "index",
+      "sha256": "57cc5d89ec28c183eddd1f5c637843fa4e1bab1bb5f55cba0819ab7ef25d5032",
+      "size": 9644,
+      "normalized_sha256": "57cc5d89ec28c183eddd1f5c637843fa4e1bab1bb5f55cba0819ab7ef25d5032"
+    },
+    "rtlcockpit/src/core/metrics.ts": {
+      "role": "index",
+      "sha256": "ab5cf98fb0af029ecd048e6b02ef3e8c488bea1abb3d346b9883df882fdc12ac",
+      "size": 2025,
+      "normalized_sha256": "ab5cf98fb0af029ecd048e6b02ef3e8c488bea1abb3d346b9883df882fdc12ac"
+    },
+    "rtlcockpit/src/core/modelInfo.ts": {
+      "role": "index",
+      "sha256": "fa954a3c0621ebd2c461f53ee539c7cc21b9ccfa299770ce41a41e79c43e18fd",
+      "size": 4393,
+      "normalized_sha256": "fa954a3c0621ebd2c461f53ee539c7cc21b9ccfa299770ce41a41e79c43e18fd"
+    },
+    "rtlcockpit/src/core/night.ts": {
+      "role": "index",
+      "sha256": "f5c1a4a50b383efc5135e608df7a203e04eefc4e0c5a1785341b75ae18afd035",
+      "size": 14134,
+      "normalized_sha256": "f5c1a4a50b383efc5135e608df7a203e04eefc4e0c5a1785341b75ae18afd035"
+    },
+    "rtlcockpit/src/core/nightBudget.ts": {
+      "role": "index",
+      "sha256": "3508c731a9ec1e5943b6b0adaf337ff04bcbff8d46d488f9e7e35c33e2bf90dd",
+      "size": 4924,
+      "normalized_sha256": "3508c731a9ec1e5943b6b0adaf337ff04bcbff8d46d488f9e7e35c33e2bf90dd"
+    },
+    "rtlcockpit/src/core/nightGuard.ts": {
+      "role": "index",
+      "sha256": "513ff9c62d3cf4ee8ac6328477b9c903dde9c33f5700454702761704b4a75839",
+      "size": 6415,
+      "normalized_sha256": "513ff9c62d3cf4ee8ac6328477b9c903dde9c33f5700454702761704b4a75839"
+    },
+    "rtlcockpit/src/core/nightReport.ts": {
+      "role": "index",
+      "sha256": "6445a053a950ab1a0549bead6588f61ff002d93ff51a77401325dab812b826a3",
+      "size": 7818,
+      "normalized_sha256": "6445a053a950ab1a0549bead6588f61ff002d93ff51a77401325dab812b826a3"
+    },
+    "rtlcockpit/src/core/params.ts": {
+      "role": "index",
+      "sha256": "6cff5048e943dcd6b4811ce83f5ed218e3a715a02815ef843c8f8d694a1a1721",
+      "size": 1749,
+      "normalized_sha256": "6cff5048e943dcd6b4811ce83f5ed218e3a715a02815ef843c8f8d694a1a1721"
+    },
+    "rtlcockpit/src/core/parser/verilog.ts": {
+      "role": "index",
+      "sha256": "a77a84b381211dbc1a96790a7069f651ceb3b8e388f8198eed291d8e46637721",
+      "size": 23533,
+      "normalized_sha256": "a77a84b381211dbc1a96790a7069f651ceb3b8e388f8198eed291d8e46637721"
+    },
+    "rtlcockpit/src/core/parser/vhdl.ts": {
+      "role": "index",
+      "sha256": "2f4e51626c738ae6ee244370dd815c4240b64e68c2c056a26a349b6bac538e41",
+      "size": 4679,
+      "normalized_sha256": "2f4e51626c738ae6ee244370dd815c4240b64e68c2c056a26a349b6bac538e41"
+    },
+    "rtlcockpit/src/core/pluginRoutes.ts": {
+      "role": "index",
+      "sha256": "129e06be5e890b4c801030a3b994573702b1aa46221b4aacc42e6cf36ffd3e06",
+      "size": 4167,
+      "normalized_sha256": "129e06be5e890b4c801030a3b994573702b1aa46221b4aacc42e6cf36ffd3e06"
+    },
+    "rtlcockpit/src/core/portTiming.ts": {
+      "role": "index",
+      "sha256": "852db9fa0d4e31303519632a679b7a2c5be38398611c3ce89de347461ffbf26b",
+      "size": 38753,
+      "normalized_sha256": "852db9fa0d4e31303519632a679b7a2c5be38398611c3ce89de347461ffbf26b"
+    },
+    "rtlcockpit/src/core/preprocess.ts": {
+      "role": "index",
+      "sha256": "e84c5ea228d06e08f0cfe9d04afa0766f593394f310a784fbf51a38eb2ce29cd",
+      "size": 13744,
+      "normalized_sha256": "e84c5ea228d06e08f0cfe9d04afa0766f593394f310a784fbf51a38eb2ce29cd"
+    },
+    "rtlcockpit/src/core/project.ts": {
+      "role": "index",
+      "sha256": "9da3dc25fd44c2838df988cdacd38522698e7ba4e4b6ada38746c8f34c98b245",
+      "size": 7802,
+      "normalized_sha256": "9da3dc25fd44c2838df988cdacd38522698e7ba4e4b6ada38746c8f34c98b245"
+    },
+    "rtlcockpit/src/core/projectSearch.ts": {
+      "role": "index",
+      "sha256": "5c477c20e80e75dc19e3d6619a41abfd8c6ae9270b12cca7bbe9b80992df1478",
+      "size": 9269,
+      "normalized_sha256": "5c477c20e80e75dc19e3d6619a41abfd8c6ae9270b12cca7bbe9b80992df1478"
+    },
+    "rtlcockpit/src/core/reports.ts": {
+      "role": "index",
+      "sha256": "351994666b2f411cb0e5bc259a438cb3b97ace8e82d6c11d8fe03df3c312938d",
+      "size": 2514,
+      "normalized_sha256": "351994666b2f411cb0e5bc259a438cb3b97ace8e82d6c11d8fe03df3c312938d"
+    },
+    "rtlcockpit/src/core/schedule.ts": {
+      "role": "index",
+      "sha256": "e0ec0de162c556812a3385eac954e6860a4cebc32cf9ef607000b07351e81aab",
+      "size": 3832,
+      "normalized_sha256": "e0ec0de162c556812a3385eac954e6860a4cebc32cf9ef607000b07351e81aab"
+    },
+    "rtlcockpit/src/core/signalChain.ts": {
+      "role": "index",
+      "sha256": "cb48432b288dde0d42e283737bffb76c17d845d51dab8e879629322d4f29abe4",
+      "size": 12187,
+      "normalized_sha256": "cb48432b288dde0d42e283737bffb76c17d845d51dab8e879629322d4f29abe4"
+    },
+    "rtlcockpit/src/core/signalFlow.ts": {
+      "role": "index",
+      "sha256": "4001b6e28cfaf5bb3234d00b8fb852846c42ecf931fe6d7ef0cbea87e2ece8fb",
+      "size": 32099,
+      "normalized_sha256": "4001b6e28cfaf5bb3234d00b8fb852846c42ecf931fe6d7ef0cbea87e2ece8fb"
+    },
+    "rtlcockpit/src/core/signalIndex.ts": {
+      "role": "index",
+      "sha256": "ac63374760848722c3827750332b9719e1b4768abdc4675cd3b6a828e31f610a",
+      "size": 26801,
+      "normalized_sha256": "ac63374760848722c3827750332b9719e1b4768abdc4675cd3b6a828e31f610a"
+    },
+    "rtlcockpit/src/core/sim.ts": {
+      "role": "index",
+      "sha256": "44ba4a118fe26d76f78a8ed98fb05714cf6e0e91288248785d2b82ba88d67932",
+      "size": 9677,
+      "normalized_sha256": "44ba4a118fe26d76f78a8ed98fb05714cf6e0e91288248785d2b82ba88d67932"
+    },
+    "rtlcockpit/src/core/tbGen.ts": {
+      "role": "index",
+      "sha256": "6597f2f678af82d3b68c8de8ffad13d1d9b9dbd3bec91028c652812c23590b30",
+      "size": 9612,
+      "normalized_sha256": "6597f2f678af82d3b68c8de8ffad13d1d9b9dbd3bec91028c652812c23590b30"
+    },
+    "rtlcockpit/src/core/tokens.ts": {
+      "role": "index",
+      "sha256": "679a1aa03168f3d2355d9450f01ef8ac790f7ba4fa8802f30b0ea0e198aff96f",
+      "size": 1439,
+      "normalized_sha256": "679a1aa03168f3d2355d9450f01ef8ac790f7ba4fa8802f30b0ea0e198aff96f"
+    },
+    "rtlcockpit/src/core/types.ts": {
+      "role": "index",
+      "sha256": "ef0081d97038685e007a9add148967248c9ec4ea3f20c866dab0d0f9aad7e09a",
+      "size": 4353,
+      "normalized_sha256": "ef0081d97038685e007a9add148967248c9ec4ea3f20c866dab0d0f9aad7e09a"
+    },
+    "rtlcockpit/src/core/vibeRequest.ts": {
+      "role": "index",
+      "sha256": "12bae50ca88fcaa8f1ec361f8f122b17518bd6172f1f2a78975a08a7b8df0cf5",
+      "size": 21273,
+      "normalized_sha256": "12bae50ca88fcaa8f1ec361f8f122b17518bd6172f1f2a78975a08a7b8df0cf5"
+    },
+    "rtlcockpit/src/core/workspace.ts": {
+      "role": "index",
+      "sha256": "45e4843e2d4367d0c35d22e3f8471ba2ff25ea2f9bd12fef513e6649ddaeeef4",
+      "size": 6254,
+      "normalized_sha256": "45e4843e2d4367d0c35d22e3f8471ba2ff25ea2f9bd12fef513e6649ddaeeef4"
+    },
+    "rtlcockpit/src/main.tsx": {
+      "role": "index",
+      "sha256": "239e7bfa38a2d18b8f601857cd3c3dfb628f012beb54d795866688d5c6c49387",
+      "size": 705,
+      "normalized_sha256": "239e7bfa38a2d18b8f601857cd3c3dfb628f012beb54d795866688d5c6c49387"
+    },
+    "rtlcockpit/src/ui/App.tsx": {
+      "role": "index",
+      "sha256": "9bc75407233a1ba292f63af4fd1fc20731dcb8780f403c5633b8815b198f5474",
+      "size": 66289,
+      "normalized_sha256": "9bc75407233a1ba292f63af4fd1fc20731dcb8780f403c5633b8815b198f5474"
+    },
+    "rtlcockpit/src/ui/chatProvider.ts": {
+      "role": "index",
+      "sha256": "a15126b144e86f62cfffba6c9a646a2977efb2d1b90ef59082dffa641d3a1420",
+      "size": 7168,
+      "normalized_sha256": "a15126b144e86f62cfffba6c9a646a2977efb2d1b90ef59082dffa641d3a1420"
+    },
+    "rtlcockpit/src/ui/components/CodeReview.tsx": {
+      "role": "index",
+      "sha256": "32d4bcbf735ccc75dd1cbb00ad10a943f6e65f3400409fa91d2656fb5354d7df",
+      "size": 4705,
+      "normalized_sha256": "32d4bcbf735ccc75dd1cbb00ad10a943f6e65f3400409fa91d2656fb5354d7df"
+    },
+    "rtlcockpit/src/ui/components/CommentaryTicker.tsx": {
+      "role": "index",
+      "sha256": "8ad034c15fdb6fc271aa333819adbaf621fa66f9695072fe360bd5a95f259bac",
+      "size": 4587,
+      "normalized_sha256": "8ad034c15fdb6fc271aa333819adbaf621fa66f9695072fe360bd5a95f259bac"
+    },
+    "rtlcockpit/src/ui/components/ConfigPage.tsx": {
+      "role": "index",
+      "sha256": "6b27c2a52f876c75cda4367f345ce8d9aacf3023736493686ed0b690cb900e75",
+      "size": 26273,
+      "normalized_sha256": "6b27c2a52f876c75cda4367f345ce8d9aacf3023736493686ed0b690cb900e75"
+    },
+    "rtlcockpit/src/ui/components/CoveragePanel.tsx": {
+      "role": "index",
+      "sha256": "06083050270a09f0a28a3bd5b223881b1fb92cb828c4c0492ff29c07ea8dac2e",
+      "size": 12586,
+      "normalized_sha256": "06083050270a09f0a28a3bd5b223881b1fb92cb828c4c0492ff29c07ea8dac2e"
+    },
+    "rtlcockpit/src/ui/components/DefineFilter.tsx": {
+      "role": "index",
+      "sha256": "e9791b521cedc4c9a0d003da386b3b0245d69fcd7989725325d4cae577541642",
+      "size": 10838,
+      "normalized_sha256": "e9791b521cedc4c9a0d003da386b3b0245d69fcd7989725325d4cae577541642"
+    },
+    "rtlcockpit/src/ui/components/DiagramPanel.tsx": {
+      "role": "index",
+      "sha256": "8be1d40f2a1f839337db364fe8d41d8635bfcc8d488f5e9f95043b51b808b24a",
+      "size": 68678,
+      "normalized_sha256": "8be1d40f2a1f839337db364fe8d41d8635bfcc8d488f5e9f95043b51b808b24a"
+    },
+    "rtlcockpit/src/ui/components/DirectoryPicker.tsx": {
+      "role": "index",
+      "sha256": "154635379dd6abd26964cc33c556fb89a768ec3208ad095e9e902c6a0cb52055",
+      "size": 6043,
+      "normalized_sha256": "154635379dd6abd26964cc33c556fb89a768ec3208ad095e9e902c6a0cb52055"
+    },
+    "rtlcockpit/src/ui/components/EditorPanel.tsx": {
+      "role": "index",
+      "sha256": "0106fd4d8eb4c71734b486f3f16d5cb445d1bec3e1c2fb5fc2f1fc8d6137239d",
+      "size": 18498,
+      "normalized_sha256": "0106fd4d8eb4c71734b486f3f16d5cb445d1bec3e1c2fb5fc2f1fc8d6137239d"
+    },
+    "rtlcockpit/src/ui/components/FileExplorer.tsx": {
+      "role": "index",
+      "sha256": "0766e9d2e46beb42a3fe93bf4a9eb2941f2c3d4b17bf1dc6abc73d826076f563",
+      "size": 8015,
+      "normalized_sha256": "0766e9d2e46beb42a3fe93bf4a9eb2941f2c3d4b17bf1dc6abc73d826076f563"
+    },
+    "rtlcockpit/src/ui/components/FsmDiagram.tsx": {
+      "role": "index",
+      "sha256": "4d260d0afe4cbb3c913bf64c0168eb4a0ab308599afe01c9ed7be5126fa65fd1",
+      "size": 9214,
+      "normalized_sha256": "4d260d0afe4cbb3c913bf64c0168eb4a0ab308599afe01c9ed7be5126fa65fd1"
+    },
+    "rtlcockpit/src/ui/components/GateView.tsx": {
+      "role": "index",
+      "sha256": "56d92903d60a2488d3dda0062697c5d4909d70e6527706fdb722e3cd99f0a21b",
+      "size": 6222,
+      "normalized_sha256": "56d92903d60a2488d3dda0062697c5d4909d70e6527706fdb722e3cd99f0a21b"
+    },
+    "rtlcockpit/src/ui/components/ModuleDetailPanel.tsx": {
+      "role": "index",
+      "sha256": "3e27fe743ad217449d446d01d97cd6cd540a0bdd0b8f7ca913de356cb9ae1ed5",
+      "size": 26962,
+      "normalized_sha256": "3e27fe743ad217449d446d01d97cd6cd540a0bdd0b8f7ca913de356cb9ae1ed5"
+    },
+    "rtlcockpit/src/ui/components/NightPanel.tsx": {
+      "role": "index",
+      "sha256": "3b0e37a09c5949ce3a58d64ddf720316feaa62df1766a3f714af3a64a05bd79b",
+      "size": 8775,
+      "normalized_sha256": "3b0e37a09c5949ce3a58d64ddf720316feaa62df1766a3f714af3a64a05bd79b"
+    },
+    "rtlcockpit/src/ui/components/PortTimingView.tsx": {
+      "role": "index",
+      "sha256": "65f7af9dbdf9b0d5782f02ee8b6ef3f622799c41f655c1f5d9cfc89e5d4820c6",
+      "size": 18767,
+      "normalized_sha256": "65f7af9dbdf9b0d5782f02ee8b6ef3f622799c41f655c1f5d9cfc89e5d4820c6"
+    },
+    "rtlcockpit/src/ui/components/ProgressBar.tsx": {
+      "role": "index",
+      "sha256": "f86256b7e2275581938d9117fdd1e17dba59c0081dae42eac70b084021ba92d2",
+      "size": 4292,
+      "normalized_sha256": "f86256b7e2275581938d9117fdd1e17dba59c0081dae42eac70b084021ba92d2"
+    },
+    "rtlcockpit/src/ui/components/SchedulePanel.tsx": {
+      "role": "index",
+      "sha256": "10ec988ab5c62aa4be61ca8de4848297b548b0e022e9b61b93e9fa4022abea1f",
+      "size": 4359,
+      "normalized_sha256": "10ec988ab5c62aa4be61ca8de4848297b548b0e022e9b61b93e9fa4022abea1f"
+    },
+    "rtlcockpit/src/ui/components/SignalFlowView.tsx": {
+      "role": "index",
+      "sha256": "45cf4af8ceca945a962071cf8ba39f5ce67f3db03b581fb3ab595b8450f46beb",
+      "size": 13160,
+      "normalized_sha256": "45cf4af8ceca945a962071cf8ba39f5ce67f3db03b581fb3ab595b8450f46beb"
+    },
+    "rtlcockpit/src/ui/components/SpecLensView.tsx": {
+      "role": "index",
+      "sha256": "a2769a9ed0e7beeadd2412ed5dc6c1be98550cf4b50a95bf79b9b3382a36721b",
+      "size": 7721,
+      "normalized_sha256": "a2769a9ed0e7beeadd2412ed5dc6c1be98550cf4b50a95bf79b9b3382a36721b"
+    },
+    "rtlcockpit/src/ui/components/StatusBar.tsx": {
+      "role": "index",
+      "sha256": "5729baf6fc00fd01ac1ca24b6078380819e3aad9709ac871129116f8e65d1276",
+      "size": 4377,
+      "normalized_sha256": "5729baf6fc00fd01ac1ca24b6078380819e3aad9709ac871129116f8e65d1276"
+    },
+    "rtlcockpit/src/ui/components/VibeChat.tsx": {
+      "role": "index",
+      "sha256": "9e1447d3934fa3e3a66949053d5ff4e8e69b9963a4b8c310c6249a09f9636a95",
+      "size": 40444,
+      "normalized_sha256": "9e1447d3934fa3e3a66949053d5ff4e8e69b9963a4b8c310c6249a09f9636a95"
+    },
+    "rtlcockpit/src/ui/dshBridge.ts": {
+      "role": "index",
+      "sha256": "9f478bb1315663b5d14a6cbb1effd8297918054fe4c002d58a6018417baaa293",
+      "size": 1484,
+      "normalized_sha256": "9f478bb1315663b5d14a6cbb1effd8297918054fe4c002d58a6018417baaa293"
+    },
+    "rtlcockpit/src/ui/monaco/monaco-modules.d.ts": {
+      "role": "index",
+      "sha256": "2077ff0870ae276acba39076cd5f3b57e4cd9cfb0ce28b4cfe4126b723ee3057",
+      "size": 297,
+      "normalized_sha256": "2077ff0870ae276acba39076cd5f3b57e4cd9cfb0ce28b4cfe4126b723ee3057"
+    },
+    "rtlcockpit/src/ui/monaco/setup.ts": {
+      "role": "index",
+      "sha256": "c845869408e16aeddde3b2ea52f66ee262276f9ebd7d7e5c8b75ad6ebc728ed2",
+      "size": 1918,
+      "normalized_sha256": "c845869408e16aeddde3b2ea52f66ee262276f9ebd7d7e5c8b75ad6ebc728ed2"
+    },
+    "rtlcockpit/src/ui/monaco/vhdlMonarch.ts": {
+      "role": "index",
+      "sha256": "edbde613a3b0de3f0d90ad578317166e893faa458ebb75c3041fdf1231888b42",
+      "size": 2048,
+      "normalized_sha256": "edbde613a3b0de3f0d90ad578317166e893faa458ebb75c3041fdf1231888b42"
+    },
+    "rtlcockpit/src/ui/nightClient.ts": {
+      "role": "index",
+      "sha256": "d4ff1e643d09a401692895607bc880b8c69557d00080c1f3d09006e4ccb5a271",
+      "size": 1615,
+      "normalized_sha256": "d4ff1e643d09a401692895607bc880b8c69557d00080c1f3d09006e4ccb5a271"
+    },
+    "rtlcockpit/src/ui/simClient.ts": {
+      "role": "index",
+      "sha256": "58e78af017173dda3a59df69a2c761741c54a6118318fc3768bc6f6fc59c30f1",
+      "size": 2858,
+      "normalized_sha256": "58e78af017173dda3a59df69a2c761741c54a6118318fc3768bc6f6fc59c30f1"
+    },
+    "rtlcockpit/src/ui/styles.css": {
+      "role": "index",
+      "sha256": "1a04efa909727eaf1a6d3660e239629bab1ffb5aec21dc2ef0023c9a47fa4b38",
+      "size": 72779,
+      "normalized_sha256": "1a04efa909727eaf1a6d3660e239629bab1ffb5aec21dc2ef0023c9a47fa4b38"
+    },
+    "rtlcockpit/src/ui/treeClient.ts": {
+      "role": "index",
+      "sha256": "dd6857dc206edf16eb74fff4f57481e04f3d272c0c66634e194b94de8a7ed804",
+      "size": 1511,
+      "normalized_sha256": "dd6857dc206edf16eb74fff4f57481e04f3d272c0c66634e194b94de8a7ed804"
+    },
+    "rtlcockpit/tsconfig.json": {
+      "role": "index",
+      "sha256": "1d40a088cfdc485f725a4f019eadd46d76e16c42395ec7ba8c29a3b8eda17fb0",
+      "size": 359,
+      "normalized_sha256": "1d40a088cfdc485f725a4f019eadd46d76e16c42395ec7ba8c29a3b8eda17fb0"
+    },
+    "rtlcockpit/tsconfig.node.json": {
+      "role": "index",
+      "sha256": "b02820e053e287333bc7155161908af796e762bf06c793f5aa38b36ed85e2cef",
+      "size": 328,
+      "normalized_sha256": "b02820e053e287333bc7155161908af796e762bf06c793f5aa38b36ed85e2cef"
+    },
+    "rtlcockpit/vite.config.ts": {
+      "role": "index",
+      "sha256": "c5d27c4daeb55139945e12a6a214baf2c8be135f7ee3e8fedf84d7c82fe5565a",
+      "size": 1268,
+      "normalized_sha256": "c5d27c4daeb55139945e12a6a214baf2c8be135f7ee3e8fedf84d7c82fe5565a"
+    },
+    "rtlcockpit/vite/coverage-api.ts": {
+      "role": "index",
+      "sha256": "e094b849af8953e05c3d2469d4e6a3cef6745941b07a3b9dc215d11a7bb29cb7",
+      "size": 1204,
+      "normalized_sha256": "e094b849af8953e05c3d2469d4e6a3cef6745941b07a3b9dc215d11a7bb29cb7"
+    },
+    "rtlcockpit/vite/fs-api.ts": {
+      "role": "index",
+      "sha256": "6d12db7d38c0f8ab8054464acde69717ad2918c5bb261812dcc2e4348eca8104",
+      "size": 6747,
+      "normalized_sha256": "6d12db7d38c0f8ab8054464acde69717ad2918c5bb261812dcc2e4348eca8104"
+    },
+    "rtlcockpit/vite/night-api.ts": {
+      "role": "index",
+      "sha256": "390d5c4caa35fb5d18ee0becab202a8fea8ce076c055a83a8793de29ca32972c",
+      "size": 1259,
+      "normalized_sha256": "390d5c4caa35fb5d18ee0becab202a8fea8ce076c055a83a8793de29ca32972c"
+    },
+    "rtlcockpit/vite/sim-gen-api.ts": {
+      "role": "index",
+      "sha256": "dfb5829435ceeceea967ac95182be20b03cc449ae693086ab73e23d9a176022c",
+      "size": 1368,
+      "normalized_sha256": "dfb5829435ceeceea967ac95182be20b03cc449ae693086ab73e23d9a176022c"
+    },
+    "rtlcockpit/vite/sim-runner.ts": {
+      "role": "index",
+      "sha256": "ae24cea33eed400f81fcee4bd39e4ddcd45cb4f42d01c758156600181c3f6166",
+      "size": 6307,
+      "normalized_sha256": "ae24cea33eed400f81fcee4bd39e4ddcd45cb4f42d01c758156600181c3f6166"
+    },
+    "rtlcockpit/vite/vibe-api.ts": {
+      "role": "index",
+      "sha256": "e6457a0cbc6b50c6404137f028b1d57657c167e38261397d3806f89cd24226a9",
+      "size": 8469,
+      "normalized_sha256": "e6457a0cbc6b50c6404137f028b1d57657c167e38261397d3806f89cd24226a9"
+    },
+    "rtlcockpit/vite/workspace-api.ts": {
+      "role": "index",
+      "sha256": "9cc69e25d5baf113ff9d1d2670b6704606ba225c1620c111b11fed0846102d4f",
+      "size": 2787,
+      "normalized_sha256": "9cc69e25d5baf113ff9d1d2670b6704606ba225c1620c111b11fed0846102d4f"
+    }
+  },
+  "managed_scope": {
+    "version": "managed-scope-baseline/v1",
+    "policy_identity": "3b029307ca9a998f7863146b9aae29089dbd7d695d8e543a5334a9ba32f41394",
+    "observe_change_policy": "review_required",
+    "budget_policy_identity": "15e9b37a6c57e9bf03c9df3d0d049eb5b9a7f5540f9d34960408114e2538a32d",
+    "budget_policy": {
+      "version": "cognition-budget-policy/v1",
+      "mode": "enforce",
+      "whole_index": {
+        "target_tokens": 200000,
+        "warning_tokens": 300000,
+        "max_tokens": 400000
+      },
+      "r": [
+        {
+          "min_c": 1,
+          "max_c": 4,
+          "target_tokens": 25,
+          "max_tokens": 50
+        },
+        {
+          "min_c": 5,
+          "max_c": 7,
+          "target_tokens": 45,
+          "max_tokens": 90
+        },
+        {
+          "min_c": 8,
+          "max_c": 8,
+          "target_tokens": 70,
+          "max_tokens": 140
+        },
+        {
+          "min_c": 9,
+          "max_c": 9,
+          "target_tokens": 90,
+          "max_tokens": 180
+        }
+      ],
+      "s": [
+        {
+          "min_c": 1,
+          "max_c": 4,
+          "target_tokens": 20,
+          "max_tokens": 40
+        },
+        {
+          "min_c": 5,
+          "max_c": 7,
+          "target_tokens": 40,
+          "max_tokens": 80
+        },
+        {
+          "min_c": 8,
+          "max_c": 8,
+          "target_tokens": 70,
+          "max_tokens": 140
+        },
+        {
+          "min_c": 9,
+          "max_c": 9,
+          "target_tokens": 100,
+          "max_tokens": 200
+        }
+      ]
+    },
+    "apply_authorization_mode": "auto"
+  }
+}

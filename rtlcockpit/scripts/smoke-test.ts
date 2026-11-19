@@ -2320,6 +2320,40 @@ function fsmChecks() {
     new Set(horizYs).size === horizYs.length, JSON.stringify(horizYs))
   check('分层布局：框更高（≥44px，给横向段留空间）', FSM_LAYERED_OPTS.boxH >= 44, String(FSM_LAYERED_OPTS.boxH))
 
+  // R63（用户反馈）：① 横向段 y 全局唯一 ② 每条线的起点必须**贴住源框边缘**
+  const bigSrc = ['module fsm_big (input wire c, input wire r, input wire [3:0] go, output wire y);',
+    '  typedef enum { A, B, C, D, E, F, G, H } t_s;', '  t_s state;',
+    '  always @(posedge c) begin', '    if (!r) state <= A;', '    else case (state)',
+    '      A: if (go[0]) state <= B;', '      B: if (go[1]) state <= C; else state <= A;',
+    '      C: if (go[2]) state <= D;', '      D: if (go[3]) state <= E; else state <= B;',
+    '      E: state <= F;', '      F: state <= G;', '      G: state <= H;', '      H: state <= A;',
+    '    endcase', '  end', '  assign y = state == E;', 'endmodule', ''].join('\n')
+  const bigMod = buildProject({ 'fsm_big.sv': bigSrc }).allModules[0]
+  const bigFsm2 = detectFsms(bigMod, bigSrc)[0]
+  const bigGeo = fsmDiagramGeometry(bigFsm2, FSM_LAYERED_OPTS)
+  const hys: number[] = []
+  for (const e of bigGeo.edges) {
+    for (let i = 0; i < e.points.length - 1; i++) {
+      const a = e.points[i], b = e.points[i + 1]
+      if (Math.abs(a.y - b.y) < 0.5 && Math.abs(a.x - b.x) > 2) hys.push(Math.round(a.y))
+    }
+  }
+  check('8 状态/11 边：**横向段 y 全局唯一**（右侧横向线不重叠）',
+    hys.length > 0 && new Set(hys).size === hys.length, JSON.stringify(hys))
+  // 起点贴框：起点必须落在源框的边线上（上下沿：y 相邻且 x 在框内；侧沿：x 相邻且 y 在框内）
+  const farStart = bigGeo.edges.filter(e => {
+    const p0 = e.points[0]
+    const box = bigGeo.boxes.find(b => b.name === e.from)
+    if (!box) return true
+    const onTop = Math.abs(p0.y - box.y) <= 2 && p0.x >= box.x - 12 && p0.x <= box.x + box.w + 12
+    const onBottom = Math.abs(p0.y - (box.y + box.h)) <= 2 && p0.x >= box.x - 12 && p0.x <= box.x + box.w + 12
+    const onSide = (Math.abs(p0.x - box.x) <= 2 || Math.abs(p0.x - (box.x + box.w)) <= 2)
+      && p0.y >= box.y - 12 && p0.y <= box.y + box.h + 12
+    return !(onTop || onBottom || onSide)
+  })
+  check('8 状态/11 边：每条线的**起点都贴住源框边缘**（不悬空、不离框远）',
+    farStart.length === 0, JSON.stringify(farStart.map(e => `${e.from}->${e.to} @${Math.round(e.points[0].x)},${Math.round(e.points[0].y)}`)))
+
   // 交互（R60）：点状态 → 出边闪光；点列表行 → 两端状态 + 该边亮起
   const out = edgesFromState(fsm, 'S_WAIT')
   check('点状态 → 返回该状态的**所有出边**（S_WAIT 有 2 条：→S_DONE / →S_ERR）',
