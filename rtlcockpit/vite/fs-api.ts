@@ -12,6 +12,7 @@ import path from 'node:path'
 import { readdir, readFile, writeFile, stat } from 'node:fs/promises'
 import type { Plugin } from 'vite'
 import { IGNORED_DIRS } from '../src/core/fileTree'
+import { treeSignature } from '../plugin-host/tree-sig'
 
 /** 把参数解析为真实绝对路径：绝对路径原样，相对路径基于 publicDir */
 function resolveTarget(raw: string, publicDir: string): string {
@@ -106,6 +107,18 @@ export function fsApiPlugin(): Plugin {
               files: r.files ?? [],
               error: r.error,
             })
+            return
+          }
+
+          // 工程签名（与插件形态等价，红线 6）：只取 size+mtime，供工程快照严格失效
+          if (u.pathname === '/api/fs/sig' && req.method === 'GET') {
+            const rootParam = (u.searchParams.get('root') ?? '').trim()
+            if (!path.isAbsolute(rootParam)) { json(res, 400, { ok: false, error: 'root 必须是绝对路径' }); return }
+            try {
+              json(res, 200, { ok: true, ...(await treeSignature(rootParam)) })
+            } catch (e) {
+              json(res, 400, { ok: false, error: errMsg(e) })
+            }
             return
           }
 

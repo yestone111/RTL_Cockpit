@@ -13,6 +13,8 @@ interface Props {
   onOpenFile: (path: string) => void
   /** 打开“选择工程文件夹”对话框 */
   onOpenFolderPicker: () => void
+  /** 打开「远程 SSH」浏览面板（只读、不解析，R73） */
+  onOpenRemote: () => void
   /** `include 跟随结果（2026-10-01）：载入了哪些工程外文件、哪些 include 没找到 */
   includeReport?: { loaded: string[]; unresolved: { from: string; target: string }[] }
   /** 首次文件树扫描尚未返回：显示"扫描中"而不是"未发现 RTL 文件" */
@@ -127,6 +129,10 @@ export default function FileExplorer(p: Props) {
         <button className="open-folder-btn" title="打开/切换工程文件夹"
                 onClick={p.onOpenFolderPicker}>
           📂 打开
+        </button>
+        <button className="mini-btn" data-testid="open-remote" onClick={p.onOpenRemote}
+                title="浏览远程服务器上的代码（SSH 只读；不解析 —— 要看框图/信号链路需先把目录拉回本地）">
+          🖥 远程
         </button>
         <span className={p.live ? 'explorer-live' : 'explorer-live offline'}
               title={p.live ? '真实目录扫描' : '中间件不可用，使用 manifest 回退'}>

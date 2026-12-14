@@ -21,8 +21,17 @@ export type PluginRouteId =
   | 'fs-tree'
   | 'fs-file-read'
   | 'fs-file-write'
+  | 'fs-sig'
   | 'workspace-tree'
   | 'night-status'
+  | 'ssh-config-hosts'
+  | 'ssh-test'
+  | 'ssh-list'
+  | 'ssh-file'
+  | 'ssh-scan'
+  | 'ssh-pull'
+  | 'ssh-pull-status'
+  | 'ssh-pull-cancel'
   | 'api-not-found'
   | 'not-found'
 
@@ -40,10 +49,24 @@ export const PLUGIN_API_ROUTES: readonly { id: PluginRouteId; method: string; pa
   { id: 'fs-tree', method: 'GET', path: '/api/rtlcockpit/fs/tree' },
   { id: 'fs-file-read', method: 'GET', path: '/api/rtlcockpit/fs/file' },
   { id: 'fs-file-write', method: 'POST', path: '/api/rtlcockpit/fs/file' },
+  // 工程签名（R73/P2，2026-12-10）：只取 size+mtime 做摘要，供「工程快照」严格失效
+  { id: 'fs-sig', method: 'GET', path: '/api/rtlcockpit/fs/sig' },
   { id: 'workspace-tree', method: 'GET', path: '/api/rtlcockpit/workspace/tree' },
   // 夜间任务的**只读**状态（昨晚跑了什么 / 花了多少 / 哪里失败）。夜间干活是
   // `scripts/night-run.sh` 在本机跑，所以这里**故意没有**"启动夜间任务"的端点。
   { id: 'night-status', method: 'GET', path: '/api/rtlcockpit/night/status' },
+  // 远程 SSH **只读浏览**（R73，2026-12-10）：
+  //   浏览走 SFTP 懒加载、不落盘；**不在远程解析**（解析必须先"拉回本地"）。
+  //   这里故意没有 write 端点 —— P1 不给"远程命令执行/远程写"留面。
+  { id: 'ssh-config-hosts', method: 'GET', path: '/api/rtlcockpit/ssh/config-hosts' },
+  { id: 'ssh-test', method: 'POST', path: '/api/rtlcockpit/ssh/test' },
+  { id: 'ssh-list', method: 'GET', path: '/api/rtlcockpit/ssh/list' },
+  { id: 'ssh-file', method: 'GET', path: '/api/rtlcockpit/ssh/file' },
+  // 拉回本地（P2）：扫描 → 拉取任务 → 轮询 → 取消。写的是**本地**目录，不写远端。
+  { id: 'ssh-scan', method: 'POST', path: '/api/rtlcockpit/ssh/scan' },
+  { id: 'ssh-pull', method: 'POST', path: '/api/rtlcockpit/ssh/pull' },
+  { id: 'ssh-pull-status', method: 'GET', path: '/api/rtlcockpit/ssh/pull/status' },
+  { id: 'ssh-pull-cancel', method: 'POST', path: '/api/rtlcockpit/ssh/pull/cancel' },
 ]
 
 export const PLUGIN_ROUTE_PREFIX = '/rtlcockpit'

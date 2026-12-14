@@ -25,6 +25,8 @@ import {
 } from '../src/core/vibeRequest'
 import { isPluginApiPath, routePluginRequest } from '../src/core/pluginRoutes'
 import { handleNightStatus } from './night-api'
+import { handleSsh } from './ssh/api'
+import { treeSignature } from './tree-sig'
 import { handleCoverageStatus } from './coverage-api'
 import { handleSimGen } from './sim-gen-api'
 import type { SimBackendId, SimPlatform, SimRunRequest } from '../src/core/sim'
@@ -969,6 +971,30 @@ export function apply(ctx: any, pluginConfig?: any): void {
           // 只读：直接读主 checkout 的 .rtlcockpit/night/**（夜间任务的产物目录）
           const r = handleNightStatus(repoRoot())
           sendJson(nodeRes, r.code, r.body); return
+        }
+        case 'fs-sig': {
+          // 工程签名：只遍历目录取 size+mtime（不读内容），给快照做严格失效判据
+          const rootParam = (url.searchParams.get('root') ?? '').trim()
+          if (!isAbsolute(rootParam)) { sendJson(nodeRes, 400, { ok: false, error: 'root 必须是绝对路径' }); return }
+          try {
+            const sig = await treeSignature(rootParam)
+            sendJson(nodeRes, 200, { ok: true, ...sig })
+          } catch (e) {
+            sendJson(nodeRes, 400, { ok: false, error: errMsg(e) })
+          }
+          return
+        }
+        case 'ssh-config-hosts':
+        case 'ssh-test':
+        case 'ssh-list':
+        case 'ssh-file':
+        case 'ssh-scan':
+        case 'ssh-pull':
+        case 'ssh-pull-status':
+        case 'ssh-pull-cancel': {
+          // 远程 SSH 只读浏览（R73）：处理器与 dev 中间件共用 plugin-host/ssh/api.ts，
+          // 保证两种形态的 API 等价（红线 6）。
+          await handleSsh(nodeReq, nodeRes, p, url); return
         }
         default:
           // 已在本插件前缀下但无对应子路由：明确 404，避免挂起

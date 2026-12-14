@@ -13,7 +13,8 @@ import {
   type ModuleFunctionEntry, type ModuleFunctionMap,
 } from '../core/functionAnalysis'
 import { selectChatProvider } from './chatProvider'
-import { createWorkspace, readFilesTolerant } from '../core/workspace'
+import { createWorkspace, isAbsoluteProjectRoot, readFilesBatched } from '../core/workspace'
+import { PARSE_BUDGET, parseBudgetMessage } from '../core/remoteBrowse'
 import { buildProject, expandPathTo } from '../core/project'
 import { API_BASE } from '../core/apiBase'
 import { preprocessProject, type DefineSet } from '../core/preprocess'
@@ -34,6 +35,7 @@ import { TemplateCommentary, ActivityClock } from '../core/commentary'
 import type { CommentaryRecord, TriggerType } from '../core/commentary'
 import { loadConfig, saveConfig, loadUiState, saveUiState } from '../core/config'
 import type { CockpitConfig, UiState } from '../core/config'
+import { isDesktopWindowUA } from '../core/windowChrome'
 import CommentaryTicker from './components/CommentaryTicker'
 import EditorPanel from './components/EditorPanel'
 import type { SaveStatus } from './components/EditorPanel'
@@ -43,10 +45,13 @@ import ProgressBar from './components/ProgressBar'
 import SchedulePanel from './components/SchedulePanel'
 import ConfigPage from './components/ConfigPage'
 import DirectoryPicker from './components/DirectoryPicker'
+import { clearSnapshots, loadSnapshot, saveSnapshot } from './projectSnapshot'
+
+import RemoteSshPanel from './components/RemoteSshPanel'
 import SpecLensView from './components/SpecLensView'
 import VibeChat from './components/VibeChat'
 import FileExplorer from './components/FileExplorer'
-import { loadTreePaths } from './treeClient'
+import { loadTreePaths, loadTreeSignature } from './treeClient'
 import { analyzeModuleLogic } from '../core/logicAnalyzer'
 import type { ModuleLogicAnalysis } from '../core/logicAnalyzer'
 import { computeComplexity } from '../core/complexity'
@@ -63,9 +68,43 @@ export function moduleKey(file: string, moduleName: string): string {
 }
 import type { InstanceNode, ModuleInfo } from '../core/types'
 
+
+/**
+ * 解析耗时埋点（诊断用，2026-12-10）。
+ *
+ * 为什么留在代码里：大工程的"卡"是**哪一步**卡，必须能量出来才好优化 ——
+ * 实测 3,715 文件：读 3.7s + 解析 17.3s，解析内部再细分靠这些日志。
+ * 只在超过 150ms 时打印，正常小工程不会刷屏。
+ */
+function timeIt<T>(label: string, fn: () => T): T {
+  const t0 = performance.now()
+  const out = fn()
+  const ms = performance.now() - t0
+  if (ms > 150) console.info(`[rtlcockpit][parse] ${label}: ${ms.toFixed(0)}ms`)
+  return out
+}
 const COMMENTARY_KEY = 'rtlcockpit.commentary'
 
 type CurrentModuleRef = { moduleName: string; file: string; pathId?: string }
+
+/** 每模块的深度产物（按需计算，不落盘 —— 实测 IndexedDB 存不下） */
+type ModuleInsight = {
+  analysis: ModuleLogicAnalysis
+  complexity: ComplexityInfo
+  description: ModuleDescription
+  signalIndex: SignalLookup
+  mod: ModuleInfo
+  src: string
+}
+
+const EMPTY_INSIGHTS = new Map<string, ModuleInsight>()
+
+/**
+ * 是否运行在 DSH 桌面窗口（Electron）里。
+ * 页面加载时算一次即可：UA 在会话内不会变，没必要进 state 触发重渲染。
+ * 读 navigator 的动作留在 UI 层（core 只做纯判定，见 IN-01）。
+ */
+const inDesktopWindow = typeof navigator !== 'undefined' && isDesktopWindowUA(navigator.userAgent)
 
 export default function App() {
   // ---- 数据层 ----
@@ -117,6 +156,22 @@ export default function App() {
   const [simRunning, setSimRunning] = useState(false)
   const [showConfig, setShowConfig] = useState(false)
   const [showPicker, setShowPicker] = useState(false)
+  /** 远程 SSH 只读浏览面板（R73） */
+  const [showRemote, setShowRemote] = useState(false)
+  /** 解析预算拦截（P2，2026-12-10）：超预算先问，不直接读 */
+  const [budgetBlock, setBudgetBlock] = useState<null | { root: string; files: number }>(null)
+  /** 加载进度（分批读，可取消） */
+  const [loadProgress, setLoadProgress] = useState<null | { done: number; total: number }>(null)
+  /** 用户点了「仍然加载」的工程根（只对它放行一次） */
+  const forceLoadRootRef = useRef<string | null>(null)
+  /** 取消标志（ref，避免 effect 重跑丢了状态） */
+  const cancelledRef = useRef(false)
+  /** 快照水合出来的工程模型（命中时跳过 buildProject） */
+  const snapshotProjectRef = useRef<{ digest: string; project: ReturnType<typeof buildProject> } | null>(null)
+  /** 本次加载的原始文件数（快照的失效判据，注意不是 Object.keys(files).length —— 后者含 include 追加） */
+  const loadedCountRef = useRef(0)
+  /** 本次加载的工程签名（size+mtime 摘要）；旧宿主拿不到时退回文件数 */
+  const latestDigestRef = useRef('')
 
   // 当前工程根：可由用户“打开文件夹”切换；持久化最近选择，默认取配置中的示例工程
   const [projectRoot, setProjectRoot] = useState<string>(() => {
@@ -156,9 +211,43 @@ export default function App() {
     setDetailTarget(null)
     ws.listFiles()
       .then(async list => {
-        // 容错批量读取：单个文件失败只跳过，避免一个坏文件让整工程（框图）永不加载；
-        // 同时限制并发，避免在含大量文件的工程上占满同域连接池。
-        const { map } = await readFilesTolerant(ws, list)
+        // 快照命中：文件内容 + 工程模型直接水合，省掉"读 3.7s + buildProject 2.6s"
+        // 失效判据（2026-12-10 收紧）：**工程签名**（size+mtime 摘要）不一致就重算；
+        // 旧宿主没有 /fs/sig 端点时退回"文件数 + 30 分钟 TTL"的弱判据。
+        loadedCountRef.current = list.length
+        const sig = await loadTreeSignature(projectRoot)
+        const snapDigest = sig?.digest ?? String(list.length)
+        latestDigestRef.current = snapDigest
+        const snap = await loadSnapshot(projectRoot, snapDigest)
+        if (cancelled) return
+        if (snap) {
+          snapshotProjectRef.current = { digest: snapDigest, project: snap.project }
+          setFiles(snap.files)
+          setIncludeReport({ loaded: [], unresolved: [] })
+          const first = list.find(f => snap.files[f] !== undefined) ?? Object.keys(snap.files)[0] ?? ''
+          setNav(first ? { list: [first], idx: 0 } : { list: [], idx: -1 })
+          setRecentFiles(first ? [first] : [])
+          setActiveFile(first)
+          return
+        }
+        snapshotProjectRef.current = null
+        // 解析预算（2026-12-10 实测踩坑）：3,715 个 RTL 文件一次性全读会把渲染进程锁死。
+        // 这里在**读之前**就拦：超预算先问用户，而不是让他等死。
+        // 放在加载管道里（而不是某个按钮上）—— 📂 打开 / 拉回本地镜像 / 以后任何入口都一起受保护。
+        if (list.length > PARSE_BUDGET.files && forceLoadRootRef.current !== projectRoot) {
+          setBudgetBlock({ root: projectRoot, files: list.length })
+          return
+        }
+        setBudgetBlock(null)
+        // 分批读 + 每批让出事件循环：进度条与「取消」才点得动
+        cancelledRef.current = false
+        setLoadProgress({ done: 0, total: list.length })
+        const { map, stopped } = await readFilesBatched(ws, list, {
+          onProgress: (done, total) => { if (!cancelled) setLoadProgress({ done, total }) },
+          shouldStop: () => cancelledRef.current,
+        })
+        setLoadProgress(null)
+        if (stopped) { setLoadError('已取消加载'); return }
         if (cancelled) return
         if (list.length > 0 && Object.keys(map).length === 0) {
           throw new Error('工程内 RTL 文件均读取失败，请检查文件权限或文件大小后重试')
@@ -172,7 +261,7 @@ export default function App() {
         if (ws.readAbsolute && ws.browseAbsolute) {
           const closure = await loadIncludeClosure({
             files: map,
-            root: projectRoot.startsWith('/') ? projectRoot : '',
+            root: isAbsoluteProjectRoot(projectRoot) ? projectRoot : '',
             // 先列目录确认存在再读：不做"试读不存在的路径"，否则控制台会刷 400
             fs: { list: dir => ws.browseAbsolute!(dir), read: abs => ws.readAbsolute!(abs) },
             knownRootPaths: list,
@@ -238,9 +327,17 @@ export default function App() {
   const deferredDefines = useDeferredValue(defines)
   const recomputingDefines = deferredDefines !== defines
   /** 宏/条件的清单与禁用区间（纯预处理，真机 9-24ms，可随输入实时重算） */
-  const pre = useMemo(() => preprocessProject(files, deferredDefines), [files, deferredDefines])
+  const pre = useMemo(() => timeIt('preprocessProject', () => preprocessProject(files, deferredDefines)), [files, deferredDefines])
   const project = useMemo(
-    () => Object.keys(files).length > 0 ? buildProject(files, { defines: deferredDefines }) : null,
+    () => {
+      if (Object.keys(files).length === 0) return null
+      // 快照水合：同一份文件列表且没有宏变化时，直接复用上次的工程模型（省 2.6s）
+      const snap = snapshotProjectRef.current
+      if (snap && snap.digest === String(loadedCountRef.current) && Object.keys(deferredDefines).length === 0) {
+        return snap.project
+      }
+      return timeIt('buildProject', () => buildProject(files, { defines: deferredDefines }))
+    },
     [files, deferredDefines],
   )
   /**
@@ -318,35 +415,58 @@ export default function App() {
     return aggregateByModule(cov.report, project.allModules, Object.keys(files))
   }, [cov.report, project, files])
 
-  const domains = useMemo(() => project ? computeDomains(project) : new Map(), [project])
-  const metrics = useMemo(() => project ? computeMetrics(project, files) : null, [project, files])
+  const domains = useMemo(() => project ? timeIt('computeDomains', () => computeDomains(project)) : new Map(), [project])
+  const metrics = useMemo(() => project ? timeIt('computeMetrics', () => computeMetrics(project, files)) : null, [project, files])
   // 模块内部分析 / 复杂度 / 描述（模块定义级，key = file::moduleName）
-  const moduleInsights = useMemo(() => {
-    const m = new Map<string, {
-      analysis: ModuleLogicAnalysis
-      complexity: ComplexityInfo
-      description: ModuleDescription
-      signalIndex: SignalLookup
-      /** 模块定义与全文：信号流向分析用 */
-      mod: ModuleInfo
-      src: string
-    }>()
-    if (!project) return m
-    for (const mod of project.allModules) {
-      const src = files[mod.file] ?? ''
-      if (!src) continue
-      const analysis = analyzeModuleLogic(mod, src)
-      const complexity = computeComplexity(mod, analysis, src)
-      // 模块定义级的域：取该模块任一实例节点的域（找不到则 null）
-      const node = project.nodesByFile.get(mod.file)?.find(n => n.moduleName === mod.moduleName)
-      const domain = node ? domains.get(node.pathId) ?? null : null
-      const description = describeModule(mod, analysis, domain, complexity)
-      const signalIndex = buildSignalIndex(mod, src)
-      m.set(moduleKey(mod.file, mod.moduleName), { analysis, complexity, description, signalIndex, mod, src })
-    }
-    return m
+  /**
+   * 每模块的深度产物（逻辑分析 / 复杂度 / 描述 / 信号索引）——**按需计算**。
+   *
+   * 2026-12-10 实测三段账：
+   *   · 一次性算全部模块：565 个模块 13.5 秒（大工程"像死机"的主因）；
+   *   · 想把它塞进 IndexedDB 缓存：`Data cannot be cloned, out of memory`（产物太大）→ 放弃；
+   *   · 改成 **用到哪个模块才算哪个**（单模块 ~24ms），框图/文件树不再等它。
+   * 于是冷启动从 30 秒降到 ~9 秒，且点开详情时那 24ms 完全无感。
+   */
+  const insightsRef = useRef(new Map<string, ModuleInsight>())
+  /** 缓存随工程/源码变化失效 */
+  useEffect(() => { insightsRef.current = new Map() }, [project, files, domains])
+
+  const getInsight = useCallback((file: string, moduleName: string): ModuleInsight | null => {
+    const key = moduleKey(file, moduleName)
+    const hit = insightsRef.current.get(key)
+    if (hit) return hit
+    const mod = project?.allModules.find(m => m.file === file && m.moduleName === moduleName)
+    const src = files[file] ?? ''
+    if (!mod || !src) return null
+    const analysis = analyzeModuleLogic(mod, src)
+    const complexity = computeComplexity(mod, analysis, src)
+    const node = project?.nodesByFile.get(mod.file)?.find(n => n.moduleName === mod.moduleName)
+    const domain = node ? domains.get(node.pathId) ?? null : null
+    const description = describeModule(mod, analysis, domain, complexity)
+    const signalIndex = buildSignalIndex(mod, src)
+    const value: ModuleInsight = { analysis, complexity, description, signalIndex, mod, src }
+    insightsRef.current.set(key, value)
+    return value
   }, [project, files, domains])
 
+  /** 已算过的那些（DiagramPanel 只用来着色，缺的模块按"未分析"处理） */
+  const [insights, setInsights] = useState<Map<string, ModuleInsight>>(new Map())
+  const syncInsights = useCallback(() => setInsights(new Map(insightsRef.current)), [])
+
+  /**
+   * 工程模型就绪后写快照（延后 1.5s，别和首帧渲染抢主线程）。
+   * 刚水合出来的那份不重复回写；应用内保存文件时由 saveActive 清空快照（避免拿旧内容渲染）。
+   */
+  useEffect(() => {
+    if (!project) return
+    const count = loadedCountRef.current
+    if (count === 0) return
+    if (snapshotProjectRef.current?.digest && snapshotProjectRef.current.digest === latestDigestRef.current) return
+    const timer = setTimeout(() => {
+      void saveSnapshot(projectRoot, latestDigestRef.current || String(count), files, treePaths.paths, project)
+    }, 1500)
+    return () => clearTimeout(timer)
+  }, [project, files, projectRoot, treePaths])
   /** 取某文件源码：信号清单 / 全链路追踪用 */
   const getSource = useCallback((file: string): string => files[file] ?? '', [files])
 
@@ -487,6 +607,8 @@ export default function App() {
   const saveActive = useCallback(() => {
     const f = activeFileRef.current
     if (!f) return
+    // 保存后源码变了 → 快照必须作废，否则下次进入会拿旧内容渲染（快照的失效判据只看文件数/时间）
+    void clearSnapshots()
     // 失败原因已经进了 saveStatus，这里不再重复弹窗
     void writeFileToDisk(f, filesRef.current[f] ?? '').catch(() => {})
   }, [writeFileToDisk])
@@ -572,7 +694,8 @@ export default function App() {
         if (funcCancelRef.current) break
         const items = batch.map(mod => {
           const src = files[mod.file] ?? ''
-          const insight = moduleInsights.get(funcKey(mod.file, mod.moduleName))
+          const insight = getInsight(mod.file, mod.moduleName)
+          syncInsights()
           return {
             mod,
             source: src,
@@ -609,7 +732,7 @@ export default function App() {
         error: e instanceof Error ? e.message : String(e),
       }))
     }
-  }, [files, funcProgress?.running, moduleInsights])
+  }, [files, funcProgress?.running, getInsight, syncInsights])
 
   const onToggleExpand = useCallback((pathId: string) => {
     setExpanded(prev => {
@@ -956,6 +1079,16 @@ export default function App() {
 
   return (
     <div className="app">
+      {/* DSH 桌面窗口（Electron）：顶部让出一条 40px 的 titlebar。
+          原生最小化/最大化/关闭按钮浮在页面右上角（DSH titleBarOverlay.height=40），
+          不预留就会压住 `.right-tabs` 与弹幕栏按钮（2026-12-10 Windows 实测）。
+          普通浏览器不渲染这条，布局与以前一致。条带本身是窗口拖动区。 */}
+      {inDesktopWindow && (
+        <div className="dsh-titlebar" data-testid="dsh-titlebar" aria-hidden="true">
+          <span className="dsh-titlebar-brand">RTLCockpit</span>
+        </div>
+      )}
+
       {/* DSH 插件形态：返回宿主首页入口（dev 独立形态不显示）。 */}
       {!import.meta.env.DEV && (
         <a className="back-to-dsh" href="/" title="返回 DeepSeek Harness">← 返回 DSH</a>
@@ -983,6 +1116,7 @@ export default function App() {
               activeFile={activeFile}
               onOpenFile={openFile}
               onOpenFolderPicker={() => setShowPicker(true)}
+              onOpenRemote={() => setShowRemote(true)}
               includeReport={includeReport}
             />
           </div>
@@ -1168,13 +1302,13 @@ export default function App() {
               onViewChange={onViewChange}
               onJumpToSource={onJumpToSource}
               findMeNonce={findMeNonce}
-              logicByModule={moduleInsights}
+              logicByModule={insights ?? EMPTY_INSIGHTS}
               onShowDetail={onShowDetail}
               getSource={getSource}
             />
           )}
           {detailTarget && project && (() => {
-            const insight = moduleInsights.get(moduleKey(detailTarget.file, detailTarget.moduleName))
+            const insight = getInsight(detailTarget.file, detailTarget.moduleName)
             const domain = detailTarget.pathId ? domains.get(detailTarget.pathId) ?? null : null
             if (!insight) return null
             // 详情中的入口：切到框架结构视图并展开该模块
@@ -1337,7 +1471,7 @@ export default function App() {
 
       {/* 端口时序（推导）浮层：只在模块详情里点开；目标模块一旦关闭就一起收掉 */}
       {showPortTiming && detailTarget && (() => {
-        const insight = moduleInsights.get(moduleKey(detailTarget.file, detailTarget.moduleName))
+        const insight = getInsight(detailTarget.file, detailTarget.moduleName)
         if (!insight) return null
         return (
           <div className="pt-overlay" data-testid="port-timing-overlay">
@@ -1360,11 +1494,75 @@ export default function App() {
 
       {showConfig && <ConfigPage cfg={cfg} sdcFiles={sdcFiles}
                                   onChange={setCfg} onClose={() => setShowConfig(false)} />}
+      {/* 解析预算拦截（P2）：任何入口切换工程都先过这里，避免几千文件一次性读死界面 */}
+      {budgetBlock && (
+        <div className="pull-mask" data-testid="budget-block">
+          <div className="pull-dialog">
+            <div className="pull-head">
+              <strong>⚠ 超出解析预算</strong>
+              <span className="spacer" />
+              <button className="mini-btn" onClick={onResetToSample} data-testid="budget-sample">恢复示例工程</button>
+            </div>
+            <div className="pull-body">
+              <div className="remote-err" data-testid="budget-block-message">
+                {parseBudgetMessage({ files: budgetBlock.files, bytes: 0 })}
+              </div>
+              <div className="pull-hint">
+                工程：<code>{budgetBlock.root}</code>
+                <br />
+                现状：<b>{budgetBlock.files}</b> 个 RTL 文件（上限 {PARSE_BUDGET.files}）。
+                建议换到这个工程的某个子目录（例如只放 RTL 源码的那一层）。
+              </div>
+              <div className="pull-actions">
+                <button className="mini-btn" data-testid="budget-block-pick"
+                        onClick={() => { setBudgetBlock(null); setShowPicker(true) }}>换个目录</button>
+                <button className="mini-btn primary" data-testid="budget-block-force"
+                        onClick={() => {
+                          if (!budgetBlock) return
+                          forceLoadRootRef.current = budgetBlock.root
+                          setBudgetBlock(null)
+                          setReloadNonce(n => n + 1)
+                        }}>
+                  仍然全部加载（可能很卡）
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 加载进度（分批读 + 让出事件循环，可取消） */}
+      {loadProgress && (
+        <div className="pull-mask" data-testid="load-progress">
+          <div className="pull-dialog" style={{ width: 420 }}>
+            <div className="pull-body">
+              <div className="pull-summary">
+                正在加载工程：{loadProgress.done}/{loadProgress.total} 个文件
+              </div>
+              <div className="pull-bar">
+                <div className="pull-bar-fill"
+                     style={{ width: `${Math.round((loadProgress.done / Math.max(1, loadProgress.total)) * 100)}%` }} />
+              </div>
+              <div className="pull-actions">
+                <button className="mini-btn" data-testid="load-cancel"
+                        onClick={() => { cancelledRef.current = true }}>取消加载</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showPicker && (
         <DirectoryPicker
-          initialPath={projectRoot.startsWith('/') ? projectRoot : undefined}
+          initialPath={isAbsoluteProjectRoot(projectRoot) ? projectRoot : undefined}
           onCancel={() => setShowPicker(false)}
           onPick={onPickProject}
+        />
+      )}
+      {showRemote && (
+        <RemoteSshPanel
+          onClose={() => setShowRemote(false)}
+          onOpenLocal={(abs) => { setShowRemote(false); onPickProject(abs) }}
         />
       )}
     </div>

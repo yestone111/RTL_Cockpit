@@ -97,7 +97,7 @@ export class FsApiWorkspace implements WorkspaceProvider {
   }
 
   async readFile(relPath: string): Promise<string> {
-    const abs = `${this.root.replace(/\/$/, '')}/${relPath}`
+    const abs = `${stripTrailingSep(this.root)}/${relPath}`
     const j = await jsonOk(
       await fetch(`${API_BASE}/fs/file?path=${encodeURIComponent(abs)}`),
     )
@@ -105,7 +105,7 @@ export class FsApiWorkspace implements WorkspaceProvider {
   }
 
   async writeFile(relPath: string, content: string): Promise<void> {
-    const abs = `${this.root.replace(/\/$/, '')}/${relPath}`
+    const abs = `${stripTrailingSep(this.root)}/${relPath}`
     await jsonOk(await fetch(`${API_BASE}/fs/file`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -114,9 +114,42 @@ export class FsApiWorkspace implements WorkspaceProvider {
   }
 }
 
-/** 按工程根标识创建对应 Workspace：绝对路径→真实工程，否则示例工程 */
+/**
+ * 工程根是否为**绝对路径**（= 用户磁盘上的真实工程），而不是"示例工程名"。
+ *
+ * 2026-12-10（Windows 验收，R72）：原实现只认 `root.startsWith('/')`。
+ * 于是 `C:\Users\…` / `D:\work\rtl_prj` 这类 Windows 绝对路径被判成相对名，
+ * 交给 FetchWorkspace → `fetch('C:\\Users\\…/manifest.json')` 被浏览器解析成
+ * `file:///C:/…` → "URL scheme file is not supported" → **整个工程加载失败**
+ * （错误页只显示"工程加载失败 / Failed to fetch"，看不出根因）。
+ * Linux 开发期用的是 POSIX 绝对路径，所以这个平台差异一直没暴露。
+ *
+ * 判据（三种都必须认，且都不能误伤相对名）：
+ *   · POSIX 绝对路径：`/home/x/proj`
+ *   · Windows 盘符：`C:\proj`、`D:/proj`（正反斜杠都认）
+ *   · Windows UNC：`\\server\share\proj`
+ */
+export function isAbsoluteProjectRoot(root: string): boolean {
+  if (!root) return false
+  if (root.startsWith('/')) return true                 // POSIX
+  if (/^[A-Za-z]:[\\/]/.test(root)) return true         // 盘符 + 分隔符（裸 `C:` 不算）
+  if (/^\\\\[^\\]/.test(root)) return true              // UNC：\\server\share
+  return false
+}
+
+/**
+ * 去掉工程根结尾的路径分隔符，`/` 与 `\` 都认（Windows 根常以 `\` 结尾）。
+ * 保底：`/` 与 `C:\` 这种"根本身"不能被削成空串或 `C:`。
+ */
+export function stripTrailingSep(root: string): string {
+  const s = root.replace(/[\\/]+$/, '')
+  if (!s || /^[A-Za-z]:$/.test(s)) return root
+  return s
+}
+
+/** 按工程根标识创建对应 Workspace：绝对路径（POSIX / 盘符 / UNC）→ 真实工程，否则示例工程 */
 export function createWorkspace(root: string): WorkspaceProvider {
-  if (root.startsWith('/')) return new FsApiWorkspace(root)
+  if (isAbsoluteProjectRoot(root)) return new FsApiWorkspace(root)
   return new FetchWorkspace(root.endsWith('/') ? root : `${root}/`)
 }
 
@@ -147,4 +180,51 @@ export async function readFilesTolerant(
   const n = Math.max(1, Math.min(concurrency, list.length))
   await Promise.all(Array.from({ length: n }, worker))
   return { map, failed }
+}
+
+/**
+ * 分批读工程文件：**让出事件循环**，界面不会被一次性读几千文件锁死。
+ *
+ * 与 `readFilesTolerant` 的区别（2026-12-10 实测）：
+ *   · 后者并发 8 但**一口气不间断**跑完 —— 3,715 个文件时主线程被占满，用户看到的是"死机"；
+ *   · 这里每批之间 `setTimeout(0)` 让浏览器有机会重绘（进度条、取消按钮才点得动）；
+ *   · 提供 `onProgress` 与 `shouldStop`，把"加载中/已取消"变成可见状态。
+ *
+ * 注意：这只是**加载阶段**的让步，解析（建索引/建模型）仍是同步的。
+ * 真正的"只解析打开的文件"是架构级改动（框图/信号链路天然需要全工程模型），不在本次范围。
+ */
+export async function readFilesBatched(
+  ws: WorkspaceProvider,
+  list: string[],
+  opts: {
+    batchSize?: number
+    concurrency?: number
+    onProgress?: (done: number, total: number) => void
+    shouldStop?: () => boolean
+  } = {},
+): Promise<{ map: Record<string, string>; failed: string[]; stopped: boolean }> {
+  const batchSize = Math.max(1, opts.batchSize ?? 120)
+  const concurrency = Math.max(1, opts.concurrency ?? 8)
+  const map: Record<string, string> = {}
+  const failed: string[] = []
+  let stopped = false
+  let done = 0
+
+  for (let start = 0; start < list.length; start += batchSize) {
+    if (opts.shouldStop?.()) { stopped = true; break }
+    const batch = list.slice(start, start + batchSize)
+    let idx = 0
+    const worker = async (): Promise<void> => {
+      while (idx < batch.length) {
+        const f = batch[idx++]
+        try { map[f] = await ws.readFile(f) } catch { failed.push(f) }
+        done++
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, batch.length) }, worker))
+    opts.onProgress?.(done, list.length)
+    // 让出主线程：没有这一步，进度条与"取消"按钮都渲染不出来
+    await new Promise((r) => setTimeout(r, 0))
+  }
+  return { map, failed, stopped }
 }

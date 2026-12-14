@@ -49,10 +49,21 @@ window.__ModuleLoader__.load({
       link.title = '打开 RTLCockpit（RTL 协同编程驾驶舱）'
       link.innerHTML = '<span class="ico">🧭</span><span>RTLCockpit</span>'
       // 默认 <a> 即支持 Ctrl/Cmd/中键新标签；普通点击整页跳转
+      // 2026-12-10：默认**新开标签**（原先是当前页跳转）。
+      // 原因：当前页跳转 = 整页导航 = 每次从 DSH 点回来都重新解析工程（大工程 9-14 秒）；
+      // 新标签让工作台常驻，切回 DSH 再切回来是 0 秒。想覆盖当前页就按住 Alt 点。
       link.addEventListener('click', function (e) {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
         e.preventDefault()
-        window.location.assign('/rtlcockpit/')
+        var url = '/rtlcockpit/'
+        // DSH 桌面端（Electron）只放行同源导航：window.open 打开 http://127.0.0.1 会被
+        // setWindowOpenHandler 拒绝，点了没反应。桌面端（或被浏览器拦了弹窗）改成当前窗口打开，
+        // 页面里有「← 返回 DSH」；普通浏览器仍然开新标签。
+        if (e.altKey || /Electron/i.test(navigator.userAgent)) { window.location.assign(url); return }
+        var win = null
+        try { win = window.open(url, '_blank') } catch (err) { win = null }
+        if (win) { try { win.opener = null } catch (err) { /* 只读 */ } return }
+        window.location.assign(url)
       })
 
       shadow.appendChild(style)

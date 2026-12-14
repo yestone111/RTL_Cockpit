@@ -297,6 +297,182 @@ const sk = m => { console.log(`  \x1b[33m⚠ SKIP\x1b[0m ${m}`); skip++ }
   await page.waitForTimeout(2500)
   ok('框图 SVG 渲染完成（应用加载成功）')
 
+  // ---------------------------------------------------------------------------
+  // RT-N43（2026-12-10）：DSH 桌面窗口（Electron）顶部让出 40px 原生按钮条。
+  //
+  // 缺陷：DSH 桌面端主窗口是 titleBarStyle:'hidden' + titleBarOverlay{height:40}，
+  // 最小化/最大化/关闭三个原生按钮直接浮在页面右上角 40px 条内，压住 `.right-tabs`
+  // （找到我 / 全局功能分析）与弹幕栏折叠按钮。Linux 开发期是浏览器标签页形态，没暴露。
+  //
+  // 判据分两半，缺一半这个缺陷就会悄悄回来：
+  //   ① 负向：**普通浏览器**不许渲染这条（否则非桌面用户白丢 40px）；
+  //   ② 正向：Electron UA 下真有一条 40px、贴顶、铺满、可拖动，并把内容推到 ≥40px。
+  // 用独立 context 伪装 UA，避免污染后续区段的 page。
+  // ---------------------------------------------------------------------------
+  console.log('\n== RT-N43 DSH 桌面窗口（Electron）顶部让出 40px 原生按钮条 ==')
+  {
+    const ELECTRON_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+      + 'DeepSeek Harness/0.3.0 Chrome/138.0.7204.251 Electron/38.2.0 Safari/537.36'
+
+    // ① 负向：当前 context 没有 Electron 标记，必须保持原布局
+    const plainBar = await page.$('[data-testid=dsh-titlebar]')
+    if (!plainBar) ok('普通浏览器（UA 无 Electron 标记）不渲染 .dsh-titlebar —— 布局与改动前一致')
+    else bad('普通浏览器也渲染了 .dsh-titlebar', '判定把 Electron 与非 Electron 混同了：非桌面形态白占 40px 高度')
+
+    // ② 正向：独立 context 伪装成 Electron
+    const ectx = await browser.newContext({ viewport: { width: 1280, height: 800 }, userAgent: ELECTRON_UA })
+    if (session) {
+      await ectx.addCookies([{
+        name: session.name, value: session.value, url: BASE, httpOnly: true, sameSite: 'Strict',
+      }])
+    }
+    try {
+      const epage = await ectx.newPage()
+      await epage.goto(URL_APP, { waitUntil: 'domcontentloaded' })
+      let barFound = true
+      try {
+        await epage.waitForSelector('[data-testid=dsh-titlebar]', { timeout: 20000 })
+      } catch { barFound = false }
+      await epage.waitForTimeout(1200)
+
+      if (!barFound) {
+        bad('Electron 环境下没有渲染 .dsh-titlebar',
+          '原生按钮条仍会压住右上角内容（.right-tabs / 弹幕折叠按钮）—— 判定或接线断了')
+      } else {
+        const g = await epage.evaluate(() => {
+          const q = s => document.querySelector(s)
+          const bar = q('[data-testid=dsh-titlebar]')
+          const r = bar.getBoundingClientRect()
+          const app = q('.app')
+          const next = app ? Array.from(app.children).find(c => c !== bar) : null
+          const rt = q('.right-tabs')
+          // -webkit-app-region 在部分 Chromium 构建里读不回计算值，退化为查 CSSOM 规则原文
+          let dragFromCss = false
+          for (const sheet of Array.from(document.styleSheets)) {
+            let rules = []
+            try { rules = Array.from(sheet.cssRules || []) } catch { continue }
+            for (const rule of rules) {
+              if (rule.selectorText && rule.selectorText.includes('.dsh-titlebar')) {
+                if (/-webkit-app-region:\s*drag/.test(rule.cssText)) dragFromCss = true
+              }
+            }
+          }
+          return {
+            h: Math.round(r.height), top: Math.round(r.top), w: Math.round(r.width),
+            vw: innerWidth, vh: innerHeight,
+            appH: app ? Math.round(app.getBoundingClientRect().height) : null,
+            nextTop: next ? Math.round(next.getBoundingClientRect().top) : null,
+            rightTabsTop: rt ? Math.round(rt.getBoundingClientRect().top) : null,
+            computedDrag: (getComputedStyle(bar).getPropertyValue('-webkit-app-region') || '').trim(),
+            dragFromCss,
+          }
+        })
+
+        if (g.h === 40 && g.top === 0) ok(`Electron 下 titlebar 条 40px 且贴顶（视口 ${g.vw}×${g.vh}）`)
+        else bad(`titlebar 条几何不对（高 ${g.h}px / top ${g.top}px，要求高 40px 且 top=0）`,
+          '高度必须与 DSH 的 titleBarOverlay.height 一致，否则按钮仍旧压内容或白多出空白')
+
+        if (g.w >= g.vw - 1) ok('titlebar 条横向铺满（右侧不留缝，原生按钮区被整条让开）')
+        else bad(`titlebar 条没铺满（${g.w} < 视口 ${g.vw}）`)
+
+        // 右上角内容的下沿：弹幕栏在最上，.right-tabs 紧随其后，两者都必须落在按钮条下方
+        const below = Math.min(
+          g.rightTabsTop === null ? 1e9 : g.rightTabsTop,
+          g.nextTop === null ? 1e9 : g.nextTop,
+        )
+        if (below >= 40) ok(`右上角内容被推到原生按钮条下方（top=${below}px ≥ 40px）`)
+        else bad(`右上角内容仍与原生按钮同区（top=${below}px < 40px）`,
+          '这正是用户看到"最大化/最小化/叉压在画面上"的判据')
+
+        if (g.computedDrag === 'drag' || g.dragFromCss) ok('titlebar 条是窗口拖动区（-webkit-app-region: drag）')
+        else bad(`titlebar 条不是拖动区（computed=${g.computedDrag || '（空）'} / CSSOM=${g.dragFromCss}）`,
+          '无边框窗口没有系统拖动条，用户将无法移动窗口')
+
+        if (g.appH === null || g.appH <= g.vh + 1) ok(`让位没有撑出滚动条（.app 高 ${g.appH}px ≤ 视口 ${g.vh}px）`)
+        else bad(`让位撑出了纵向滚动（.app 高 ${g.appH}px > 视口 ${g.vh}px）`)
+
+        await epage.screenshot({ path: path.join(outDir, 'dsh-titlebar-electron.png') })
+      }
+    } finally {
+      await ectx.close()
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // RT-N44（2026-12-10，R73/P1）：远程 SSH 只读浏览面板
+  // 守两件事：
+  //   ① **远程不解析**的守卫真的在界面上生效（徽标 + 禁用的"拉回本地解析"）+ 没有保存/上传入口；
+  //   ② 连接表单能打开、能导入 ~/.ssh/config；宿主端未重启（端点 404）时**如实说明**而不是空白。
+  // 真正的 SSH 联网读取不在门禁里做（依赖外部服务器），由测试记录第 100 条的实测覆盖。
+  // ---------------------------------------------------------------------------
+  console.log('\n== RT-N44 远程 SSH 只读浏览面板 ==')
+  {
+    await page.click('[data-testid=open-remote]')
+    let opened = true
+    try { await page.waitForSelector('[data-testid=remote-panel]', { timeout: 8000 }) } catch { opened = false }
+    if (!opened) {
+      bad('点「🖥 远程」没打开面板', '检查 FileExplorer 的 onOpenRemote 接线')
+    } else {
+      ok('「🖥 远程」能打开只读浏览面板')
+      const guard = await page.evaluate(() => {
+        const banner = document.querySelector('[data-testid=remote-parse-blocked]')
+        const pull = document.querySelector('[data-testid=remote-pull-disabled]')
+        const badge = document.querySelector('[data-testid=remote-no-parse]')
+        const buttons = Array.from(document.querySelectorAll('[data-testid=remote-panel] button'))
+          .map((b) => (b.textContent || '').trim())
+        return {
+          bannerText: (banner?.textContent || '').trim(),
+          pullDisabled: pull instanceof HTMLButtonElement ? pull.disabled : null,
+          badgeText: (badge?.textContent || '').trim(),
+          hasSaveLike: buttons.some((t) => /保存|上传|写入|推送/.test(t) && !/拉回本地/.test(t)),
+        }
+      })
+      guard.badgeText.includes('不解析') ? ok(`常驻徽标写明「${guard.badgeText}」`)
+        : bad(`徽标缺失或文案不对（${guard.badgeText}）`, '远程模式必须一眼看出不解析')
+      guard.pullDisabled === true ? ok('「拉回本地解析」按钮存在但**禁用**（P2 才接）')
+        : bad(`「拉回本地解析」不是禁用状态（disabled=${guard.pullDisabled}）`, 'P1 不允许在远程工程上解析')
+      if (/拉回本地/.test(guard.bannerText)) ok('右侧说明指向「拉回本地」的下一步（不只是"不支持"）')
+      else bad(`说明文案没有指路（${guard.bannerText.slice(0, 60)}）`)
+      !guard.hasSaveLike ? ok('面板里**没有**保存/上传/写回入口（只读边界）')
+        : bad('面板出现了写远端类按钮', 'P1 必须只读')
+
+      // 自动预填（2026-12-10 实机踩坑）：用户会把灰色 placeholder 当成已填值，点测试直接吃 400。
+      // 打开面板时必须替用户填好（上次连成功的 > 第一个像 IP 的主机）。
+      const prefilled = await page.evaluate(() => ({
+        host: document.querySelector('[data-testid=remote-host]')?.value || '',
+        user: document.querySelector('[data-testid=remote-user]')?.value || '',
+        key: document.querySelector('[data-testid=remote-key]')?.value || '',
+        optionCount: document.querySelectorAll('[data-testid=remote-import] option').length,
+      }))
+      if (prefilled.optionCount <= 1) sk('没有可导入的 ~/.ssh/config 主机，跳过自动预填断言')
+      else if (prefilled.host && prefilled.user && prefilled.key) ok(`打开面板即自动预填连接（${prefilled.user}@${prefilled.host}）`)
+      else bad(`打开面板没有自动预填（host=${prefilled.host || '空'}）`, '灰色 placeholder 会被误当成已填值')
+
+      const form = await page.evaluate(() => ({
+        host: !!document.querySelector('[data-testid=remote-host]'),
+        user: !!document.querySelector('[data-testid=remote-user]'),
+        key: !!document.querySelector('[data-testid=remote-key]'),
+        importSel: !!document.querySelector('[data-testid=remote-import]'),
+        options: document.querySelectorAll('[data-testid=remote-import] option').length,
+      }))
+      form.host && form.user && form.key ? ok('连接表单三要素齐全（主机/用户/私钥）')
+        : bad('连接表单缺字段', JSON.stringify(form))
+      if (form.importSel && form.options > 1) ok(`「从 ~/.ssh/config 导入」列出了 ${form.options - 1} 个现成主机`)
+      else sk('未发现可导入的 ~/.ssh/config 主机（或宿主端未加载 SSH 端点）')
+
+      // 宿主端是否已加载 SSH 端点：404 说明插件宿主改动还没重启
+      const probe = await page.evaluate(async () => {
+        const r = await fetch('/api/rtlcockpit/ssh/config-hosts')
+        return r.status
+      })
+      probe === 404
+        ? sk('宿主端仍是旧 bundle（/ssh/config-hosts 返回 404）：插件宿主改动需**完全退出并重启** DSH')
+        : probe === 200 ? ok('宿主端 SSH 端点已上线（/ssh/config-hosts 200）')
+        : bad(`/ssh/config-hosts 返回 ${probe}（期望 200 或 404）`)
+    }
+    await page.evaluate(() => document.querySelector('[data-testid=remote-close]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    await page.waitForTimeout(300)
+  }
   console.log('\n== RT-N02 详情面板与信号双窗 ==')
   const infoClicked = await page.evaluate(() => {
     const btn = Array.from(document.querySelectorAll('.diagram-svg text'))

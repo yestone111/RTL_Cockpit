@@ -18,6 +18,12 @@ import {
   scanIncludes, candidatePaths, absOf, loadIncludeClosure,
 } from '../src/core/includeResolver'
 import { detectLanguage } from '../src/core/types'
+import {
+  PARSE_BUDGET, REMOTE_PARSE_SUPPORTED, clampRemotePageSize, entryMeta, exceedsParseBudget, formatRemoteSize,
+  joinRemotePath, parseBudgetMessage,
+  parentRemotePath, remoteBreadcrumbs, remoteParseBlockedReason,
+} from '../src/core/remoteBrowse'
+import { DESKTOP_TITLEBAR_HEIGHT, isDesktopWindowUA } from '../src/core/windowChrome'
 import { analyzeModuleLogic } from '../src/core/logicAnalyzer'
 import {
   applyStatementEdits, buildSignalIndex, locateStatement, splitBySignal,
@@ -52,7 +58,18 @@ import {
 } from '../src/core/definition'
 import { copyText } from '../src/core/clipboard'
 import { isBundleSignal, splitSignalsByRole } from '../src/core/mainline'
-import { readFilesTolerant } from '../src/core/workspace'
+import { createWorkspace, isAbsoluteProjectRoot, readFilesBatched, readFilesTolerant, stripTrailingSep } from '../src/core/workspace'
+import { dedupeCaseInsensitive } from '../src/core/remoteTarget'
+import { hydrateProject } from '../src/ui/projectSnapshot'
+import { computeTreeDigest, summarizeTree } from '../src/core/treeSignature'
+import {
+  DEFAULT_SSH_PORT, decodeSshSpecFromQuery, encodeSshSpecToQuery, matchKnownHost, parseSshConfigHosts,
+  redactSshSpec, validateSshSpec, type SshSpec,
+} from '../src/core/sshConnection'
+import {
+  DEFAULT_EXCLUDED_SEGMENTS, diffManifest, formatBytes, formatRemoteTarget, isExcludedPath,
+  isInsideRemoteRoot, isMirrorScopeFile, normalizeRemotePath, parseRemoteTarget, summarizeManifest,
+} from '../src/core/remoteTarget'
 import { detectClaims, judgeReply, judgementLabel } from '../src/core/evidence'
 import { IGNORED_DIRS, isIgnoredPath, isRtlFile } from '../src/core/fileTree'
 import { evaluateGate, GATE_RULES } from '../src/core/gate'
@@ -4954,6 +4971,15 @@ async function main() {
   diffChecks()
   nightChecks()
   dirPickerChecks()
+  treeSignatureChecks()
+  snapshotHydrateChecks()
+  await batchedLoadChecks()
+  overlayLayerChecks()
+  remoteBrowseChecks()
+  sshConnectionChecks()
+  remoteTargetChecks()
+  projectRootChecks()
+  windowChromeChecks()
   portTimingChecks()
   pluginRouteChecks()
   await chatChecks()
@@ -4969,6 +4995,353 @@ async function main() {
   }
   if (min !== null) console.log(`断言数基线：${pass} ≥ ${min} ✅`)
   process.exit(fail > 0 ? 1 : 0)
+}
+
+/**
+ * 分批加载（P2）：几千文件不能一口气读死界面。
+ * 断言"分批 + 进度 + 可取消 + 坏文件不中断"这四件事 —— 它们就是"死机"与"可恢复"的分界线。
+ */
+/**
+ * 快照水合（R73/P2，2026-12-10）：二次进入要"0 解析"，靠的是把工程模型存盘再还原。
+ * 这里只守最要紧的一点：**由树重建出来的三个 Map 必须自洽**（少一个，框图/详情/父节点引用就断）。
+ */
+/**
+ * 工程签名（R73/P2，2026-12-10）：快照失效判据的基础。
+ * 三条必守：**顺序无关**（目录遍历顺序不稳定）、**size 变则变**、**mtime 变则变**。
+ * 第三条正是"改了内容但文件数没变"能被抓住的原因。
+ */
+function treeSignatureChecks() {
+  console.log('== 工程签名（size+mtime 摘要，供快照失效） ==')
+  const a = [{ path: 'b.v', size: 10, mtimeMs: 1000 }, { path: 'a.v', size: 20, mtimeMs: 2000 }]
+  const b = [{ path: 'a.v', size: 20, mtimeMs: 2000 }, { path: 'b.v', size: 10, mtimeMs: 1000 }]
+  const d1 = computeTreeDigest(a)
+  check('签名与遍历顺序无关（同一批文件换个顺序，摘要相同）', d1 === computeTreeDigest(b))
+  check('文件大小变了 → 摘要变',
+    computeTreeDigest([{ path: 'a.v', size: 21, mtimeMs: 2000 }, b[1]]) !== d1)
+  check('mtime 变了（大小没变）→ 摘要变 —— 这条用于抓"改了内容但文件数没变"',
+    computeTreeDigest([{ path: 'a.v', size: 20, mtimeMs: 2001 }, b[1]]) !== d1)
+  check('摘要带规模前缀（v1:文件数:字节数:hash）',
+    /^v1:2:30:[0-9a-f]{8}$/.test(d1), d1)
+  check('汇总给出文件数/总字节/最新 mtime',
+    summarizeTree(a).files === 2 && summarizeTree(a).bytes === 30 && summarizeTree(a).newestMtimeMs === 2000)
+}
+function snapshotHydrateChecks() {
+  console.log('== 工程快照水合（树 → nodeByPath / nodesByFile / parentOf） ==')
+  const leaf = { pathId: 'top/u_a', instanceName: 'u_a', moduleName: 'A', file: 'a.v', lineRange: [1, 2] as [number, number], children: [], portConnections: [] }
+  const child = { pathId: 'top/u_b', instanceName: 'u_b', moduleName: 'B', file: 'b.v', lineRange: [1, 2] as [number, number], children: [leaf], portConnections: [] }
+  const root = { pathId: 'top', instanceName: 'top', moduleName: 'top', file: 'top.v', lineRange: [1, 2] as [number, number], children: [child], portConnections: [] }
+  const proj = hydrateProject([root] as never[], [] as never[], [])
+  check('水合：nodeByPath 收录全部节点（含深层）', proj.nodeByPath.size === 3)
+  check('水合：nodesByFile 按文件分组（top.v/a.v/b.v 各 1）',
+    proj.nodesByFile.size === 3 && proj.nodesByFile.get('a.v')?.length === 1)
+  check('水合：parentOf 指向真正的父节点（且与树里的对象同一引用）',
+    proj.parentOf.get('top/u_a') === proj.nodeByPath.get('top/u_b')
+    && proj.parentOf.get('top/u_b') === proj.nodeByPath.get('top'))
+}
+async function batchedLoadChecks() {
+  console.log('== 分批加载工程（R73/P2：进度、让出事件循环、可取消） ==')
+  const files = Array.from({ length: 250 }, (_, i) => `f${i}.v`)
+  const ws = {
+    root: 'fake', writable: false,
+    listFiles: async () => files,
+    readFile: async (p: string) => {
+      if (p === 'f7.v') throw new Error('坏文件')
+      return `module ${p};`
+    },
+  }
+  const progress: number[] = []
+  const r = await readFilesBatched(ws, files, { batchSize: 100, onProgress: (d) => progress.push(d) })
+  check('分批读：每批结束回报一次进度（250 文件 / 批 100 → 100,200,250）',
+    progress.join() === '100,200,250', progress.join())
+  check('分批读：坏文件只记 failed，不中断其它文件',
+    r.failed.length === 1 && r.failed[0] === 'f7.v' && Object.keys(r.map).length === 249,
+    `failed=${r.failed.length} ok=${Object.keys(r.map).length}`)
+  check('分批读：未取消时 stopped=false', r.stopped === false)
+
+  let stops = 0
+  const r2 = await readFilesBatched(ws, files, {
+    batchSize: 50,
+    onProgress: () => { stops++ },
+    shouldStop: () => stops >= 1,   // 第一批之后就要求停
+  })
+  check('分批读：取消后立刻停（不再读后面的批，已读的保留）',
+    r2.stopped === true && Object.keys(r2.map).length <= 100, `stopped=${r2.stopped} ok=${Object.keys(r2.map).length}`)
+}
+/**
+ * 叠层顺序（R73/P2，2026-12-10 实测踩坑）。
+ *
+ * 病象：在「拉回本地」对话框里点「选择…」，目录选择器弹出来了却**在后面** ——
+ * 因为拉回对话框 z-index 10001，而嵌套选择器当时只有 10000。
+ * 这类缺陷 DOM 里看不出来（元素都在），只能靠"谁的层级更高"判断，所以直接断言 CSS 里的数字。
+ */
+function overlayLayerChecks() {
+  console.log('== 弹层层级阶梯（远程面板 < 拉回对话框 < 嵌套目录选择器） ==')
+  const css = readFileSync(join(process.cwd(), 'src', 'ui', 'styles.css'), 'utf-8')
+  const zOf = (selector: string): number | null => {
+    const block = new RegExp(`${selector}\\s*\\{[^}]*\\}`).exec(css)?.[0]
+    const m = block ? /z-index:\s*(\d+)/.exec(block) : null
+    return m ? Number(m[1]) : null
+  }
+  const remote = zOf('\\.remote-modal')
+  const pull = zOf('\\.pull-mask')
+  const picker = zOf('\\.picker-layer')
+  check('三层 z-index 都声明了（远程面板 / 拉回对话框 / 嵌套选择器）',
+    remote !== null && pull !== null && picker !== null, `${remote}/${pull}/${picker}`)
+  check('嵌套目录选择器高于它所在的拉回对话框（否则「选择…」会被压在后面）',
+    picker !== null && pull !== null && picker > pull, `picker=${picker} > pull=${pull}?`)
+  check('拉回对话框高于远程面板', pull !== null && remote !== null && pull > remote, `pull=${pull} > remote=${remote}?`)
+}
+
+/**
+ * 远程浏览的展示层口径 + **"远程不解析"守卫**（R73，P1）。
+ *
+ * 最后那两条最重要：`REMOTE_PARSE_SUPPORTED` 必须是 false，且给用户的解释里
+ * 必须出现"拉回本地"。这条守卫一旦被改，界面就会在远程工程上显示空框图 ——
+ * 而用户会以为"远程解析坏了"，实际是我们从未允许它解析。
+ */
+function remoteBrowseChecks() {
+  console.log('== 远程浏览展示层 + 「远程不解析」守卫（R73/P1） ==')
+
+  check('路径拼接：不产生 //，绝对名字覆盖当前目录',
+    joinRemotePath('/a', 'b') === '/a/b'
+    && joinRemotePath('/a/', 'b') === '/a/b'
+    && joinRemotePath('/a', '/x') === '/x')
+  check('上一级：/a/b → /a，根仍是根', parentRemotePath('/a/b') === '/a' && parentRemotePath('/') === '/')
+  check('面包屑：/a/b → 3 段（含根）',
+    remoteBreadcrumbs('/a/b').map((x) => x.path).join() === '/,/a,/a/b')
+  check('分页夹紧：0→1、9999→500、非法→默认',
+    clampRemotePageSize(0) === 1 && clampRemotePageSize(9999) === 500 && clampRemotePageSize(Number.NaN) === 200)
+  check('体积展示：目录不给大小（—），文件按档位',
+    formatRemoteSize({ name: 'd', dir: true, size: 4096, mtimeMs: 0, symlink: false }) === '—'
+    && formatRemoteSize({ name: 'f', dir: false, size: 2048, mtimeMs: 0, symlink: false }) === '2.0 KB')
+  // 解析预算（P2 守卫）：用户拉回 3,715 文件后一把梭解析直接把界面卡死
+  check('解析预算：3,715 文件触发拦截（xsv_st 的真实规模）',
+    exceedsParseBudget({ files: 3715, bytes: 55.5 * 1024 * 1024 }) === true)
+  check('解析预算：500 文件 / 5 MB 不触发',
+    exceedsParseBudget({ files: 500, bytes: 5 * 1024 * 1024 }) === false)
+  check('解析预算：体积超也拦截（5 万文件以内但 500 MB）',
+    exceedsParseBudget({ files: 10, bytes: 500 * 1024 * 1024 }) === true)
+  check('预算文案说清"超了多少"并给出路（子目录）',
+    /文件数 3715/.test(parseBudgetMessage({ files: 3715, bytes: 1 }))
+    && /子目录/.test(parseBudgetMessage({ files: 3715, bytes: 1 })))
+  check('预算默认值 = 3000 文件 / 200 MB',
+    PARSE_BUDGET.files === 3000 && PARSE_BUDGET.bytes === 200 * 1024 * 1024)
+
+  // 大小写去重（Windows 落盘会互相覆盖）：xsv_st 里真有一对 bpu_ftq/BPU_FTQ
+  const ded = dedupeCaseInsensitive(['a/x.sv', 'a/X.sv', 'a/y.sv', 'b/x.sv'])
+  check('大小写去重：保留首次出现，同名不同大小写的第二个被丢弃并记账',
+    ded.kept.join() === 'a/x.sv,a/y.sv,b/x.sv' && ded.dropped.join() === 'a/X.sv')
+  check('元信息把大小与时间用 · 连起来',
+    entryMeta({ name: 'f', dir: false, size: 1024, mtimeMs: Date.UTC(2026, 10, 13, 2, 0), symlink: false }).includes('·'))
+  // —— 守卫：P1 的硬约束 ——
+  check('【守卫】远程模式**不允许解析**（REMOTE_PARSE_SUPPORTED 必须是 false）', REMOTE_PARSE_SUPPORTED === false)
+  check('【守卫】给用户的解释必须指向"拉回本地"（不能只说"不支持"）',
+    /拉回本地/.test(remoteParseBlockedReason()))
+}
+
+/**
+ * SSH 连接规格与 known_hosts 比对（R73，2026-12-10）。
+ *
+ * 这几条守的是"能不能安全地连出去"：规格校验（主机别带 user@/端口）、
+ * 线格式往返、以及**指纹三态**（match / unknown / mismatch 必须区分 ——
+ * 把 unknown 当 match 就是给中间人开门）。
+ */
+function sshConnectionChecks() {
+  console.log('== SSH 连接规格 / ~/.ssh/config 导入 / known_hosts 三态（R73） ==')
+
+  const ok: SshSpec = { host: '192.0.2.10', port: 22, user: 'devuser', keyPath: 'C:/Users/x/.ssh/id_ed25519' }
+  check('合法规格通过校验', validateSshSpec(ok).length === 0)
+  check('主机带 user@ 或端口 → 明确报错（引导填到对应字段）',
+    validateSshSpec({ ...ok, host: 'devuser@192.0.2.10' }).length === 1
+    && validateSshSpec({ ...ok, host: '192.0.2.10:2222' }).length === 1)
+  check('私钥必须是绝对路径（相对路径直接拒）',
+    validateSshSpec({ ...ok, keyPath: '.ssh/id_ed25519' }).length === 1
+    && validateSshSpec({ ...ok, keyPath: 'C:\\Users\\x\\.ssh\\id_ed25519' }).length === 0)
+  check('端口越界拒绝', validateSshSpec({ ...ok, port: 70000 }).length === 1)
+
+  const q = new URLSearchParams(encodeSshSpecToQuery(ok))
+  const back = decodeSshSpecFromQuery(q)
+  check('线格式往返一致（h/p/u/k）',
+    back?.host === ok.host && back?.port === 22 && back?.user === ok.user && back?.keyPath === ok.keyPath)
+  check('缺字段的查询串返回 null（而不是拼出半个连接）',
+    decodeSshSpecFromQuery(new URLSearchParams('h=a&u=b')) === null)
+  check('脱敏只留密钥文件名', redactSshSpec(ok).keyFileName === 'id_ed25519')
+
+  // ~/.ssh/config 导入
+  const cfg = [
+    'Host buildhost',
+    '  HostName 192.0.2.10',
+    '  User devuser',
+    '  IdentityFile ~/.ssh/id_ed25519',
+    'Host *',
+    '  ServerAliveInterval 30',
+    'Host bare',
+    '  User someone',
+  ].join('\n')
+  const hosts = parseSshConfigHosts(cfg, '/home/u')
+  check('导入：具体 Host 段被收下，通配 `Host *` 被跳过',
+    hosts.length === 2 && hosts[0].alias === 'buildhost' && hosts[1].alias === 'bare')
+  check('导入：`~` 展开成家目录、HostName 缺省用 Host 名',
+    hosts[0].keyPath === '/home/u/.ssh/id_ed25519' && hosts[1].host === 'bare')
+
+  // known_hosts 三态
+  const kh = [
+    '192.0.2.10 ssh-ed25519 AAAAK1',
+    '[192.0.2.10]:2222 ssh-ed25519 AAAAK2',
+    'other.example.com ssh-ed25519 AAAAK3',
+  ].join('\n')
+  check('known_hosts：公钥一致 → match', matchKnownHost(kh, '192.0.2.10', 22, 'AAAAK1') === 'match')
+  check('known_hosts：有该主机但公钥不同 → mismatch（中间人信号）',
+    matchKnownHost(kh, '192.0.2.10', 22, 'AAAADIFFERENT') === 'mismatch')
+  check('known_hosts：完全没有该主机 → unknown（首次连接，必须拒绝并提示先手动 ssh）',
+    matchKnownHost(kh, 'new.example.com', 22, 'AAAAK1') === 'unknown')
+  check('known_hosts：非 22 端口认 `[host]:port` 写法',
+    matchKnownHost(kh, '192.0.2.10', 2222, 'AAAAK2') === 'match')
+}
+
+/**
+ * 远程 SSH 工程的地基口径（R73，2026-12-10）。
+ *
+ * 守的都不是"能不能连上"，而是**边界**：
+ *   · `ssh://` 目标解析要严（相对路径 / 坏连接 id / `..` 逃逸一律 null）；
+ *   · 越界判定必须按路径段（`/a` 不等于 `/ab`）——字符串前缀判定会放进兄弟目录；
+ *   · 默认镜像范围（RTL+头文件+sdc）与排除段（contrib/third_party）按段匹配，不误杀 `contrib_utils`；
+ *   · 增量判据同时看 size 与 mtime（等长改写很常见）。
+ */
+function remoteTargetChecks() {
+  console.log('== 远程 SSH 工程地基（R73：目标解析 / 越界 / 镜像范围 / 增量） ==')
+
+  // ① 目标解析
+  const t1 = parseRemoteTarget('ssh://buildhost/srv/rtl/devuser/IOMMU_VERIFY/xsv_st')
+  check('解析 ssh://<连接id>/<绝对路径>',
+    t1?.connectionId === 'buildhost' && t1?.remotePath === '/srv/rtl/devuser/IOMMU_VERIFY/xsv_st',
+    JSON.stringify(t1))
+  check('反格式化能还原（含空格时做百分号编码）',
+    formatRemoteTarget({ connectionId: 'c1', remotePath: '/a b/c' }) === 'ssh://c1/a%20b/c'
+    && parseRemoteTarget('ssh://c1/a%20b/c')?.remotePath === '/a%20b/c')
+  check('拒绝：只有连接 id 没有路径 / 空连接 id / 非法连接 id / 非 ssh 前缀',
+    parseRemoteTarget('ssh://c1') === null
+    && parseRemoteTarget('ssh:///abs') === null
+    && parseRemoteTarget('ssh://-bad/abs') === null
+    && parseRemoteTarget('/local/abs') === null)
+  check('URI 里的路径段天然是绝对路径（`ssh://c1/rel` → `/rel`，不会变成相对名）',
+    parseRemoteTarget('ssh://c1/rel/path')?.remotePath === '/rel/path')
+
+  // ② 路径规范化
+  check('规范化：合并 // 、去尾 / 、去 . 段',
+    normalizeRemotePath('/a//b/./c/') === '/a/b/c' && normalizeRemotePath('/') === '/')
+  check('规范化：.. 可回退，但**逃出根一律 null**（不钳制到根）',
+    normalizeRemotePath('/a/b/../c') === '/a/c'
+    && normalizeRemotePath('/../etc') === null
+    && normalizeRemotePath('/a/../../b') === null)
+
+  // ③ 越界判定必须按路径段
+  check('根内判定按路径段：/a 不等于 /ab',
+    isInsideRemoteRoot('/a', '/a/b') === true
+    && isInsideRemoteRoot('/a', '/a') === true
+    && isInsideRemoteRoot('/a', '/ab') === false
+    && isInsideRemoteRoot('/a', '/a_b/c') === false)
+  check('根 / 包含一切；越界路径（含 .. 逃逸）判 false',
+    isInsideRemoteRoot('/', '/any/where') === true
+    && isInsideRemoteRoot('/a/b', '/a/../etc') === false)
+
+  // ④ 镜像范围
+  check('默认范围认 RTL + 头文件 + .sdc（大小写不敏感）',
+    isMirrorScopeFile('rtl/top.v') && isMirrorScopeFile('rtl/a.SV')
+    && isMirrorScopeFile('inc/defs.svh') && isMirrorScopeFile('inc/x.vh')
+    && isMirrorScopeFile('rtl/timer.vhd') && isMirrorScopeFile('con/top.sdc'))
+  check('默认范围排除非 RTL（.c/.db/.md/.so 都不拉）',
+    !isMirrorScopeFile('scripts/build.sh') && !isMirrorScopeFile('a.db')
+    && !isMirrorScopeFile('README.md') && !isMirrorScopeFile('lib/x.so'))
+
+  // ⑤ 排除段（按段，不按子串）
+  check('contrib / third_party 默认排除（用户口径）',
+    !isMirrorScopeFile('contrib/qemu/rtl/x.sv') && !isMirrorScopeFile('a/third_party/b/x.v'))
+  check('排除按路径段匹配，不误杀同名前缀目录（contrib_utils 仍在范围内）',
+    isMirrorScopeFile('contrib_utils/x.v') && isMirrorScopeFile('rtl/contrib_ctrl.sv'))
+  check('排除可被调用方覆盖（勾上"包含 contrib"时不再排除）',
+    isMirrorScopeFile('contrib/qemu/rtl/x.sv', []) === true)
+
+  // ⑥ 增量比对
+  const prev = { 'a.v': { size: 10, mtimeMs: 1 }, 'b.v': { size: 20, mtimeMs: 2 }, 'gone.v': { size: 3, mtimeMs: 3 } }
+  const next = { 'a.v': { size: 10, mtimeMs: 1 }, 'b.v': { size: 20, mtimeMs: 9 }, 'new.v': { size: 5, mtimeMs: 5 } }
+  const d = diffManifest(prev, next)
+  check('增量：未变的跳过 / mtime 变算 changed / 新增 added / 远端已删 removed',
+    d.added.join() === 'new.v' && d.changed.join() === 'b.v' && d.removed.join() === 'gone.v',
+    JSON.stringify(d))
+  check('增量：只有 size 变（同 mtime）也算 changed（等长改写由 mtime 兜住）',
+    diffManifest({ 'x.v': { size: 10, mtimeMs: 1 } }, { 'x.v': { size: 11, mtimeMs: 1 } }).changed.length === 1)
+  check('清单汇总给出文件数与总字节（确认框用）',
+    summarizeManifest(next).files === 3 && summarizeManifest(next).bytes === 35)
+  check('体积格式化：B / KB / MB 三档',
+    formatBytes(512) === '512 B' && formatBytes(2048) === '2.0 KB' && formatBytes(5 * 1024 * 1024) === '5.0 MB')
+}
+
+/**
+ * 工程根绝对路径判定（R72，2026-12-10）。
+ *
+ * Windows 上 `C:\…` 曾被判成"相对名"→ FetchWorkspace → `fetch('C:\…/manifest.json')`
+ * 被解析成 file:// → 整个工程加载失败（错误页只说 Failed to fetch，看不出根因）。
+ * 这里把三种绝对路径形态（POSIX / 盘符 / UNC）与相对名的边界钉住。
+ */
+function projectRootChecks() {
+  console.log('== 工程根绝对路径判定（R72：Windows 盘符 / UNC 也要认出真实工程） ==')
+
+  check('POSIX 绝对路径 → 真实工程', isAbsoluteProjectRoot('/home/x/rtl_prj'))
+  check('Windows 盘符 + 反斜杠 → 真实工程', isAbsoluteProjectRoot('C:\\work\\rtl_prj'))
+  check('Windows 盘符 + 正斜杠 → 真实工程（浏览器里常见写法）', isAbsoluteProjectRoot('D:/work/rtl_prj'))
+  check('Windows UNC → 真实工程', isAbsoluteProjectRoot('\\\\server\\share\\rtl'))
+  check('相对名/裸盘符不是绝对路径（sample-rtl、C:、C:rtl 都不许误判）',
+    isAbsoluteProjectRoot('sample-rtl') === false
+    && isAbsoluteProjectRoot('C:') === false
+    && isAbsoluteProjectRoot('C:rtl') === false)
+  check('createWorkspace 对 Windows 路径返回**可写真实工程**（而不是 FetchWorkspace）',
+    createWorkspace('D:\\github_clone\\demo').writable === true
+    && createWorkspace('D:\\github_clone\\demo').root === 'D:\\github_clone\\demo')
+  check('stripTrailingSep 削掉尾分隔符但保住"根本身"（/ 与 C:\\ 不被削成空串 / C:）',
+    stripTrailingSep('D:\\proj\\') === 'D:\\proj'
+    && stripTrailingSep('/home/x/') === '/home/x'
+    && stripTrailingSep('/') === '/'
+    && stripTrailingSep('C:\\') === 'C:\\')
+}
+
+/**
+ * DSH 桌面窗口让位（2026-12-10）。
+ *
+ * 守的是两件事，缺一条这个缺陷就会悄悄回来：
+ *   ① **判定口径**：只有 Electron（DSH 桌面窗口）才让位，普通浏览器必须保持原布局；
+ *   ② **接线**：判定为真时组件真的插入了 `.dsh-titlebar`，且 CSS 里真有 40px 高度与拖动区
+ *      （光改 core、忘了改样式，页面照样被原生按钮压住）。
+ */
+function windowChromeChecks() {
+  console.log('== DSH 桌面窗口让位（2026-12-10：Windows 原生最小化/最大化/关闭压住右上角内容） ==')
+
+  const DESKTOP_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+    + 'DeepSeek Harness/0.3.0 Chrome/138.0.7204.251 Electron/38.2.0 Safari/537.36'
+  const CHROME_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+    + 'Chrome/138.0.7204.251 Safari/537.36'
+
+  check('桌面窗口 UA（含 Electron 产品段）→ 需要让出原生按钮条', isDesktopWindowUA(DESKTOP_UA))
+  check('普通浏览器 UA（无 Electron 标记）→ 不让位，布局与以前一致', isDesktopWindowUA(CHROME_UA) === false)
+  check('无 UA（Node / jsdom / SSR）→ 按普通浏览器处理',
+    isDesktopWindowUA(undefined) === false && isDesktopWindowUA(null) === false)
+  check('只认产品段：名字里含 Electron 但不是 "Electron/<major>." 段 → 不让位',
+    isDesktopWindowUA('Mozilla/5.0 MyElectron/38.0 Safari/537.36') === false
+    && isDesktopWindowUA('Mozilla/5.0 Electronish/38.0 Chrome/1') === false)
+  check('让位高度与 DSH 的 titleBarOverlay.height 对齐（40px）', DESKTOP_TITLEBAR_HEIGHT === 40)
+
+  // 接线断言：判定对了还不够 —— 组件必须真的渲染、CSS 必须真的有高度与拖动区。
+  const css = readFileSync(join(process.cwd(), 'src', 'ui', 'styles.css'), 'utf-8')
+  const barRule = /\.dsh-titlebar\s*\{[^}]*\}/.exec(css)?.[0] ?? ''
+  check('CSS 的 .dsh-titlebar 声明了 40px 高度',
+    /height:\s*40px/.test(barRule), barRule.slice(0, 120))
+  check('CSS 的 .dsh-titlebar 声明为窗口拖动区（-webkit-app-region: drag）',
+    /-webkit-app-region:\s*drag/.test(barRule))
+  const appSrc = readFileSync(join(process.cwd(), 'src', 'ui', 'App.tsx'), 'utf-8')
+  check('App.tsx 在桌面窗口下真的渲染 .dsh-titlebar（判定 → DOM 接线没断）',
+    appSrc.includes('inDesktopWindow &&') && appSrc.includes('className="dsh-titlebar"'))
 }
 
 /** 读取 regression/baseline.json 的 smokeMin（运行时断言数下限）；读不到返回 null */

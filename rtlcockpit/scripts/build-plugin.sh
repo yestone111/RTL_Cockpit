@@ -13,8 +13,13 @@ npm run build:plugin
 
 echo "== 2/5 打包宿主端 =="
 mkdir -p "$PLUGIN_DIR/lib"
+# ssh2 是 CJS 包，打成 ESM 后它内部的 require('net') / __dirname 会失效（R73 实测：
+# 报 "Dynamic require of \"net\" is not supported" 与 "__dirname is not defined"）。
+# 用 createRequire + __filename/__dirname shim 把 CJS 语义补回来。
+CJS_SHIM='import { createRequire as __cr } from "node:module"; import { fileURLToPath as __f2p } from "node:url"; import { dirname as __dn } from "node:path"; const require = __cr(import.meta.url); const __filename = __f2p(import.meta.url); const __dirname = __dn(__filename);'
 ./node_modules/.bin/esbuild plugin-host/entry.ts \
   --bundle --platform=node --format=esm \
+  --banner:js="$CJS_SHIM" \
   --outfile="$PLUGIN_DIR/lib/index.js"
 
 echo "== 3/5 复制客户端 =="

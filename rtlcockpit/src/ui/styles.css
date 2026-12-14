@@ -9,6 +9,29 @@ body {
 
 .app { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
 .spacer { flex: 1; }
+
+/* ---------- DSH 桌面窗口：让出原生标题栏（2026-12-10，Windows 实测） ----------
+   背景：DSH 桌面端主窗口是 titleBarStyle:'hidden' + titleBarOverlay{height:40}，
+   最小化 / 最大化 / 关闭三个原生按钮直接浮在**页面右上角**的 40px 条内，与网页内容
+   抢同一块像素 —— RTLCockpit 右上角正是 .right-tabs（找到我 / 全局功能分析）和弹幕栏
+   的折叠按钮，于是按钮就压在界面上了。Linux 上一直是浏览器标签页形态（浏览器自己占
+   标题栏），所以开发期没暴露。
+   修法：Electron 环境在最顶部插一条同高 titlebar，把内容整体推到按钮下方；普通浏览器
+   不插，布局与以前完全一致（判定见 core/windowChrome.ts）。
+   取浅色：DSH 浅色主题下 symbolColor 是近黑色（#0f1115），深底会让图标看不清；
+   若宿主用不透明 overlay 盖住这块，底色被覆盖也不影响 —— 高度才是关键。 */
+.dsh-titlebar {
+  flex: 0 0 40px; height: 40px; width: 100%;
+  display: flex; align-items: center; gap: 8px;
+  padding: 0 14px;
+  background: #f4f4f7; color: #55555f;
+  border-bottom: 1px solid rgba(0,0,0,.07);
+  font-size: 12px; font-weight: 600; letter-spacing: .3px;
+  user-select: none;
+  /* 无边框窗口没有系统拖动条：这一条就是拖动区（双击最大化由系统处理） */
+  -webkit-app-region: drag;
+}
+.dsh-titlebar-brand { pointer-events: none; }
 .boot-error {
   padding: 48px 32px; max-width: 640px; margin: 8vh auto 0;
   border: 1px solid rgba(192,57,43,.35); border-radius: 12px;
@@ -1367,3 +1390,109 @@ pre.signal-snippet-code mark.sig-hit-token {
 /* 点列表选中的两端状态：橙色（与走线闪光同色，R61） */
 .fsm-state.lit-orange rect { fill: #fff6e6; stroke: #e8890c; stroke-width: 2; }
 .fsm-path.lit { stroke: #e8890c; }
+
+/* ---------- 远程 SSH 浏览（R73，P1） ----------
+   只读浏览面板：左连接+目录树，右只读预览。顶部常驻「不解析」徽标。
+   颜色沿用工程里的深色状态栏 + 浅色面板，跟其余弹层保持一致。 */
+.remote-modal {
+  position: fixed; inset: 0; z-index: 9998; display: flex;
+  align-items: center; justify-content: center;
+  background: rgba(20, 24, 32, .45);
+}
+.remote-dialog {
+  width: min(1180px, 94vw); height: min(760px, 90vh);
+  display: flex; flex-direction: column; overflow: hidden;
+  background: #fff; border-radius: 10px; box-shadow: 0 12px 40px rgba(20, 30, 50, .35);
+}
+.remote-head {
+  display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+  background: #23232b; color: #d8d8e0; font-size: 13px; flex: 0 0 auto;
+}
+.remote-badge {
+  font-size: 11px; padding: 2px 8px; border-radius: 10px;
+  background: rgba(230, 194, 60, .18); color: #e6c23c; border: 1px solid rgba(230, 194, 60, .35);
+}
+.remote-body { flex: 1 1 auto; display: flex; min-height: 0; }
+.remote-left {
+  width: 470px; flex: 0 0 470px; display: flex; flex-direction: column;
+  border-right: 1px solid #e6e6ee; min-height: 0;
+}
+.remote-form { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid #eee; }
+.remote-form label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #444; }
+.remote-form input, .remote-jump {
+  flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px;
+  border: 1px solid #cfd6e4; border-radius: 6px; background: #fff;
+}
+.remote-row { display: flex; align-items: center; gap: 8px; }
+/* 行内按钮不许被 flex 压扁（否则「测试连接」会被 select 挤掉一半字） */
+.remote-row .mini-btn { flex: 0 0 auto; }
+.remote-row select { flex: 1; min-width: 0; padding: 4px 6px; font-size: 12px; border-radius: 6px; border: 1px solid #cfd6e4; }
+.remote-ok { font-size: 12px; color: #1e7d43; background: rgba(53,194,110,.08); border: 1px solid rgba(53,194,110,.3); border-radius: 6px; padding: 6px 8px; }
+.remote-fp { color: #6a6a76; font-family: monospace; font-size: 11px; word-break: break-all; }
+.remote-err { font-size: 12px; color: #c0392b; background: rgba(192,57,43,.07); border: 1px solid rgba(192,57,43,.28); border-radius: 6px; padding: 6px 8px; }
+.remote-crumbs { display: flex; flex-wrap: wrap; gap: 2px; font-size: 12px; }
+.remote-crumb { background: none; border: none; color: #2f5da8; cursor: pointer; padding: 1px 3px; font-size: 12px; }
+.remote-crumb:hover { text-decoration: underline; }
+/* 面包屑之间补 /，否则 /nfs home devuser 会糊成一串 */
+.remote-crumb + .remote-crumb::before { content: '/'; color: #b0b0bc; margin: 0 2px; }
+.remote-tree { flex: 1 1 auto; overflow: auto; padding: 6px; }
+.remote-tree-head { font-size: 11px; color: #8a8a96; padding: 2px 6px 6px; }
+.remote-entry {
+  display: flex; align-items: center; gap: 6px; width: 100%;
+  background: none; border: none; cursor: pointer; text-align: left;
+  padding: 3px 6px; border-radius: 5px; font-size: 12px; color: #2c2c34;
+}
+.remote-entry:hover { background: #eef3fb; }
+.remote-entry.dir .remote-name { font-weight: 600; }
+.remote-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.remote-meta { color: #8a8a96; font-size: 11px; flex: 0 0 auto; }
+.remote-right { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
+.remote-banner {
+  flex: 0 0 auto; padding: 8px 12px; font-size: 12px; line-height: 1.6;
+  color: #8a6d1f; background: #fdf7e3; border-bottom: 1px solid #efe3bf;
+}
+.remote-empty { flex: 1; display: flex; align-items: center; justify-content: center; color: #9a9aa6; font-size: 12px; }
+.remote-preview { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+.remote-preview-head {
+  display: flex; align-items: center; gap: 10px; padding: 6px 10px;
+  font-size: 11px; color: #6a6a76; border-bottom: 1px solid #eee; background: #fafafc;
+}
+.remote-preview-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: monospace; }
+.remote-code {
+  flex: 1 1 auto; margin: 0; padding: 10px 12px; overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  line-height: 1.55; background: #fbfbfd; white-space: pre;
+}
+
+/* ---------- 拉回本地并解析（P2） ---------- */
+.pull-mask {
+  position: fixed; inset: 0; z-index: 10001; display: flex;
+  align-items: center; justify-content: center; background: rgba(15, 20, 28, .5);
+}
+.pull-dialog {
+  width: min(720px, 92vw); background: #fff; border-radius: 10px; overflow: hidden;
+  box-shadow: 0 16px 48px rgba(10, 20, 40, .45);
+}
+.pull-head {
+  display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+  background: #23232b; color: #d8d8e0; font-size: 13px;
+}
+.pull-body { padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.pull-row { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.pull-row code { font-family: monospace; font-size: 11.5px; color: #2c2c34; background: #f4f5f8; padding: 2px 6px; border-radius: 4px; }
+.pull-row input { flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px; border: 1px solid #cfd6e4; border-radius: 6px; }
+.pull-label { flex: 0 0 64px; color: #6a6a76; }
+.pull-hint { font-size: 11.5px; color: #7a7a86; line-height: 1.7; background: #fafbfd; border: 1px solid #eef0f5; border-radius: 6px; padding: 6px 8px; }
+.pull-hint code { font-family: monospace; }
+.pull-summary { font-size: 12px; color: #444; }
+.pull-progress { display: flex; flex-direction: column; gap: 4px; }
+.pull-bar { height: 8px; background: #eceef4; border-radius: 4px; overflow: hidden; }
+.pull-bar-fill { height: 100%; background: linear-gradient(90deg, #4f8ef7, #35c26e); transition: width .2s; }
+.pull-actions { display: flex; gap: 8px; justify-content: flex-end; padding-top: 4px; }
+
+/* z-index 阶梯（2026-12-10 实测踩坑：拉回对话框 10001 盖住了嵌套的目录选择器 70）
+   远程面板 9998 < 拉回对话框 10001 < 嵌套目录选择器 10002
+   —— 嵌套层必须显式高于它的宿主对话框，否则点「选择…」后窗口会被压在后面。 */
+.picker-layer { position: relative; z-index: 10002; }
+/* 面板里的构建号：一眼看出"当前跑的是哪一版" */
+.remote-build { font-size: 11px; color: #8f8f9e; font-family: monospace; }

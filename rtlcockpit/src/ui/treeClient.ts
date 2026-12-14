@@ -3,6 +3,7 @@
 //   示例工程     → /api/workspace/tree，失败回退 manifest 扁平列表。
 
 import { API_BASE } from '../core/apiBase'
+import { isAbsoluteProjectRoot, stripTrailingSep } from '../core/workspace'
 
 export interface TreePathsResult {
   paths: string[]
@@ -13,8 +14,9 @@ export interface TreePathsResult {
 }
 
 export async function loadTreePaths(projectRoot: string): Promise<TreePathsResult> {
-  const root = projectRoot.replace(/\/+$/, '')
-  const isAbsolute = root.startsWith('/')
+  // Windows 绝对路径（C:\… / D:/… / \\server\…）同样走 /fs/tree（R72）
+  const root = stripTrailingSep(projectRoot)
+  const isAbsolute = isAbsoluteProjectRoot(root)
 
   try {
     const endpoint = isAbsolute
@@ -42,4 +44,20 @@ export async function loadTreePaths(projectRoot: string): Promise<TreePathsResul
   const res = await fetch(`${root}/manifest.json`)
   if (!res.ok) return { paths: [], live: false }
   return { paths: (await res.json()) as string[], live: false }
+}
+
+/**
+ * 工程签名（size + mtime 摘要）：打开工程前问宿主"这份代码还是上次那份吗"。
+ * 旧宿主没有这个端点 → 返回 null，调用方退回"文件数 + TTL"的弱判据。
+ */
+export async function loadTreeSignature(root: string): Promise<{ digest: string; files: number; bytes: number } | null> {
+  try {
+    const res = await fetch(`${API_BASE}/fs/sig?root=${encodeURIComponent(root)}`)
+    if (!res.ok) return null
+    const j = await res.json() as { ok?: boolean; digest?: string; files?: number; bytes?: number }
+    if (j?.ok !== true || typeof j.digest !== 'string') return null
+    return { digest: j.digest, files: j.files ?? 0, bytes: j.bytes ?? 0 }
+  } catch {
+    return null
+  }
 }
